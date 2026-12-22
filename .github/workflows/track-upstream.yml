@@ -1,0 +1,103 @@
+# Follow Brawl Online's public GitHub repository: rebuild PPS1 against a newer commit, move
+# upstream.lock forward, and open an issue when the upstream files PPS1 follows change or their
+# Dolphin hooks one of PPS1's addresses. Nothing here contacts Brawl Online's own servers.
+#
+# Manual only since 2026-12-21, and it no longer publishes releases. Until then it ran every 3 hours
+# and released PPS1.rel by itself, which made sense while PPS1 was a stand-alone sync test. Now PPS1
+# is one of three files that must come from one build (PPS1.rel, PPWNET_main.rel, PPOnlineMain.rel;
+# tools/package_release.sh), and PPS1 alone plays every human port by itself. A release is made by a
+# person from tools/package_release.sh; how Wii players get updates is planned in
+# docs/AUTO_UPDATE_PLAN.md. upstream.lock names the Brawl Online commit the shipped files are built
+# and tested against, and a manual run moves it after building PPS1 alone: run it only when the
+# three builds and the PC tests (online/match/test) will be run against the new commit too.
+name: Track Brawl Online
+
+on:
+  # schedule:
+  #   - cron: "17 */3 * * *"   # every 3 hours (off: see the note at the top)
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Brawl Online commit to move to (default: the newest on main)"
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: track-upstream
+  cancel-in-progress: false
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    env:
+      # Releases and issues show the token's owner. Add a RELEASE_TOKEN secret (a fine-grained token
+      # of the repository's owner with contents and issues write) to have them show the owner
+      # instead of github-actions.
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Newest upstream commit
+        id: up
+        run: |
+          old=$(cat upstream.lock)
+          new="${{ inputs.commit }}"
+          [ -n "$new" ] || new=$(gh api repos/sarahkittyy/brawlonline.net/commits/main --jq .sha)
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          if [ "$old" = "$new" ]; then echo "same=1" >> "$GITHUB_OUTPUT"; echo "Already at $new"; fi
+
+      - name: Fetch upstream and its toolchain
+        if: steps.up.outputs.same != '1'
+        run: |
+          sh tools/fetch_upstream.sh "${{ steps.up.outputs.new }}"
+          git -C upstream/brawlonline.net fetch -q --filter=blob:none origin "${{ steps.up.outputs.old }}"
+
+      - name: What changed for PPS1
+        if: steps.up.outputs.same != '1'
+        id: check
+        run: |
+          set +e
+          python3 -I tools/upstream_check.py "${{ steps.up.outputs.old }}" "${{ steps.up.outputs.new }}" --report report.md
+          echo "code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Build and test
+        if: steps.up.outputs.same != '1'
+        id: build
+        run: |
+          tag=$(gh release list --limit 50 --json tagName --jq '[.[].tagName | select(test("^v0\\.2\\.[0-9]+$"))] | sort_by(split(".")[2] | tonumber) | last // "v0.2.0"')
+          patch=${tag##*.}
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          PPS1_PATCH=$patch sh s1/build.sh
+          python3 -I tools/s1_compare.py --selftest
+          mkdir -p prev
+          if gh release download "$tag" -p PPS1.rel -D prev 2>/dev/null && cmp -s prev/PPS1.rel s1/build/PPS1.rel; then
+            echo "Plugin bytes unchanged"
+          else
+            next=$((patch + 1))
+            PPS1_PATCH=$next sh s1/build.sh
+            echo "release=v0.2.$next" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Move upstream.lock forward
+        if: steps.up.outputs.same != '1' && steps.build.outcome == 'success'
+        run: |
+          echo "${{ steps.up.outputs.new }}" > upstream.lock
+          git config user.name "RJW34"
+          git config user.email "RJW34@users.noreply.github.com"
+          git add upstream.lock
+          git commit -m "Track Brawl Online ${{ steps.up.outputs.new }}"
+          git push
+
+      - name: Ask a person to read the upstream changes
+        if: always() && steps.up.outputs.same != '1' && (steps.check.outputs.code != '0' || steps.build.outcome == 'failure')
+        run: |
+          title="Brawl Online changes to review"
+          { [ "${{ steps.build.outcome }}" = "failure" ] && echo "**The build against this commit failed**: upstream.lock was not moved. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"; echo; cat report.md 2>/dev/null; } > issue.md
+          num=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then gh issue comment "$num" --body-file issue.md; else gh issue create --title "$title" --body-file issue.md; fi

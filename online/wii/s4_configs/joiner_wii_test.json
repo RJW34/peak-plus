@@ -1,0 +1,1 @@
+{"role": "joiner", "localPort": 43211, "peer": "HOST_LAN_IP:43210", "name": "Wii joiner", "pad": 0, "nwc24": true, "waitSeconds": 600, "delay": 2, "testInput": true}

@@ -1,0 +1,96 @@
+# Build a release, sign it for the Wii's auto-updater and publish it (docs/AUTO_UPDATE_PLAN.md, phase 2a).
+#
+# Manual only: it never runs on a push or a schedule. It builds the four files at the commit it is
+# started on, against the Brawl Online commit in upstream.lock (tools/package_release.sh), after the
+# PC suite (online/match/test) passes on Windows, signs the three updatable files (the main module,
+# the updater, PPOnline; tools/sign_manifest.py), keeps the release zips and the update folder as the
+# run's artifacts, and pushes the update folder to the gh-pages branch: the mirror at
+# http://peakplus.walterfam.xyz that every Wii checks (plan 3.1). It makes no GitHub release or tag.
+#
+# The signing key is the secret UPDATE_SIGNING_KEY in the GitHub Environment named like the channel
+# (beta, stable; stable waits for the owner's approval). The manifest is signed inside a checkout of
+# gh-pages, so sign_manifest.py sees every manifest the mirror serves and refuses a serial that is not
+# above all of them. The serial input must also be above every serial a Wii may already hold (the
+# first releases: above 7, the highest test serial installed on the owner's card).
+name: Release (signed for the auto-updater)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, v plus three numbers (like v0.4.1)"
+        required: true
+      channel:
+        description: "Update channel"
+        required: true
+        type: choice
+        options: [beta, stable]
+      serial:
+        description: "Manifest serial: above every serial ever published, on any channel"
+        required: true
+      brawl_online:
+        description: "The Brawl Online release it follows (like 0.2.64), shown in the manifest"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch upstream at upstream.lock
+        shell: bash
+        run: sh tools/fetch_upstream.sh "$(cat upstream.lock)"
+      - name: PC suite (online/match/test)
+        shell: cmd
+        run: online\match\test\build_tests.cmd
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.channel }}
+    permissions:
+      contents: write  # the push to gh-pages
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch upstream at upstream.lock and its toolchain
+        run: sh tools/fetch_upstream.sh "$(cat upstream.lock)"
+      - name: Build, package and sign
+        env:  # the inputs reach the shell as variables, never pasted into the script
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          SERIAL: ${{ inputs.serial }}
+          BRAWL_ONLINE: ${{ inputs.brawl_online }}
+        run: |
+          [ -n "$UPDATE_SIGNING_KEY" ] || { echo "no UPDATE_SIGNING_KEY in the $CHANNEL environment"; exit 1; }
+          python3 -m pip install --quiet cryptography
+          sh tools/package_release.sh "$VERSION"
+          git fetch --depth 1 origin gh-pages
+          git worktree add --detach .build/pages FETCH_HEAD
+          python3 -I tools/sign_manifest.py --out .build/pages --version "$VERSION" --channel "$CHANNEL" \
+            --serial "$SERIAL" --main .build/wii/PPWNET_main.rel --upd .build/wii/PPWUPD.rel --ppo .build/ppo/PPOnlineMain.rel \
+            --brawl-online "$BRAWL_ONLINE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peak-plus-${{ inputs.version }}-${{ inputs.channel }}
+          path: |
+            .build/release/peak-plus-${{ inputs.version }}.zip
+            .build/release/peak-plus-${{ inputs.version }}-source.zip
+            .build/pages/
+      - name: Publish to the update mirror (gh-pages)
+        env:
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          SERIAL: ${{ inputs.serial }}
+        run: |
+          cd .build/pages
+          git add -A
+          git -c user.name=RJW34 -c user.email=RJW34@users.noreply.github.com commit -q -m "$VERSION on $CHANNEL (serial $SERIAL)"
+          git push origin HEAD:gh-pages

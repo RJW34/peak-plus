@@ -1,0 +1,794 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 RJW34
+//
+// The Brawl Online session on the Wii (docs/S3_DESIGN.md section 4, build step 5): the glue between
+// online/match/bo_session.c (portable, PC-tested) and the game. Part of PPWNET_main.rel; netprobe.cpp
+// reads the config, brings the network up, then calls sessionStart() and, every loop top,
+// sessionLoopTop(). The plugin (PPS1.rel, s1/source/s1.cpp) owns the hooks and calls the rest
+// through the table in ppw_api.h.
+//
+// Everything runs on the game's main thread inside the plugin's hooks, so nothing is locked:
+//   - every loop top: the datagrams that came in go to bo_session_recv, then bo_session_loop_top;
+//   - when it says BO_WAIT (the joiner's wait for the host's match setup, the barrier, the last
+//     countdown frame's load wait, the start barrier), the game is held right there in a loop that
+//     receives for 2 ms, asks the session again (which also sends its state every 50 ms and pings:
+//     a Brawl Online peer drops a player whose messages stop for 7.2 s) and waits a retrace, except
+//     where the session times a start (the start barrier, the joiner's countdown_at), where it only
+//     spins;
+//   - sends go through the per-frame asynchronous slots (ppw_fast_send), and synchronously when all
+//     four are busy (the host's barrier message is 5-6 pieces at once);
+//   - every word the session writes to the game goes through wptr(), which journals the old bytes;
+//     after each session call the journal's changed words are logged with old and new values;
+//   - every phase change, the peer's barrier flags, the longest gap between two session polls per
+//     phase and the Network heap's largest free block go to /Project+/pps3_log.txt (written only
+//     outside matches, as PPS1 does) and to OSReport;
+//   - the lobby glue (lobby.cpp, docs/S4_DESIGN.md "The lobby glue"): leaving P+'s Versus CSS for
+//     its stage select locks our player in for the next game; sqVsMelee's match setup (PPS1's hook)
+//     locks in again with the stage select's pick, holds the game until the host has decided the
+//     game's setup, and writes it and the rules into the game first; back on the CSS the player's
+//     own rules come back.
+
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+typedef unsigned long long u64;
+
+extern "C" {
+#include <string.h>
+#include "../ppw_net.h"
+#include "../match/bo_session.h"
+void* FAFopen(const char* path, const char* mode);
+int FAFwrite(const void* buf, u32 size, u32 count, void* handle);
+int FAFclose(void* handle);
+int sprintf(char* out, const char* fmt, ...);
+void OSReport(const char* fmt, ...);
+uint32_t OSGetTick(void);
+void VIWaitForRetrace(void);
+const char* ppw_wii_log(u32* len);
+extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
+}
+#include "ppw_api.h"
+#include "session.h"
+#include "lobby.h"
+
+namespace {
+
+typedef void* (*AllocFn)(int heap, u32 size);
+typedef u32 (*MaxFreeFn)(int heap);
+const AllocFn HEAP_ALLOC = (AllocFn)0x800249E4;        // gfHeapManager::alloc(HeapType, u32)
+const MaxFreeFn HEAP_MAX_FREE = (MaxFreeFn)0x80024A34;  // gfHeapManager::getMaxFreeSize (PPOnline special_box.cpp)
+const int HEAP_NETWORK = 6;
+const u32 TICKS_PER_MS = 60750;  // 243 MHz bus / 4
+
+const u32 LOG_SIZE = 64 * 1024;
+const u32 JOURNAL_MAX = 512;
+const u32 SCRATCH_WORDS = BO_START_SCRATCH_WII;  // 64 KB
+
+struct JEntry {
+    u32 addr, size;
+    u8 old[BO_INIT_BLOCK_SIZE];  // the largest write the session makes (the init block)
+};
+
+BoSession* S;
+u32* scratch;
+char* logBuf;
+u32 logLen, logDropped;
+bool logDirty;
+u32 lastLogWrite;
+JEntry* journal;
+u32 jCount, jOver, jRefused;
+const PpwHost* host;
+const SessionConfig* conf;
+
+u64 usNow;
+u32 lastTick, tickRem;
+bool timeInit;
+
+int lastPhase = -2;
+u32 lastPeerFlags = 0xFFFFFFFF;
+u8 lastHaveSeed;
+u64 lastPollAt;
+u32 maxGap[8];  // per phase, us
+u32 syncSends, received;
+u32 longHolds;  // the running match's waits of two frames or more (logged up to 40 a match)
+
+// the lobby glue
+u32 localPad;      // our controller: the config's "pad", then the one the CSS player held
+int lastScene = -1;
+bool built;        // lobbyApply wrote this game's setup into the game (restored back on the CSS)
+u8 padsNoStart[4 * BO_PAD_SIZE];  // an Unranked match's pads without START
+
+const char* const PHASES[] = {"connecting", "connected", "barrier", "countdown", "start barrier", "running", "ended", "error"};
+const char* phaseName(int p) { return p >= 0 && p < 8 ? PHASES[p] : "none"; }
+
+// A monotonic microsecond clock from the 32-bit tick (no 64-bit division: a runtime call here).
+u64 nowUs()
+{
+    u32 t = OSGetTick();
+    if (!timeInit) {
+        lastTick = t;
+        timeInit = true;
+    }
+    tickRem += t - lastTick;
+    lastTick = t;
+    u32 whole = tickRem / 243;  // 243 ticks = 4 us
+    tickRem -= whole * 243;
+    usNow += whole * 4u;
+    return usNow;
+}
+
+bool validAddr(u32 a, u32 n)
+{
+    // MEM1, and MEM2 below 0x93600000 (above it is IOS's on a Wii), as PPS1's validAddr.
+    return (a >= 0x80000000 && a + n <= 0x81800000 && a + n > a) || (a >= 0x90000000 && a + n <= 0x93600000 && a + n > a);
+}
+
+void logLine(const char* text)
+{
+    OSReport("[PPS3] %s\n", text);
+    if (!logBuf)
+        return;
+    char ms[16];
+    int k = sprintf(ms, "%u ms  ", ppw_time_ms());
+    u32 n = (u32)strlen(text);
+    if (logLen + (u32)k + n + 1 >= LOG_SIZE - 64) {
+        if (!logDropped) {
+            const char* full = "(log full: later lines only in OSReport)\n";
+            u32 m = (u32)strlen(full);
+            memcpy(logBuf + logLen, full, m);
+            logLen += m;
+        }
+        ++logDropped;
+        return;
+    }
+    memcpy(logBuf + logLen, ms, (u32)k);
+    logLen += (u32)k;
+    memcpy(logBuf + logLen, text, n);
+    logLen += n;
+    logBuf[logLen++] = '\n';
+    logDirty = true;
+}
+
+void writeFile(const char* name, const char* text, u32 len)
+{
+    char path[64];
+    sprintf(path, "%s%s", MOD_PATCH_DIR, name);
+    void* f = FAFopen(path, "w");
+    if (!f)
+        return;
+    FAFwrite(text, 1, len, f);
+    FAFclose(f);
+}
+
+// ---- guest memory for bo_start / bo_session
+
+const uint8_t* rptr(void*, uint32_t a, uint32_t n) { return validAddr(a, n) ? (const uint8_t*)a : 0; }
+
+uint8_t* wptr(void*, uint32_t a, uint32_t n)
+{
+    if (!validAddr(a, n)) {
+        ++jRefused;
+        return 0;
+    }
+    if (n <= BO_INIT_BLOCK_SIZE) {
+        u32 i = 0;
+        while (i < jCount && !(journal[i].addr == a && journal[i].size == n))
+            ++i;
+        if (i == jCount) {
+            if (jCount < JOURNAL_MAX) {
+                journal[jCount].addr = a;
+                journal[jCount].size = n;
+                memcpy(journal[jCount].old, (const void*)a, n);
+                ++jCount;
+            } else {
+                ++jOver;
+            }
+        }
+    } else {
+        ++jOver;
+    }
+    return (uint8_t*)a;
+}
+
+void hex(char* out, const u8* p, u32 n)
+{
+    static const char d[] = "0123456789abcdef";
+    for (u32 i = 0; i < n; ++i) {
+        out[2 * i] = d[p[i] >> 4];
+        out[2 * i + 1] = d[p[i] & 15];
+    }
+    out[2 * n] = 0;
+}
+
+// Every word the last session call wrote, old -> new (an unchanged word is counted, not listed).
+void flushJournal(const char* where)
+{
+    if (!jCount && !jOver && !jRefused)
+        return;
+    char line[320], a[2 * BO_INIT_BLOCK_SIZE + 1], b[2 * BO_INIT_BLOCK_SIZE + 1];
+    u32 changed = 0;
+    for (u32 i = 0; i < jCount; ++i) {
+        const JEntry& e = journal[i];
+        if (memcmp(e.old, (const void*)e.addr, e.size) == 0)
+            continue;
+        ++changed;
+        hex(a, e.old, e.size);
+        hex(b, (const u8*)e.addr, e.size);
+        sprintf(line, "  write %08x (%u): %s -> %s", e.addr, e.size, a, b);
+        logLine(line);
+    }
+    sprintf(line, "guest writes at the %s: %u changed, %u unchanged, %u not journaled, %u refused (bad address)", where,
+            changed, jCount - changed, jOver, jRefused);
+    logLine(line);
+    jCount = jOver = jRefused = 0;
+}
+
+// ---- the session's environment
+
+void sendFn(void*, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
+{
+    if (ppw_fast_send(ip, port, d, n) == 0)
+        return;
+    // all four asynchronous slots are still in IOS: send it now (the host's barrier message)
+    PpwSlice sl = {d, n};
+    ppw_sock_sendv(ip, port, &sl, 1);
+    ++syncSends;
+}
+
+int ioWaitFn(void*) { return host && host->ioStep ? host->ioStep() : 0; }
+
+void logFn(void*, const char* line) { logLine(line); }
+
+u32 gameFrame() { return bo_frame_counter(&S->env.mem); }
+
+void gapNote(u64 now)
+{
+    if (lastPollAt && S->phase >= 0 && S->phase < 8) {
+        u64 d = now - lastPollAt;
+        u32 g = d > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)d;
+        if (g > maxGap[S->phase])
+            maxGap[S->phase] = g;
+    }
+    lastPollAt = now;
+}
+
+void drain(u64 now)
+{
+    static u8 buf[1504] __attribute__((aligned(32)));
+    uint32_t h;
+    uint16_t p;
+    int n;
+    while ((n = ppw_fast_recv(&h, &p, buf, sizeof(buf))) > 0) {
+        bo_session_recv(S, h, p, buf, (u32)n, now);
+        ++received;
+    }
+}
+
+u32 peerFlags()
+{
+    const BoPeer& p = S->peer;
+    return (u32)p.seen | (u32)p.at_s << 1 | (u32)p.applied << 2 | (u32)p.at_start << 3 | (u32)p.go << 4 |
+           (u32)p.has_init << 5 | (u32)p.sync_valid << 6 | (u32)p.holds_valid << 7 | (u32)p.task_order_valid << 8 |
+           (u32)p.hold_valid << 9 | (u32)p.left << 10 | (u32)p.kept_by_datagrams << 11;
+}
+
+void peerLine(const char* what)
+{
+    char line[400];
+    const BoPeer& p = S->peer;
+    sprintf(line, "%s: seen %u at_s %u applied %u at_start %u go %u | init %u (match %u) sync %u holds %u tasks %u hold %u | "
+                  "left %u kept-by-datagrams %u | peer match %u, our match %u, rtt %d us",
+            what, p.seen, p.at_s, p.applied, p.at_start, p.go, p.has_init, p.init_match, p.sync_valid, p.holds_valid,
+            p.task_order_valid, p.hold_valid, p.left, p.kept_by_datagrams, p.match_index, S->match_index, p.rtt.rtt_us);
+    logLine(line);
+}
+
+void noteState()
+{
+    char line[400];
+    int ph = S->phase;
+    if (ph != lastPhase) {
+        u32 gap = lastPhase >= 0 && lastPhase < 8 ? maxGap[lastPhase] : 0;
+        sprintf(line, "phase: %s -> %s (game frame %u; longest gap between polls in %s: %u.%u ms; Network heap largest free block %u)",
+                phaseName(lastPhase), phaseName(ph), gameFrame(), phaseName(lastPhase), gap / 1000, gap % 1000 / 100,
+                HEAP_MAX_FREE(HEAP_NETWORK));
+        logLine(line);
+        if (ph >= 0 && ph < 8)
+            maxGap[ph] = 0;
+        if (ph == BO_PH_BARRIER) {
+            // our setup key, so two logs show which field differs when the setup hashes do
+            char h[2 * 96 + 1];
+            sprintf(line, "setup key, %u bytes (bo_setup_hash.h lists its fields in order):", S->setup_key_len);
+            logLine(line);
+            for (u32 off = 0; off < S->setup_key_len; off += 96) {
+                const u32 n = S->setup_key_len - off < 96 ? S->setup_key_len - off : 96;
+                hex(h, S->setup_key + off, n);
+                sprintf(line, "  %04x %s", off, h);
+                logLine(line);
+            }
+        }
+        if (ph == BO_PH_ERROR || ph == BO_PH_ENDED) {
+            sprintf(line, "session %s: %s", ph == BO_PH_ERROR ? "error" : "ended", S->error[0] ? S->error : "-");
+            logLine(line);
+        }
+        lastPhase = ph;
+    }
+    u32 f = peerFlags();
+    if (f != lastPeerFlags) {
+        peerLine("peer");
+        lastPeerFlags = f;
+    }
+    if (S->have_seed != lastHaveSeed) {
+        sprintf(line, "session seed %08x (%s)", S->session_seed, S->cfg.host ? "ours, as host" : "the host's");
+        logLine(line);
+        lastHaveSeed = S->have_seed;
+    }
+}
+
+void statsLine(const char* what)
+{
+    char line[400];
+    PpwFastStats f;
+    ppw_fast_stats(&f);
+    sprintf(line, "%s: datagrams in %u; fast sends %u (busy %u, errors %u), synchronous sends %u; recv errors %u, last error %d; "
+                  "longest gaps between polls (ms) connected %u, barrier %u, countdown %u, start barrier %u, running %u",
+            what, received, f.sent, f.send_busy, f.send_errors, syncSends, f.recv_errors, f.last_error,
+            maxGap[BO_PH_CONNECTED] / 1000, maxGap[BO_PH_BARRIER] / 1000, maxGap[BO_PH_COUNTDOWN] / 1000,
+            maxGap[BO_PH_START_BARRIER] / 1000, maxGap[BO_PH_RUNNING] / 1000);
+    logLine(line);
+}
+
+// Our player's input for this loop pass (the running match, and after its game set our controller
+// plays on): the controller's latest, or PPS1's generated test input.
+void giveLocalInput()
+{
+    if (S->phase != BO_PH_RUNNING && !(S->after_end && S->phase == BO_PH_CONNECTED))
+        return;
+    if (!host || host->version < 2 || !host->localPad)
+        return;
+    u8 pad[BO_PAD_SIZE];
+    // our controller: the one that locked in (the glue's lockIn, PPOnline's LOCAL lock-in), else the config's
+    if (host->localPad(conf->testInput ? -1 : (int)S->cfg.local_pad, S->local_slot, pad))
+        bo_session_set_local_input(S, pad);
+}
+
+// The game held at the loop top (or in the stage constructor) until the session says BO_RUN. In the
+// running match that is a wait for the peer's input, logged when it is two frames or more (a frame
+// the players saw twice; a shorter one fits in the frame's idle time): the session counts them all
+// and logs their lengths at the match's end. In memory only: the card is written after the match.
+void waitLoop(bool stage)
+{
+    char line[400];
+    const int startPhase = S->phase;
+    const bool running = startPhase == BO_PH_RUNNING;
+    const u64 t0 = nowUs();
+    u32 noteAt = ppw_time_ms() + (running ? 1000 : 5000), n = 0;
+    if (!running) {
+        sprintf(line, "holding the game (%s, %s, game frame %u)", stage ? "stage constructor" : "loop top",
+                phaseName(startPhase), gameFrame());
+        logLine(line);
+    }
+    for (;;) {
+        const u32 tk = OSGetTick();
+        // running: the peer's input is what we wait for, so poll every 0.5 ms
+        do
+            drain(nowUs());
+        while (OSGetTick() - tk < (running ? TICKS_PER_MS / 2 : 2 * TICKS_PER_MS));
+        const u64 now = nowUs();
+        gapNote(now);
+        const int r = stage ? bo_session_stage_create(S, now) : bo_session_loop_top(S, now);
+        flushJournal(stage ? "stage constructor (waiting)" : "loop top (waiting)");
+        noteState();
+        ++n;
+        if (r == BO_RUN)
+            break;
+        if ((int)(ppw_time_ms() - noteAt) >= 0) {
+            sprintf(line, "still holding at %s after %u ms", phaseName(S->phase), (u32)(now - t0) / 1000);
+            logLine(line);
+            peerLine("  peer");
+            noteAt += 5000;
+        }
+        // a timed start (the start barrier, the joiner's countdown_at) and the running match's
+        // inputs are polled by the tick
+        if (!(S->phase == BO_PH_START_BARRIER || S->phase == BO_PH_RUNNING ||
+              (S->phase == BO_PH_BARRIER && S->has_countdown_at)))
+            VIWaitForRetrace();
+    }
+    const u32 held = (u32)(nowUs() - t0);  // us (wraps after 71 minutes)
+    if (!running || (held >= 33367 && ++longHolds <= 40)) {  // at most 40 a match: the log is 64 KB
+        sprintf(line, "held the game %u ms (%u polls), from %s to %s, game frame %u", held / 1000, n,
+                phaseName(startPhase), phaseName(S->phase), gameFrame());
+        logLine(line);
+    }
+    if (host && host->paceOnce)
+        host->paceOnce();
+}
+
+// ---- the lobby glue
+
+bool picksStage(const BoLobby& lb) { return conf->direct && ((lb.pickers >> S->local_slot) & 1); }
+
+// Our lock-in for the lobby's next game from the CSS records (and the stage select's pick)
+bool lockIn(u16 stage, u16 asl)
+{
+    BoLobby lb;
+    bo_session_lobby(S, &lb);
+    BoLock l;
+    unsigned port, pad;
+    char line[200];
+    const char* why = lobbyCssLock(localPad, lb.game, stage, &l, &port, &pad);
+    if (why) {
+        sprintf(line, "lobby: no lock-in for game %u: %s", lb.game, why);
+        logLine(line);
+        return false;
+    }
+    l.asl = asl;
+    localPad = pad & 7;  // the session reads our player's input from the controller they played the CSS with
+    S->cfg.local_pad = (uint8_t)localPad;
+    sprintf(line, "lobby: locked in for game %u from CSS port %u (controller %u): char %x costume %x, stage %x asl %x",
+            lb.game, port + 1, localPad, l.kind, l.costume, l.stage, l.asl);
+    logLine(line);
+    bo_session_set_lock(S, &l);
+    return true;
+}
+
+// Every loop top: the CSS left for the stage select locks in (a picker's stage to come), back on
+// the CSS it unlocks while the game's setup is not decided, and the player's rules come back.
+void lobbyStep()
+{
+    const int sc = lobbyScene();
+    if (sc == lastScene)
+        return;
+    BoLobby lb;
+    bo_session_lobby(S, &lb);
+    if ((sc == LOBBY_CSS || sc == LOBBY_AWAY) && built) {
+        logLine(lobbyRestore() ? "lobby: the player's rules, Code Menu and runback switches restored"
+                               : "lobby: nothing saved to restore");
+        built = false;
+    }
+    if (sc == LOBBY_CSS && !lb.setup && S->lock.ready) {
+        BoLock u;
+        memset(&u, 0, sizeof(u));
+        u.css = u.kind = 0xFF;
+        u.stage = BO_NO_STAGE;
+        u.team = BO_NO_TEAM;
+        bo_session_set_lock(S, &u);
+    } else if (sc == LOBBY_SSS && lastScene == LOBBY_CSS && !lb.setup) {
+        lockIn(picksStage(lb) ? BO_STAGE_PENDING : BO_NO_STAGE, 0);
+    }
+    lastScene = sc;
+}
+
+// The log goes to the card only outside matches and away from a scene change, at most every 3 s.
+void maybeWriteLog()
+{
+    if (!logDirty || ppw_time_ms() - lastLogWrite < 3000)
+        return;
+    const BoMem* m = &S->env.mem;
+    if (bo_scene_melee(m) || bo_next_scene_melee(m) || bo_waiting_room(m))
+        return;
+    writeFile("pps3_log.txt", logBuf, logLen);
+    u32 len;
+    const char* t = ppw_wii_log(&len);
+    writeFile("ppw_net_log.txt", t, len);
+    logDirty = false;
+    lastLogWrite = ppw_time_ms();
+}
+
+}  // namespace
+
+// ---- called by netprobe.cpp
+
+bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
+{
+    host = h;
+    conf = c;
+    uint32_t peerIp = 0;
+    u32 peerPort = 0;
+    if (c->peer[0]) {
+        char ip[24];
+        u32 i = 0;
+        while (c->peer[i] && c->peer[i] != ':' && i < sizeof(ip) - 1) {
+            ip[i] = c->peer[i];
+            ++i;
+        }
+        ip[i] = 0;
+        for (u32 j = i + 1; c->peer[i] == ':' && c->peer[j] >= '0' && c->peer[j] <= '9'; ++j)
+            peerPort = peerPort * 10 + (u32)(c->peer[j] - '0');
+        if (ppw_resolve(ip, &peerIp) != 0 || peerPort == 0 || peerPort > 65535) {
+            sprintf(why, "peer must be a dotted address and a port, like 192.168.1.10:43210 (got %s)", c->peer);
+            return false;
+        }
+    }
+    if (!c->host && !peerIp) {
+        sprintf(why, "a joiner needs the host's address: \"peer\": \"a.b.c.d:port\"");
+        return false;
+    }
+    if (ppw_sock_open((uint16_t)c->localPort) != 0) {
+        sprintf(why, "could not open the socket on local port %u", c->localPort);
+        return false;
+    }
+    const u32 need = sizeof(BoSession) + SCRATCH_WORDS * 4 + LOG_SIZE + JOURNAL_MAX * sizeof(JEntry) + 4 * 32;
+    const u32 freeBefore = HEAP_MAX_FREE(HEAP_NETWORK);
+    // One block for the boot: PPOnline's searches start a session each (sessionStop in between).
+    static u8* block;
+    if (!block)
+        block = (u8*)HEAP_ALLOC(HEAP_NETWORK, need);
+    if (!block) {
+        sprintf(why, "no room for the session's %u bytes in the Network heap (largest free block %u)", need, freeBefore);
+        return false;
+    }
+    memset(block, 0, need);
+    S = 0;
+    logLen = logDropped = 0;
+    jCount = jOver = jRefused = 0;
+    lastPhase = -2;
+    lastPeerFlags = 0xFFFFFFFF;
+    lastHaveSeed = 0;
+    lastScene = -1;
+    built = false;
+    syncSends = received = 0;
+    for (int i = 0; i < 8; ++i)
+        maxGap[i] = 0;
+    u8* p = (u8*)(((u32)block + 31) & ~31u);
+    logBuf = (char*)p;
+    p += LOG_SIZE;
+    S = (BoSession*)p;
+    p += (sizeof(BoSession) + 31) & ~31u;
+    scratch = (u32*)p;
+    p += SCRATCH_WORDS * 4;
+    journal = (JEntry*)p;
+
+    char line[400];
+    sprintf(line, "PPS3 session log. Direct session as %s, local port %u, peer %s, pad %u, input delay %u%s",
+            c->host ? "host" : "joiner", ppw_sock_port(), c->peer[0] ? c->peer : "(whoever sends first)", c->pad,
+            c->delay, c->testInput ? ", our player plays generated test input" : "");
+    logLine(line);
+    sprintf(line, "memory: session %u + scratch %u + log %u + journal %u bytes = %u from the Network heap at %08x "
+                  "(largest free block %u before, %u after)",
+            (u32)sizeof(BoSession), SCRATCH_WORDS * 4, LOG_SIZE, JOURNAL_MAX * (u32)sizeof(JEntry), need, (u32)block, freeBefore,
+            HEAP_MAX_FREE(HEAP_NETWORK));
+    logLine(line);
+
+    BoSessionConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.host = c->host ? 1 : 0;
+    cfg.peer_ip = peerIp;
+    cfg.peer_port = (uint16_t)peerPort;
+    cfg.name = c->name;
+    cfg.game_id = "RSBE01";
+    cfg.session_seed = ppw_random();
+    cfg.control_id = ppw_random();
+    cfg.gekko_magic = (uint16_t)(ppw_random() % 0xFFFF + 1);
+    cfg.input_delay = (int)c->delay;
+    cfg.local_pad = (uint8_t)(c->pad & 7);
+    cfg.advertise_sp = 0;  // peers send us 1200-byte pieces (docs/S3_CAP_TEST.md)
+    // Set the screen byte to 16:9 (0xC0) at each match start, as upstream's PinScreenSetting does
+    // (GS:1188, no camera call). The planned refusal unless the byte is already 0xC0 could never pass:
+    // under P+ 3.2.1 a 16:9 Wii and Dolphin both give 0x40 (pps1 wii_run3, dolphin_run1, 2026-12-20).
+    cfg.pin_screen = 1;
+    cfg.never_heard_us = c->waitSeconds > 3600 ? 3600000000u : c->waitSeconds * 1000000u;
+    cfg.stages = c->stages;
+    cfg.num_stages = c->numStages;
+    cfg.anyone_picks = c->anyonePicks ? 1 : 0;
+    cfg.pick_from_stages = c->pickFromStages ? 1 : 0;
+    cfg.alternate_stages = c->alternateStages ? 1 : 0;
+    BoSessionEnv env;
+    memset(&env, 0, sizeof(env));
+    env.send = sendFn;
+    env.io_wait = ioWaitFn;
+    env.log = logFn;
+    env.ctx = 0;
+    env.mem.r.ptr = rptr;
+    env.mem.r.ctx = 0;
+    env.mem.r.session = c->ppoSession;  // 0: no PPOnline
+    env.mem.w = wptr;
+    env.scratch = scratch;
+    env.scratch_words = SCRATCH_WORDS;
+    if (bo_session_init(S, &cfg, &env, nowUs()) != 0) {
+        sprintf(why, "bo_session_init refused the config");
+        S = 0;
+        return false;
+    }
+    sprintf(line, "session started: name %s, gekko magic %04x%s", c->name, cfg.gekko_magic,
+            c->host ? "" : " (the seed comes from the host)");
+    logLine(line);
+    lastPollAt = 0;
+    localPad = c->pad & 7;
+    if (c->lobby) {
+        sprintf(line, "lobby glue on: %s, %u stages (0: P+'s list)%s%s%s, rules %s, Code Menu defaults of %d value lines",
+                c->direct ? "Direct" : "Unranked", c->numStages, c->anyonePicks ? ", anyone picks" : "",
+                c->pickFromStages ? ", picks from the stages" : "", c->alternateStages ? ", alternate stages" : "",
+                c->rules ? "from mm" : "P+'s competitive set", lobbyReadDefaults());
+        logLine(line);
+    }
+    noteState();
+    maybeWriteLog();
+    return true;
+}
+
+void sessionLoopTop()
+{
+    if (!S)
+        return;
+    u64 now = nowUs();
+    gapNote(now);
+    drain(now);
+    now = nowUs();
+    if (conf->lobby)
+        lobbyStep();
+    giveLocalInput();
+    const int r = bo_session_loop_top(S, now);
+    flushJournal("loop top");
+    noteState();
+    if (r == BO_WAIT)
+        waitLoop(false);
+    maybeWriteLog();
+}
+
+void sessionStageCreate()
+{
+    if (!S)
+        return;
+    u64 now = nowUs();
+    gapNote(now);
+    drain(now);
+    logLine("stage constructor");
+    const int r = bo_session_stage_create(S, nowUs());
+    flushJournal("stage constructor");
+    noteState();
+    if (r == BO_WAIT)
+        waitLoop(true);
+}
+
+void sessionPoll()
+{
+    if (!S)
+        return;
+    u64 now = nowUs();
+    gapNote(now);
+    drain(now);
+    bo_session_poll(S, nowUs());
+    noteState();
+}
+
+void sessionMatchEnded()
+{
+    if (!S)
+        return;
+    char line[400];
+    sprintf(line, "the match scene ended at game frame %u (session phase %s)", gameFrame(), phaseName(S->phase));
+    logLine(line);
+    bo_session_end_match(S, "the match scene ended");
+    flushJournal("match end");
+    noteState();
+    statsLine("after the match");
+    for (int i = 0; i < 8; ++i)
+        maxGap[i] = 0;
+    longHolds = 0;
+}
+
+BoSession* sessionHandle() { return S; }
+
+// Leaves the session (PPOnline's CLEANUP_CONNECTION, a new search, the peer gone): bo_session_stop's
+// leave to the peer, the log written, and the session forgotten (its block stays for the next one).
+void sessionStop()
+{
+    if (!S)
+        return;
+    char line[300];
+    bo_session_stop(S);
+    sprintf(line, "session stopped in phase %s: %s", phaseName(lastPhase), S->error);
+    logLine(line);
+    noteState();
+    statsLine("at the stop");
+    logDirty = true;
+    lastLogWrite = 0;
+    maybeWriteLog();
+    S = 0;
+}
+
+int sessionPhase() { return S ? S->phase : PPW_PH_NONE; }
+
+// An Unranked match the glue set up plays without pause: START out of every pad (and P+'s hold off)
+const unsigned char* sessionPads()
+{
+    const u8* p = S ? bo_session_pads(S) : 0;
+    if (!p || !built || conf->direct)
+        return p;
+    memcpy(padsNoStart, p, sizeof(padsNoStart));
+    lobbyNoPause(padsNoStart);
+    return padsNoStart;
+}
+
+int sessionMatchInfo(unsigned seeds[3], unsigned* index)
+{
+    if (!S || !S->did_frame0)
+        return 0;
+    bo_match_seeds(S->session_seed, S->match_index, seeds);
+    *index = S->match_index;
+    return 1;
+}
+
+int sessionHolds(unsigned short out[4], unsigned* until)
+{
+    if (!S || !S->holds_valid)
+        return 0;
+    for (int i = 0; i < 4; ++i)
+        out[i] = S->holds[i];
+    *until = S->holds_until;
+    return 1;
+}
+
+void lobbyLog(const char* line) { logLine(line); }
+
+// PPS1's hook on sqVsMelee's setup, with the stage select's pick: lock in with it (a picker), hold
+// until the host has decided the game's setup, write it into the game and set the match up on its
+// stage. Without a setup (no lock-in, the session over) the match is set up as the menus left it.
+int sessionVsSetup(int stageKind)
+{
+    if (!S || !conf->lobby)
+        return stageKind;
+    BoLobby lb;
+    bo_session_lobby(S, &lb);
+    char line[200];
+    // The stage select leaves its pick at GameGlobal+0x14 +0x22 and calls the setup with 0 (seen
+    // in Dolphin); PPOnline's own call passes the stage (online_match.cpp afterSelStage, setupMatch).
+    u8* st = lobbyStageSel();
+    if (!bo_valid_stage_kind((u32)stageKind) && st)
+        stageKind = *(u16*)(st + 0x22);
+    if (!lb.setup) {
+        const bool picks = picksStage(lb);
+        const bool valid = bo_valid_stage_kind((u32)stageKind) != 0;
+        sprintf(line, "lobby: sqVsMelee's setup called with stage kind 0x%x (%s), picker %d", (u32)stageKind,
+                valid ? "valid" : "not a stage kind", picks ? 1 : 0);
+        logLine(line);
+        if (!lockIn(picks && valid ? (u16)stageKind : BO_NO_STAGE, picks && valid ? lobbyPickAsl() : 0)) {
+            logLine("lobby: the match is set up as the menus left it, without the session's setup");
+            return stageKind;
+        }
+        sprintf(line, "lobby: holding sqVsMelee's setup for game %u until the host has decided it (peer locked in: %u)",
+                lb.game, lb.remote_ready);
+        logLine(line);
+        const u32 t0 = ppw_time_ms();
+        u32 noteAt = t0 + 5000;
+        for (;;) {
+            const u32 tk = OSGetTick();
+            do
+                drain(nowUs());
+            while (OSGetTick() - tk < 2 * TICKS_PER_MS);
+            const u64 now = nowUs();
+            gapNote(now);
+            bo_session_poll(S, now);
+            noteState();
+            bo_session_lobby(S, &lb);
+            if (lb.setup || S->phase == BO_PH_ENDED || S->phase == BO_PH_ERROR)
+                break;
+            if ((int)(ppw_time_ms() - noteAt) >= 0) {
+                sprintf(line, "lobby: still holding for game %u's setup after %u ms (peer locked in: %u)", lb.game,
+                        ppw_time_ms() - t0, lb.remote_ready);
+                logLine(line);
+                peerLine("  peer");
+                noteAt += 5000;
+            }
+            VIWaitForRetrace();
+        }
+        sprintf(line, "lobby: held %u ms: %s", ppw_time_ms() - t0, lb.setup ? "the setup is here" : "the session is over");
+        logLine(line);
+        if (!lb.setup)
+            return stageKind;
+    }
+    lobbyApply(lb.setup, conf->rules, conf->direct);
+    built = true;
+    if (st)
+        *(u16*)(st + 0x22) = lb.setup->stage;
+    return lb.setup->stage;
+}
+
+void sessionVsSetupDone()
+{
+    if (S && built)
+        lobbyAfterSetup(&S->setup);
+}
+
+const unsigned char* sessionPadLayout(int player) { return S && built ? lobbyPadLayout(player) : 0; }

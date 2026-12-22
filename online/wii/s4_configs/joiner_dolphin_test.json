@@ -1,0 +1,1 @@
+{"role": "joiner", "localPort": 43211, "peer": "127.0.0.1:43210", "name": "S4 joiner", "pad": 0, "nwc24": true, "waitSeconds": 3600, "delay": 2, "testInput": true}

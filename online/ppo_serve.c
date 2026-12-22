@@ -1,0 +1,843 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 RJW34
+ *
+ * ppo_serve.c: see ppo_serve.h. GB below is upstream core/src/Online/GameBridge.cpp, OC
+ * OnlineClient.cpp, MM Matchmaking.cpp (upstream/brawlonline.net at 9e3d7a6).
+ *
+ * The search, as Brawl Online's Dolphin runs it (MatchState.mmState, Slippi's ProcessState):
+ *   FIND_OPPONENT         -> the network (if still starting), then mm_start     1 INITIALIZING
+ *   mm: connect, ticket   -> MM_CONNECTING, MM_JOINING                          1 INITIALIZING
+ *   mm: queued            -> MM_WAITING                                         2 MATCHMAKING
+ *   mm: matched, leaving  -> MM_LEAVING, then p2p_start (MM HandleConnecting)   3 OPPONENT_CONNECTING
+ *   P2P connected         -> p2p_release (the 500 ms settle, the polite ENet disconnect), then the
+ *                            session on the same port (OC OnConnected's Session::Start)
+ *                                                                               4 CONNECTION_SUCCESS
+ *   any failure                                                                 5 ERROR + the line
+ * MM sets ConnectionSuccess after the settle and before the hand-off, and GB reports it from then on
+ * (a failed hand-off as an error), so 4 is reported from the release on.
+ * The session gone (the peer left or timed out): the next GET_MATCH_STATE cleans up and answers
+ * IDLE, as GB does (Slippi's handleConnectionCleanup), and the CSS goes back to its prompt.
+ */
+#include <string.h>
+#include "ppo_serve.h"
+#include "p2p.h"
+#include "ppw_net.h"
+#ifdef _WIN32
+#include <stdio.h>
+#else
+int sprintf(char *out, const char *fmt, ...); /* the game's (MSL) on the Wii */
+#endif
+
+enum {
+	CMD_GET_MATCH_STATE = 0xB3, CMD_FIND_OPPONENT = 0xB4, CMD_GET_ONLINE_STATUS = 0xB9,
+	CMD_CLEANUP_CONNECTION = 0xBA, CMD_FETCH_CODE_SUGGESTION = 0xBE, CMD_GP_COMPLETE_STEP = 0xC0
+};
+enum { STATUS_OK = 0, STATUS_UNSUPPORTED = 0xFF };
+enum { MS_IDLE = 0, MS_INITIALIZING = 1, MS_MATCHMAKING = 2, MS_CONNECTING = 3, MS_CONNECTED = 4, MS_ERROR = 5 };
+enum { MODE_UNRANKED = 1, MODE_DIRECT = 2 };
+#define NAME_LEN 16
+#define CODE_LEN 9
+#define ERROR_LEN 120
+#define REQ_SLOTS 4u
+#define RESP_PAYLOAD 0x1F8u
+/* Mailbox */
+#define MB_REQ_WRITE 0x0
+#define MB_REQ_READ 0x4
+#define MB_RESP_COUNT 0x8
+#define MB_RESP_SEEN 0xC
+#define MB_REQ 0x10
+#define REQ_SIZE 0x80
+#define MB_RESP 0x210
+/* payloads */
+#define FO_CODE 4
+#define MS_PEER_NAME 4
+#define MS_PEER_CODE 0x24
+#define MS_ERROR_TEXT 0x38
+#define OS_NAME 2
+#define OS_CODE 0x22
+/* LOCAL: seq, state, localPort, remoteReady, disconnected, peerName (GB 197-198); Dolphin's part */
+#define L_STATE 0x04
+#define L_LOCAL_PORT 0x05
+#define L_REMOTE_READY 0x06
+#define L_DISCONNECTED 0x07
+#define L_PEER_NAME 0x08
+#define L_OURS_END 0x28
+/* LOCAL, the game's part: its lock-in (GB 197-216, 182, 410); Dolphin writes the desync byte */
+#define L_LOCK 0x28
+#define LK_READY 0x04
+#define LK_CSS 0x05
+#define LK_KIND 0x06
+#define LK_COSTUME 0x07
+#define LK_STAGE 0x08
+#define LK_ASL 0x0A
+#define LK_GAME 0x0B
+#define L_LOCK_TEAM 0x34
+#define L_LOCK_PAD 0x35
+#define L_OWN 0x40
+#define L_DESYNCED 0x7D
+#define L_LOCK_ASL_HIGH 0x1A0
+#define PV_CONTROLLER 0x3B
+#define PV_WII 0x01
+/* SESSION (GB 224-277) */
+#define S_STATE 0x04
+#define S_MODE 0x05
+#define S_GAME 0x06
+#define S_LAST_WINNER 0x07
+#define S_STAGE 0x08
+#define S_ASL 0x0A
+#define S_NUM_PLAYERS 0x0B
+#define S_PLAYERS 0x0C
+#define SP_SIZE 0x80
+#define SP_PRESENT 0
+#define SP_KIND 1
+#define SP_COSTUME 2
+#define SP_TEAM 3
+#define SP_NAME 4
+#define SP_CODE 0x24
+#define SP_PICKS_STAGE 0x36
+#define SP_PORT_VALUES 0x40
+#define S_TEAMS 0x210
+#define TEAMS_RAINBOW 1
+#define TEAMS_COLORS 2
+#define S_RULES 0x220
+#define S_PLAY 0x240
+#define RP_ANYONE_PICKS 0x36
+#define S_STAGES 0x280
+#define S_SPECIAL 0x2C0    /* v9: MatchRules SpecialBytes (8 rows, the stamina type), then BrawlRulesBytes at +0x26 */
+#define SPX_STAMINA_TYPE 8
+#define S_ASL_HIGH 0x2E5   /* v15: Special.aslHigh */
+#define SESSION_MAX 0x640
+#define NO_TEAM 0xFF
+#define PLAYERS 4
+
+enum { SR_IDLE, SR_NET, SR_MM, SR_P2P, SR_RELEASE, SR_SESSION, SR_ERROR };
+static const char *const SR_NAMES[] = {"idle", "waiting for the network", "mm", "P2P connecting",
+				       "releasing the port", "session", "error"};
+
+static struct {
+	PpoBlock b;
+	PpoAccount a;
+	PpoEnv env;
+	int account;          /* the account is complete */
+	int net;              /* 0 not started, 1 starting, 2 up, -1 failed */
+	int sr;               /* SR_* */
+	uint32_t sr_since;
+	MmState last_mm;
+	uint8_t mode, locked_char, costume, team;
+	char target[CODE_LEN + 1];
+	char error[ERROR_LEN];
+	int have_match;       /* mm_result() is this search's match */
+	BoSession *session;
+	int last_ms;          /* the last mmState answered (logged on a change) */
+	uint32_t status_asked, suggestions, unsupported;
+	uint32_t logged[8];   /* commands logged once */
+	uint8_t local_last[L_OURS_END];
+	uint8_t desynced_last;  /* the desync byte last written (the game's part of LOCAL) */
+	uint32_t lock_seq;      /* the game's lock-in last read (logged on a change) */
+	int local_written;
+	uint32_t local_seq;
+	uint8_t session_img[SESSION_MAX], session_last[SESSION_MAX];
+	int session_written;
+	uint32_t session_seq;
+} g;
+
+/* ---- big-endian memory, text */
+
+static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static void wr32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+}
+
+/* UTF-8 (the server's names) into UTF-16BE, at most max units with the NUL; a character outside
+ * the BMP or a broken sequence is '?'. */
+static void put_text(uint8_t *p, const char *s, int max)
+{
+	int o = 0;
+	const unsigned char *u = (const unsigned char *)s;
+	while (*u && o < max - 1) {
+		uint32_t c = *u++;
+		if (c >= 0x80) {
+			int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : -1;
+			uint32_t v = more == 1 ? c & 0x1F : more == 2 ? c & 0x0F : c & 0x07;
+			int k;
+			for (k = 0; k < more && (*u & 0xC0) == 0x80; ++k)
+				v = v << 6 | (*u++ & 0x3F);
+			c = more < 0 || k < more || v > 0xFFFF ? '?' : v;
+		}
+		p[2 * o] = (uint8_t)(c >> 8);
+		p[2 * o + 1] = (uint8_t)c;
+		++o;
+	}
+	p[2 * o] = p[2 * o + 1] = 0;
+}
+
+/* UTF-16BE into ASCII ('?' outside it), at most max units. */
+static void get_text(char *out, const uint8_t *p, int max)
+{
+	int i;
+	for (i = 0; i < max; ++i) {
+		const uint32_t c = (uint32_t)p[2 * i] << 8 | p[2 * i + 1];
+		if (!c)
+			break;
+		out[i] = c < 0x80 ? (char)c : '?';
+	}
+	out[i] = 0;
+}
+
+static void copy(char *dst, uint32_t cap, const char *src)
+{
+	uint32_t i = 0;
+	for (; src && src[i] && i + 1 < cap; ++i)
+		dst[i] = src[i];
+	dst[i] = 0;
+}
+
+static void say(const char *line)
+{
+	if (g.env.log)
+		g.env.log(g.env.ctx, line);
+}
+
+static int first_time(uint8_t cmd)
+{
+	const uint32_t bit = 1u << (cmd & 31);
+	if (g.logged[cmd >> 5] & bit)
+		return 0;
+	g.logged[cmd >> 5] |= bit;
+	return 1;
+}
+
+/* ---- the search */
+
+static void enter(int sr, const char *why)
+{
+	char line[300];
+	g.sr = sr;
+	g.sr_since = ppw_time_ms();
+	sprintf(line, "search: %s%s%s", SR_NAMES[sr], why && why[0] ? ": " : "", why ? why : "");
+	say(line);
+}
+
+static void fail(const char *text)
+{
+	copy(g.error, sizeof(g.error), text);
+	enter(SR_ERROR, text);
+}
+
+static int contains(const char *s, const char *part)
+{
+	for (; *s; ++s) {
+		const char *a = s, *b = part;
+		while (*b && *a == *b)
+			++a, ++b;
+		if (!*b)
+			return 1;
+	}
+	return 0;
+}
+
+/* mm refused the search (docs/AUTO_UPDATE_PLAN.md 2.8). An outdated build ("Close Dolphin and update to
+ * 0.2.N", BO mm messages.rs update_to; mm says the same to every engine without its own feed) or a
+ * netcode BO's side does not play ("<code> plays a newer version"): the line from the update check at
+ * boot when it has one (a manual install, or a restart to check again), else ours. The player never
+ * sees "Close Dolphin" on a Wii. */
+static void fail_refused(const char *text)
+{
+	char line[ERROR_LEN + 40];
+	const int outdated = contains(text, "Close Dolphin and update") || contains(text, "Close Emissary and update");
+	const int netcode = contains(text, "plays a newer version");
+	const char *ours = (outdated || netcode) && g.env.update_line ? g.env.update_line(g.env.ctx, netcode) : 0;
+	if (ours) {
+		sprintf(line, "%s (mm: %.60s)", ours, text);
+		say(line);
+		fail(ours);
+	} else if (outdated) {
+		sprintf(line, "mm says this build is outdated (%.60s)", text);
+		say(line);
+		fail("Brawl Online changed and Peak+ is not updated yet. Try again later.");
+	} else if (netcode) {
+		sprintf(line, "%.80s Peak+ is not updated for this yet.", text);
+		fail(line);
+	} else {
+		fail(text);
+	}
+}
+
+/* Slippi's cleanup (OC CleanupImpl, GS Stop): the search, the connection or the session dropped. */
+static void cleanup(const char *why)
+{
+	char line[200];
+	if (g.sr == SR_IDLE)
+		return;
+	sprintf(line, "cleanup (%s) from %s", why, SR_NAMES[g.sr]);
+	say(line);
+	if (g.sr == SR_MM || g.sr == SR_ERROR)
+		mm_stop();
+	if (g.sr == SR_P2P || g.sr == SR_RELEASE)
+		p2p_stop(1); /* "LEFT": we gave the match up (MM's gave-up note on the other side) */
+	if (g.session && g.env.stop)
+		g.env.stop(g.env.ctx, g.session);
+	g.session = 0;
+	g.have_match = 0;
+	g.error[0] = 0;
+	g.sr = SR_IDLE;
+}
+
+static void start_mm(void)
+{
+	MmConfig c;
+	MmUser u;
+	char line[200];
+	memset(&c, 0, sizeof(c));
+	if (ppw_resolve(g.a.server, &c.server_host) != 0) {
+		sprintf(line, "Could not find the server %s.", g.a.server);
+		fail(line);
+		return;
+	}
+	c.server_port = g.a.port ? g.a.port : 43113;
+	c.app_version = g.a.app_version[0] ? g.a.app_version : "0.1.0";
+	c.engine_version = "0.1.0";
+	c.netcode = g.a.netcode ? g.a.netcode : 2;
+	u.uid = g.a.uid;
+	u.play_key = g.a.play_key;
+	u.connect_code = g.a.connect_code;
+	u.display_name = g.a.display_name;
+	g.last_mm = MM_IDLE;
+	if (mm_start(&c, &u, g.mode, g.mode == MODE_DIRECT ? g.target : "") != 0) {
+		fail(mm_error()[0] ? mm_error() : "The search did not start.");
+		return;
+	}
+	sprintf(line, "%s for %s, from port %u", g.mode == MODE_DIRECT ? "Direct" : "Unranked",
+		g.mode == MODE_DIRECT ? g.target : "anyone", mm_result()->local_port);
+	enter(SR_MM, line);
+}
+
+static void search_step(void)
+{
+	char line[300];
+	int i;
+	if (g.net == 1) {
+		const int r = ppw_net_ready();
+		if (r > 0) {
+			g.net = 2;
+			say("network up");
+		} else if (r < 0) {
+			g.net = -1;
+			say("the network did not come up");
+		}
+	}
+	switch (g.sr) {
+	case SR_NET:
+		if (g.net == 2)
+			start_mm();
+		else if (g.net < 0)
+			fail("The network did not come up. Check the Wii's internet settings.");
+		break;
+	case SR_MM: {
+		const MmState s = mm_poll();
+		if (s != g.last_mm) {
+			static const char *const names[] = {"idle", "connecting to mm", "ticket sent", "queued",
+							    "matched, leaving mm", "matched", "error"};
+			sprintf(line, "mm: %s", names[s]);
+			say(line);
+			g.last_mm = s;
+		}
+		if (s == MM_LEAVING || s == MM_MATCHED)
+			g.have_match = 1;
+		if (s == MM_ERROR) {
+			fail_refused(mm_error());
+		} else if (s == MM_MATCHED) {
+			const MmResult *r = mm_result();
+			sprintf(line, "match %s, we are %s", r->match_id, r->is_host ? "the host (P1)" : "the joiner (P2)");
+			say(line);
+			for (i = 0; i < r->player_count; ++i) {
+				sprintf(line, "  P%u %s %s at %s (LAN %s)%s", r->players[i].port, r->players[i].display_name,
+					r->players[i].connect_code, r->players[i].ip, r->players[i].ip_lan,
+					r->players[i].is_local ? " (us)" : "");
+				say(line);
+			}
+			if (p2p_start(r) != 0)
+				fail(p2p_error());
+			else
+				enter(SR_P2P, 0);
+		}
+		break;
+	}
+	case SR_P2P: {
+		const P2pState s = p2p_poll();
+		if (s == P2P_CONNECTED) {
+			sprintf(line, "connected to %s after %u ms", p2p_remote_address(0), ppw_time_ms() - g.sr_since);
+			p2p_release();
+			enter(SR_RELEASE, line);
+		} else if (s == P2P_ERROR) {
+			fail(p2p_error());
+		}
+		break;
+	}
+	case SR_RELEASE: {
+		const P2pState s = p2p_poll();
+		uint32_t host;
+		uint16_t port;
+		char why[200];
+		if (s == P2P_ERROR) {
+			fail(p2p_error());
+			break;
+		}
+		if (s != P2P_RELEASED)
+			break;
+		if (p2p_remote_endpoint(0, &host, &port) != 0) {
+			fail("The other player's address was lost.");
+			break;
+		}
+		why[0] = 0;
+		g.session = g.env.start ? g.env.start(g.env.ctx, mm_result(), host, port, why) : 0;
+		if (!g.session) {
+			/* GB MatchStateResponse: connected, but the session did not start */
+			sprintf(line, "Could not start the game: %s", why[0] ? why : "no session");
+			fail(line);
+			break;
+		}
+		{
+			const uint8_t *q = (const uint8_t *)&host; /* network order: a.b.c.d in memory */
+			sprintf(line, "port %u released after %u ms; the session with %u.%u.%u.%u:%u", ppw_sock_port(),
+				ppw_time_ms() - g.sr_since, q[0], q[1], q[2], q[3], port);
+		}
+		enter(SR_SESSION, line);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+/* ---- the answers */
+
+/* GB MatchStateResponse */
+static int match_state(uint8_t *p)
+{
+	const BoSession *s = g.session;
+	const MmResult *r = g.have_match ? mm_result() : 0;
+	int ms, i;
+	switch (g.sr) {
+	case SR_NET:
+		ms = MS_INITIALIZING;
+		break;
+	case SR_MM:
+		ms = g.last_mm == MM_WAITING ? MS_MATCHMAKING : g.have_match ? MS_CONNECTING : MS_INITIALIZING;
+		break;
+	case SR_P2P:
+		ms = MS_CONNECTING;
+		break;
+	case SR_RELEASE:
+	case SR_SESSION:
+		ms = MS_CONNECTED;
+		break;
+	case SR_ERROR:
+		ms = MS_ERROR;
+		break;
+	default:
+		ms = MS_IDLE;
+		break;
+	}
+	p[0] = (uint8_t)ms;
+	p[1] = r ? (r->is_host ? 1 : 2) : 0;
+	/* GB SessionPhase: 0 none, 1 connecting (the lobby, the match start), 3 plugged (running) */
+	p[2] = !s || s->phase >= BO_PH_ENDED ? 0 : s->phase == BO_PH_RUNNING ? 3 : 1;
+	p[3] = 0;
+	put_text(p + MS_PEER_NAME, "", NAME_LEN);
+	put_text(p + MS_PEER_CODE, "", CODE_LEN);
+	for (i = 0; r && i < r->player_count; ++i) {
+		if (!r->players[i].is_local) {
+			put_text(p + MS_PEER_NAME, r->players[i].display_name, NAME_LEN);
+			put_text(p + MS_PEER_CODE, r->players[i].connect_code, CODE_LEN);
+			break;
+		}
+	}
+	if (ms == MS_ERROR)
+		put_text(p + MS_ERROR_TEXT, g.error, ERROR_LEN);
+	return ms;
+}
+
+static void log_match_state(uint32_t seq, const char *what, int ms)
+{
+	static const char *const names[] = {"IDLE", "INITIALIZING", "MATCHMAKING", "OPPONENT_CONNECTING",
+					    "CONNECTION_SUCCESS", "ERROR"};
+	char line[300];
+	if (ms == g.last_ms)
+		return;
+	g.last_ms = ms;
+	sprintf(line, "request %u %s -> mmState %d %s%s%s", seq, what, ms, names[ms], ms == MS_ERROR ? ": " : "",
+		ms == MS_ERROR ? g.error : "");
+	say(line);
+}
+
+/* GB FindOpponent: a new search always starts over (the old search or connection dropped first). */
+static void find_opponent(const uint8_t *in)
+{
+	static const char *const modes[] = {"Ranked", "Unranked", "Direct", "Teams", "?", "2v2", "pair"};
+	char line[300];
+	cleanup("a new search");
+	g.mode = in[0];
+	g.locked_char = in[1];
+	g.costume = in[2];
+	g.team = in[3];
+	get_text(g.target, in + FO_CODE, CODE_LEN);
+	sprintf(line, "FIND_OPPONENT: mode %u (%s), locked char 0x%02x, costume %u, team %u, code \"%s\". So far %u "
+		      "status, %u code suggestion, %u other unsupported requests",
+		g.mode, g.mode < 7 ? modes[g.mode] : "?", g.locked_char, g.costume, g.team, g.target, g.status_asked,
+		g.suggestions, g.unsupported);
+	say(line);
+	g.last_ms = -1;
+	if (g.mode != MODE_DIRECT && g.mode != MODE_UNRANKED)
+		fail("Peak+ on the Wii plays Direct and Unranked only, for now.");
+	else if (!g.account)
+		fail("No account in /Project+/ppw_net.json (server, uid, playKey).");
+	else if (g.mode == MODE_DIRECT && !g.target[0])
+		fail("No connect code.");
+	else if (g.net == 2)
+		start_mm();
+	else if (g.net < 0)
+		fail("The network did not come up. Check the Wii's internet settings.");
+	else
+		enter(SR_NET, 0);
+}
+
+/* GB WriteResponse: the payload, then seq, cmd and status, respCount last (the game acts on it). */
+static void respond(uint32_t seq, uint8_t cmd, uint8_t status, const uint8_t *payload)
+{
+	uint8_t *resp = g.b.mailbox + MB_RESP;
+	memcpy(resp + 8, payload, RESP_PAYLOAD);
+	wr32(resp, seq);
+	resp[4] = cmd;
+	resp[5] = status;
+	wr32(g.b.mailbox + MB_RESP_COUNT, rd32(g.b.mailbox + MB_RESP_COUNT) + 1);
+}
+
+/* GB Service: requests in order, at most one response per frame and never over one the game has
+ * not taken; CLEANUP_CONNECTION (and GP_COMPLETE_STEP, Ranked's) without an answer. */
+static void service(void)
+{
+	static uint8_t p[RESP_PAYLOAD];
+	uint8_t *mb = g.b.mailbox;
+	char line[300];
+	const uint32_t wr = rd32(mb + MB_REQ_WRITE);
+	uint32_t rd = rd32(mb + MB_REQ_READ);
+	int responded = 0;
+	if (wr == rd)
+		return;
+	if (wr < rd) {
+		wr32(mb + MB_REQ_READ, wr); /* the game's count started over (never within a boot): resync */
+		return;
+	}
+	if (wr - rd > REQ_SLOTS) {
+		/* posted before we were there (our module links 20 s after boot): the oldest are gone */
+		sprintf(line, "%u request(s) were overwritten before they were read (posted %u, read %u)",
+			wr - rd - REQ_SLOTS, wr, rd);
+		say(line);
+		rd = wr - REQ_SLOTS;
+	}
+	while (rd < wr) {
+		const uint32_t seq = rd + 1;
+		const uint8_t *slot = mb + MB_REQ + ((seq - 1) % REQ_SLOTS) * REQ_SIZE;
+		const uint8_t cmd = slot[4];
+		const uint8_t *in = slot + 8;
+		const int needs = cmd != CMD_CLEANUP_CONNECTION && cmd != CMD_GP_COMPLETE_STEP;
+		if (rd32(slot) != seq) {
+			rd = seq; /* overwritten by a newer request, or not fully written: skipped */
+			continue;
+		}
+		if (needs && (responded || rd32(mb + MB_RESP_COUNT) != rd32(mb + MB_RESP_SEEN)))
+			break;
+		memset(p, 0, sizeof(p));
+		switch (cmd) {
+		case CMD_GET_ONLINE_STATUS:
+			/* (asked once a second on the menus: logged the first time) */
+			p[0] = 1; /* logged in: the online modes unlock (OnlineMenu::modesLocked) */
+			put_text(p + OS_NAME, g.a.display_name[0] ? g.a.display_name : "Wii", NAME_LEN);
+			put_text(p + OS_CODE, g.a.connect_code, CODE_LEN);
+			respond(seq, cmd, STATUS_OK, p);
+			if (g.status_asked++ == 0) {
+				sprintf(line, "request %u GET_ONLINE_STATUS -> state 1, name \"%s\", code \"%s\"%s", seq,
+					g.a.display_name[0] ? g.a.display_name : "Wii", g.a.connect_code,
+					g.account ? "" : " (no account: a search will say so)");
+				say(line);
+			}
+			break;
+		case CMD_FIND_OPPONENT:
+			find_opponent(in);
+			log_match_state(seq, "FIND_OPPONENT", match_state(p));
+			respond(seq, CMD_GET_MATCH_STATE, STATUS_OK, p); /* answered with a match state */
+			break;
+		case CMD_GET_MATCH_STATE:
+			/* GB: the session over (the peer left or went silent): clean up, read as IDLE */
+			if (g.sr == SR_SESSION && g.session && g.session->phase >= BO_PH_ENDED) {
+				sprintf(line, "the session is over (%s): cleaning up", g.session->error[0] ? g.session->error : "-");
+				say(line);
+				cleanup("the session ended");
+			}
+			log_match_state(seq, "GET_MATCH_STATE", match_state(p));
+			respond(seq, cmd, STATUS_OK, p);
+			break;
+		case CMD_CLEANUP_CONNECTION:
+			sprintf(line, "request %u CLEANUP_CONNECTION (no answer)", seq);
+			say(line);
+			cleanup("CLEANUP_CONNECTION");
+			g.last_ms = -1;
+			break;
+		case CMD_GP_COMPLETE_STEP:
+			if (first_time(cmd)) {
+				sprintf(line, "request %u GP_COMPLETE_STEP (no answer, as GameBridge; logged once)", seq);
+				say(line);
+			}
+			break;
+		default:
+			respond(seq, cmd, STATUS_UNSUPPORTED, p);
+			if (cmd == CMD_FETCH_CODE_SUGGESTION)
+				++g.suggestions;
+			else
+				++g.unsupported;
+			if (first_time(cmd)) {
+				sprintf(line, "request %u cmd 0x%02x -> 0xFF unsupported (later ones counted, not logged)", seq, cmd);
+				say(line);
+			}
+			break;
+		}
+		if (needs)
+			responded = 1;
+		rd = seq;
+	}
+	wr32(mb + MB_REQ_READ, rd);
+}
+
+/* ---- LOCAL and SESSION (GB SyncSession) */
+
+/* The session's players by in-game port: a 1v1's host is P1 (GB 2768-2776). */
+static const MmPlayer *port_player(const MmResult *r, int port)
+{
+	int i;
+	for (i = 0; i < r->player_count; ++i) {
+		const int host = (r->players[i].is_local != 0) == (r->is_host != 0);
+		if (host == (port == 0))
+			return &r->players[i];
+	}
+	return 0;
+}
+
+/* AslWord (GameplaySession.h 366): the low byte, and above it the buttons of the high byte unless
+ * the low byte is a secret stage's (0x80) */
+static uint16_t asl_word(uint8_t low, uint8_t high) { return (low & 0x80) ? low : (uint16_t)((high & 0x1F) << 8 | low); }
+
+/* GB SyncSession's lock-in (2621-2671): what the game's CSS wrote into LOCAL (only the character
+ * select writes it), into the session every step; the session plays our player from the
+ * controller that locked in (GS LocalPad: the lock-in's pad 0-7, else the config's). */
+static void read_lock(BoSession *s)
+{
+	const uint8_t *lk = g.b.local + L_LOCK;
+	BoLock l;
+	uint32_t seq, i;
+	uint8_t pad;
+	if (g.b.local_size < L_OWN + BO_PORT_VALUES_SIZE)
+		return;
+	seq = rd32(lk);
+	if (!seq)
+		return;
+	memset(&l, 0, sizeof(l));
+	l.ready = lk[LK_READY] != 0;
+	l.css = lk[LK_CSS];
+	l.kind = lk[LK_KIND];
+	l.costume = lk[LK_COSTUME];
+	l.stage = (uint16_t)(lk[LK_STAGE] << 8 | lk[LK_STAGE + 1]);
+	l.asl_high = g.b.version >= 15 && g.b.local_size > L_LOCK_ASL_HIGH;
+	l.asl = asl_word(lk[LK_ASL], l.asl_high ? g.b.local[L_LOCK_ASL_HIGH] : 0);
+	l.game = lk[LK_GAME];
+	l.team = g.b.local[L_LOCK_TEAM];
+	for (i = 0; i < BO_PORT_VALUES_SIZE; ++i)
+		l.pv[i] = g.b.local[L_OWN + i];
+	pad = g.b.local[L_LOCK_PAD];
+	/* set from the controller itself, whatever the game wrote there */
+	l.pv[PV_CONTROLLER] = pad >= 4 && pad < 8 ? PV_WII : 0;
+	bo_session_set_lock(s, &l);
+	if (pad < 8)
+		s->cfg.local_pad = pad;
+	if (seq != g.lock_seq) {
+		char line[200];
+		g.lock_seq = seq;
+		sprintf(line, "LOCAL lock-in #%u: %s for game %u, char %02x costume %u, stage %04x asl %04x, controller %u%s", seq,
+			l.ready ? "ready" : "not ready", l.game, l.kind, l.costume, l.stage, l.asl, pad,
+			pad >= 4 && pad < 8 ? " (a Wii Remote: Peak+ plays GameCube controllers only, the match will not sync)" : "");
+		say(line);
+	}
+}
+
+static void sync(void)
+{
+	const BoSession *s = g.session;
+	const MmResult *r = g.have_match ? mm_result() : 0;
+	const int active = s && s->phase < BO_PH_ENDED;
+	const int in_match = active && s->phase >= BO_PH_BARRIER && s->phase <= BO_PH_RUNNING;
+	BoLobby lb;
+	uint8_t local[L_OURS_END];
+	uint8_t *o = g.session_img;
+	const uint32_t size = g.b.session_size < SESSION_MAX ? g.b.session_size : SESSION_MAX;
+	int i;
+	memset(&lb, 0, sizeof(lb));
+	if (active)
+		read_lock(g.session);
+	if (active)
+		bo_session_lobby(s, &lb);
+	/* LOCAL, Dolphin's bytes only (the rest is the game's) */
+	memset(local, 0, sizeof(local));
+	local[L_STATE] = !active ? 0 : in_match ? 3 : s->phase >= BO_PH_CONNECTED && !s->peer_left ? 2 : 1;
+	local[L_LOCAL_PORT] = active ? s->local_slot : 0xFF;
+	local[L_REMOTE_READY] = active && lb.remote_ready;
+	local[L_DISCONNECTED] = s && s->disconnected;
+	put_text(local + L_PEER_NAME, "", NAME_LEN);
+	if (active && r) {
+		const MmPlayer *peer = port_player(r, s->local_slot ? 0 : 1);
+		if (peer)
+			put_text(local + L_PEER_NAME, peer->display_name, NAME_LEN);
+	}
+	if (g.b.local_size >= L_OURS_END && (!g.local_written || memcmp(local + 4, g.local_last + 4, L_OURS_END - 4))) {
+		memcpy(g.b.local + 4, local + 4, L_OURS_END - 4);
+		memcpy(g.local_last, local, sizeof(local));
+		g.local_written = 1;
+		wr32(g.b.local, ++g.local_seq);
+	}
+	/* the desync byte, in the game's part (GB writes it every frame; 1: DESYNC DETECTED) */
+	if (g.b.local_size > L_DESYNCED && (s && s->desynced) != g.desynced_last) {
+		g.desynced_last = s && s->desynced;
+		g.b.local[L_DESYNCED] = g.desynced_last;
+	}
+	/* SESSION: never while a match runs (the same on both machines for the whole match) */
+	if (in_match || size < S_RULES)
+		return;
+	memset(o, 0, size);
+	if (active) {
+		/* SS_MATCH_READY once the game's setup is decided and the peer is heard (the game leaves
+		 * its CSS for the match then), else SS_LOBBY */
+		const BoMatchSetup *st = lb.setup;
+		const int connected = s->phase >= BO_PH_CONNECTED && !s->peer_left;
+		int highest = 0;
+		o[S_STATE] = st && connected ? 2 : 1;
+		o[S_MODE] = g.mode;
+		o[S_GAME] = (uint8_t)lb.game;
+		o[S_LAST_WINNER] = lb.last_winner;
+		o[S_STAGE] = (uint8_t)((st ? st->stage : BO_NO_STAGE) >> 8);
+		o[S_STAGE + 1] = (uint8_t)(st ? st->stage : BO_NO_STAGE);
+		o[S_ASL] = st ? (uint8_t)st->asl : 0;
+		if (st && g.b.version >= 9 && size > S_ASL_HIGH)
+			o[S_ASL_HIGH] = (st->asl & 0x80) ? 0 : (uint8_t)((st->asl >> 8) & 0x1F);
+		/* the highest present port + 1 (ppom.h); before the setup the player count */
+		for (i = 0; st && i < PLAYERS; ++i) {
+			if (st->players[i].present)
+				highest = i + 1;
+		}
+		o[S_NUM_PLAYERS] = (uint8_t)(highest ? highest : 2);
+		if (st && st->teams && size > S_TEAMS)
+			o[S_TEAMS] = st->team_colors ? TEAMS_COLORS : TEAMS_RAINBOW;
+		for (i = 0; i < PLAYERS; ++i) {
+			uint8_t *pl = o + S_PLAYERS + i * SP_SIZE;
+			const MmPlayer *mp = r && i < 2 ? port_player(r, i) : 0;
+			const BoSetupPlayer *sp = st && st->players[i].present ? &st->players[i] : 0;
+			pl[SP_PRESENT] = sp != 0;
+			pl[SP_KIND] = sp ? sp->kind : 0xFF;
+			pl[SP_COSTUME] = sp ? sp->costume : 0;
+			pl[SP_TEAM] = sp && st->teams ? sp->team : NO_TEAM;
+			pl[SP_PICKS_STAGE] = (lb.pickers >> i) & 1;
+			put_text(pl + SP_NAME, mp ? mp->display_name : "", NAME_LEN);
+			put_text(pl + SP_CODE, mp ? mp->connect_code : "", CODE_LEN);
+			if (sp)
+				memcpy(pl + SP_PORT_VALUES, sp->pv, BO_PORT_VALUES_SIZE);
+		}
+		/* the session's rules, from mm's ticket (MatchRules SessionBytes) */
+		if (r && r->rules.present && size >= S_PLAY) {
+			const MmRules *ru = &r->rules;
+			uint8_t *b = o + S_RULES;
+			b[0] = 1;
+			b[1] = ru->style;
+			b[2] = ru->stocks;
+			b[3] = ru->time_minutes;
+			b[4] = ru->damage_ratio;
+			b[5] = ru->team_attack != 0;
+			b[6] = ru->pause_normal != 0;
+			b[7] = ru->item_frequency;
+			memcpy(b + 8, ru->item_switch, 8);
+			b[0x10] = ru->hazards != 0;
+			b[0x11] = ru->auto_l_cancel != 0;
+			b[0x12] = ru->input_assist != 0;
+			memcpy(b + 0x18, ru->hazard_stages, MM_HAZARD_STAGES);
+			/* v9: SpecialBytes: no special row (mm.c refuses rules with one), stamina type 1 (the
+			 * game's set rule +7 = type - 1); BrawlRulesBytes all 0 (score display off, damage gauge
+			 * on, no MK stage clause: mm.c refuses the others) */
+			if (g.b.version >= 9 && size > S_SPECIAL + SPX_STAMINA_TYPE)
+				o[S_SPECIAL + SPX_STAMINA_TYPE] = 1;
+		}
+		/* v10: anyone picks (Direct): the flag, and the match's stages as the starters */
+		if (s->cfg.anyone_picks && g.b.version >= 10 && size >= S_STAGES + 0x20) {
+			uint32_t k;
+			o[S_PLAY + RP_ANYONE_PICKS] = 1;
+			for (k = 0; k < lb.num_stages; ++k) {
+				if (lb.stages[k] < 0x100)
+					o[S_STAGES + lb.stages[k] / 8] |= (uint8_t)(1u << (lb.stages[k] % 8));
+			}
+		}
+	} else {
+		o[S_STAGE] = o[S_STAGE + 1] = 0xFF;
+		o[S_LAST_WINNER] = 0xFF;
+		for (i = 0; i < PLAYERS; ++i)
+			o[S_PLAYERS + i * SP_SIZE + SP_TEAM] = NO_TEAM;
+	}
+	if (g.session_written && !memcmp(o + 4, g.session_last + 4, size - 4))
+		return;
+	memcpy(g.b.session + 4, o + 4, size - 4);
+	memcpy(g.session_last, o, size);
+	g.session_written = 1;
+	wr32(g.b.session, ++g.session_seq);
+}
+
+/* ---- entry points */
+
+void ppo_serve_init(const PpoBlock *block, const PpoAccount *account, const PpoEnv *env)
+{
+	char line[300];
+	memset(&g, 0, sizeof(g));
+	g.b = *block;
+	g.a = *account;
+	g.env = *env;
+	g.last_ms = -1;
+	g.account = g.a.server[0] && g.a.uid[0] && g.a.play_key[0];
+	if (g.account)
+		g.net = ppw_net_init() == 0 ? 1 : -1;
+	sprintf(line, "PPOM v%u: LOCAL %u bytes, SESSION %u bytes. Online as \"%s\" (code \"%s\"); %s", g.b.version,
+		g.b.local_size, g.b.session_size, g.a.display_name[0] ? g.a.display_name : "Wii", g.a.connect_code,
+		!g.account ? "no account (server, uid, playKey): searches answer an error"
+		: g.net == 1 ? "starting the network for searches through mm"
+			     : "the network did not start");
+	say(line);
+	if (g.account) {
+		sprintf(line, "mm at %s:%u, app version %s, netcode %u", g.a.server, g.a.port ? g.a.port : 43113,
+			g.a.app_version[0] ? g.a.app_version : "0.1.0", g.a.netcode ? g.a.netcode : 2);
+		say(line);
+	}
+}
+
+void ppo_serve_step(void)
+{
+	if (!g.b.mailbox)
+		return;
+	search_step();
+	service();
+	sync();
+}
+
+int ppo_serve_mm_state(void)
+{
+	static uint8_t p[RESP_PAYLOAD];
+	return match_state(p);
+}
+
+const BoSession *ppo_serve_session(void) { return g.session; }

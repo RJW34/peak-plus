@@ -1,0 +1,76 @@
+Peak+ (github.com/RJW34/peak-plus; formerly pplus-wii-online)
+Copyright (C) 2026 RJW34
+Licensed under the GNU General Public License, version 2 or (at your option) any later
+version. See LICENSE.
+
+This project builds on the work of others. None of them is affiliated with or endorses it.
+
+What a release contains
+  PPS1.rel and PPWNET_main.rel are this project's code (GPL-2.0-or-later) with ENet, xxHash,
+  Monocypher's Ed25519 check and liblzma's SHA-256 compiled in (below; PPS1.rel has only the
+  SHA-256). PPOnlineMain.rel is Brawl Online's PPOnline plugin, built from their source
+  unchanged (MIT, below). The release zip carries every licence text named here in licenses/, and
+  a -source zip of this repository at the commit it was built from goes with it. No game data,
+  code or assets of Nintendo's or of the Project+ Development Team are included.
+
+Brawl Online (https://github.com/sarahkittyy/brawlonline.net, at the commit in upstream.lock)
+  - PPOnline (game-code/PPOnline), MIT License (their game-code/LICENSE, "Copyright (c) 2023 Sammi
+    Husky", and game-code/NOTICE, which credits the Brawlback-asm fork it comes from).
+    online/ppo/build.sh builds it with its Project+-only build switches set and nothing else
+    changed, and a release ships it as PPOnlineMain.rel. That build also compiles one small runtime
+    file from BrawlHeaders (PowerPC_EABI_Support/Runtime/Src/global_destructor_chain.c, the global
+    destructor list), a repository Brawl Online's NOTICE lists as having no licence file. Brawl
+    Online's own PPOnline.rel is built the same way.
+  - The game addresses (Super Smash Bros. Brawl NTSC-U revision 1), the match start and pacing,
+    the setup comparison, the fighter fields and frame checksum, the stage clock, and the session
+    protocol that online/match ports to C follow Brawl Online's gameplay session (core/,
+    GPL-2.0-or-later), its Dolphin HLE hooks (dolphin/, GPL-2.0-or-later), its game code (MIT)
+    and its documentation. The symbol map the plugins link against (BrawlHeaders, RSBE01.lst) is
+    used at build time and is not included here.
+  - online/match/test compiles, at test time and from upstream/, Brawl Online's PeerData.cpp,
+    functions copied out of their GameplaySession.cpp, the GekkoNet library their Dolphin carries
+    (BSD 2-Clause License, see its LICENSE there) and picojson (BSD 2-Clause License). None of it is
+    stored here or shipped. online/match/bo_gekko.c writes and reads GekkoNet's messages in
+    GekkoNet's layout.
+
+Syriinge (https://github.com/Sammi-Husky/Syriinge), MIT License, Copyright (c) 2023 Sammi Husky
+  PPS1 is a Syriinge plugin: s1/source/rel.cpp and s1/source/s1.cpp declare Syriinge's CoreApi
+  and PluginMeta layout to talk to it.
+
+Brawlback (https://github.com/Brawlback-Team)
+  The offsets of the match scene's start and exit in sora_scene come from Brawlback's online
+  plugin, by way of Brawl Online.
+
+ENet 1.3.13 (http://enet.bespin.org/), MIT License, Copyright (c) 2002-2015 Lee Salzman
+  Vendored in online/enet/ (license in online/enet/LICENSE). enet.h gains an ENET_PPW include of
+  the socket-layer hook (online/enet/ppw.c, ppw.h), which is part of this project; the other files
+  are unmodified. Brawl Online uses ENet too; the Wii client speaks its matchmaking and P2P
+  protocol, as described in docs/WII_CLIENT_PROTOCOL.md.
+
+xxHash 0.8.2 (https://github.com/Cyan4973/xxHash), BSD 2-Clause License, Copyright (C) 2012-2021
+  Yann Collet
+  Vendored as online/match/xxhash.h (license in its header), with one change: an #ifndef around
+  XXH_ALIGN so the Wii build can turn its alignment off (marked in the file). XXH3 for the setup hash
+  Brawl Online compares (online/match/bo_setup_hash.c). Copied from the copy Apache Arrow vendors.
+
+Monocypher 4.0.2 (https://monocypher.org/), BSD 2-Clause License or CC0-1.0 (the user's choice),
+  Copyright (c) 2017-2020 Loup Vaillant
+  Vendored as online/crypto/monocypher.c and monocypher.h (licence in monocypher.c's header): the
+  part that checks an Ed25519 signature (with its SHA-512), for the auto-updater's signed manifest.
+  Taken from the unmodified copy Brawl Online's Dolphin vendors (dolphin/Externals/monocypher);
+  functions nothing calls are removed and the header is ours, as the file's header says.
+
+liblzma 5.2.4 SHA-256 (https://tukaani.org/xz/), public domain, by Kevin Springle, Wei Dai,
+  Igor Pavlov and Lasse Collin
+  Vendored as online/crypto/sha256.c (its header says so), changed to stand alone without libc, as
+  the file's header lists. Taken from the copy Brawl Online's Dolphin vendors
+  (dolphin/Externals/liblzma/check/sha256.c). The auto-updater and PPS1 hash the files with it.
+
+SlippWii (https://github.com/2gifts/SlippWii), GPL-2.0
+  The idea and inspiration: Slippi online on a real Wii. online/mm.c's client state machine follows
+  SlippWii's so_mm.c and Slippi's SlippiMatchmaking.cpp.
+
+art/: the Peak+ logo and its Homebrew Channel icon are the project owner's.
+
+Project+ is by the Project+ Development Team. Super Smash Bros. Brawl and Wii are trademarks of
+Nintendo.

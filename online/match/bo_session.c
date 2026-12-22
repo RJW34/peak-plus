@@ -1,0 +1,1794 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 RJW34
+ *
+ * bo_session.c: see bo_session.h. GS = upstream core/src/Rollback/GameplaySession.cpp at 9e3d7a6.
+ * Plain C99 for the Wii (kuribo clang) and the PC: no floats, no 64-bit multiply or divide, no
+ * allocation; memcpy/memset/memcmp/strlen only.
+ */
+#include <string.h>
+#include "bo_session.h"
+
+/* GS:3194-3195, 4661-4702, 12768-13095; Timeouts.h; PeerData.h:123, 130 */
+#define STATE_TICK_US 50000u
+#define STATE_REPEATS 2
+#define STATE_KEEPALIVE_US 500000u
+#define PING_US 200000u
+#define PING_RUNNING_US 1000000u
+#define WAIT_US 60000000u         /* barrier, start barrier, the joiner's wait for the init block */
+#define NEVER_HEARD_US 20000000u  /* Online::PEER_NEVER_HEARD_TIMEOUT_MS */
+#define MAX_RTT_US 5000000         /* PeerData::MAX_RTT_MS */
+#define PONG_BURST_US 50000u       /* PeerData::PONG_BURST_MS */
+#define START_FRAME BO_SETUP_START_FRAME
+#define END_AFTER_GAME_SET (7 + 12) /* GS:111, MAX_ROLLBACK_FRAMES + 12 */
+#define FRAME_US 16683u           /* one NTSC frame (1001/60 ms), for the log's pass timing */
+#define LATE_US 2000u             /* GS:6305 LATE_MS: a frame this much over its schedule is late */
+#define TIME_SYNC_INTERVAL 30     /* GS:7348 */
+#define HARD_SYNC_UNTIL 120       /* GS:7354 */
+/* PPOnline's SESSION bytes the game writes at a pause-screen (or Unranked client-pause) quit that
+ * ends the match for everyone: the quitter's port + 1, and 1 when L+R+Y were held with it or up to
+ * 10 frames after (P+'s salty runback). GameBridge.h:58-70, ppom.h:896-902. */
+#define SESSION_QUIT_BY 0x21Du
+#define SESSION_QUIT_RUNBACK 0x21Eu
+
+enum { MS_DONE, MS_WAIT, MS_ERROR };
+
+/* ---- log lines (no printf on the Wii) */
+
+typedef struct {
+	char b[240];
+	uint32_t n;
+} Line;
+
+static void ls(Line *l, const char *t)
+{
+	while (*t && l->n + 1 < sizeof(l->b))
+		l->b[l->n++] = *t++;
+	l->b[l->n] = 0;
+}
+
+static void lu(Line *l, uint32_t v)
+{
+	char d[11];
+	int i = 10;
+	d[i] = 0;
+	do {
+		d[--i] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v);
+	ls(l, d + i);
+}
+
+/* signed, with its sign: -2, +0, +3 */
+static void ld(Line *l, int32_t v)
+{
+	ls(l, v < 0 ? "-" : "+");
+	lu(l, v < 0 ? 0u - (uint32_t)v : (uint32_t)v);
+}
+
+static void lx(Line *l, uint64_t v, int digits)
+{
+	/* in 32-bit halves: a variable 64-bit shift is a compiler runtime call on a 32-bit PowerPC */
+	static const char hexd[] = "0123456789abcdef";
+	const uint32_t hi = (uint32_t)(v >> 32), lo = (uint32_t)v;
+	char d[17];
+	int i;
+	if (digits == 0) { /* fmt's {:#x} */
+		uint32_t t = hi ? hi : lo;
+		ls(l, "0x");
+		digits = hi ? 9 : 1;
+		while (t >>= 4)
+			++digits;
+	}
+	for (i = 0; i < digits; ++i) {
+		const int sh = 4 * (digits - 1 - i);
+		d[i] = hexd[(sh >= 32 ? hi >> (sh - 32) : lo >> sh) & 0xF];
+	}
+	d[digits] = 0;
+	ls(l, d);
+}
+
+static void emit(BoSession *s, Line *l)
+{
+	if (s->env.log)
+		s->env.log(s->env.ctx, l->b);
+}
+
+static void say(BoSession *s, const char *a, const char *b)
+{
+	Line l = {{0}, 0};
+	ls(&l, a);
+	if (b)
+		ls(&l, b);
+	emit(s, &l);
+}
+
+static void copy_str(char *dst, uint32_t cap, const char *src)
+{
+	uint32_t i = 0;
+	while (src[i] && i + 1 < cap) {
+		dst[i] = src[i];
+		++i;
+	}
+	dst[i] = 0;
+}
+
+/* ---- time */
+
+static uint32_t now_ms(BoSession *s, uint64_t now)
+{
+	if (now > s->ms_base_us) {
+		uint64_t d = now - s->ms_base_us;
+		uint32_t d32 = d > 0x7FFFFFFFu ? 0x7FFFFFFFu : (uint32_t)d;
+		d32 += s->ms_rem;
+		s->ms += d32 / 1000;
+		s->ms_rem = d32 % 1000;
+		s->ms_base_us = now;
+	}
+	return s->ms;
+}
+
+static int32_t clamp_rtt(const BoPeer *p)
+{
+	/* std::clamp(rtt_ms, 0.0, MAX_RTT_MS); a player that left counts 0 (GS:13053-13057, 12735-12742) */
+	if (p->left || p->rtt.rtt_us < 0)
+		return 0;
+	return p->rtt.rtt_us > MAX_RTT_US ? MAX_RTT_US : p->rtt.rtt_us;
+}
+
+/* ---- roles (GS:1939-1960): the configured host is the host; a joiner whose host left is its own */
+
+static int is_host(const BoSession *s)
+{
+	return s->cfg.host || s->peer.left;
+}
+
+static BoPeer *host_peer(BoSession *s)
+{
+	return !s->cfg.host && !s->peer.left ? &s->peer : 0;
+}
+
+static int in_match_phase(const BoSession *s)
+{
+	/* InMatchPhase GS:10551 */
+	return s->phase == BO_PH_RUNNING || s->phase == BO_PH_BARRIER || s->phase == BO_PH_COUNTDOWN ||
+	       s->phase == BO_PH_START_BARRIER;
+}
+
+/* ---- sending */
+
+static void send_peer(BoSession *s, const uint8_t *d, uint32_t n)
+{
+	/* SendRaw GS:2077-2095: only to a known address */
+	if (s->peer.port == 0 || !s->peer.has_ip)
+		return;
+	s->env.send(s->env.ctx, s->peer.ip, s->peer.port, d, n);
+}
+
+/* SendControlCopy GS:2150-2169: one copy, from piece `first` on; small pieces to a peer that takes them */
+static uint32_t control_copy(BoSession *s, const char *text, uint32_t len, uint32_t id, uint32_t first)
+{
+	const uint32_t max = s->peer.small_pieces ? BO_DATAGRAM_SMALL : BO_DATAGRAM_MAX;
+	uint32_t count, k;
+	if (s->peer.left)
+		return 0;
+	count = bo_control_count(len, max);
+	for (k = 0; k < count; ++k) {
+		const uint32_t n = bo_control_datagram(text, len, id, first, k, max, s->dgram);
+		send_peer(s, s->dgram, n);
+	}
+	return count;
+}
+
+/* SendLeave GS:2188-2205: 3 copies, each its own id */
+static void send_leave(BoSession *s, const char *why)
+{
+	const uint32_t n = bo_write_leave(s->local_slot, why, 0, s->text, sizeof(s->text));
+	int i;
+	for (i = 0; i < 3 && n; ++i)
+		control_copy(s, s->text, n, s->control_id++, 0);
+	s->leave_sent = 1;
+}
+
+static uint64_t text_hash(const char *t, uint32_t n)
+{
+	uint32_t a = 2166136261u, b = 0x9747B28Cu, i;
+	for (i = 0; i < n; ++i) {
+		a = (a ^ (uint8_t)t[i]) * 16777619u;
+		b = (b ^ (uint8_t)t[i]) * 0x9E3779B1u;
+	}
+	return (uint64_t)a << 32 | b;
+}
+
+/* SendState GS:3230-3392 */
+static void send_state(BoSession *s, uint64_t now, int tick)
+{
+	BoState st;
+	const int host = is_host(s);
+	const int past_barrier =
+	    s->phase == BO_PH_COUNTDOWN || s->phase == BO_PH_START_BARRIER || s->phase == BO_PH_RUNNING;
+	uint32_t len;
+	uint64_t h;
+	int changed;
+
+	memset(&st, 0, sizeof(st));
+	st.behind = s->behind; /* GS:3279 */
+	st.host = (uint8_t)host;
+	st.slot = s->local_slot;
+	st.name = s->cfg.name;
+	st.game_id = s->cfg.game_id;
+	st.match = s->match_index;
+	st.at_s = s->at_s;
+	st.applied = s->applied;
+	st.at_start = s->at_start;
+	st.go = s->go;
+	st.setup_hash = s->setup_hash;
+	st.lock = s->lock;
+	st.match_setup = &s->setup; /* (the host's, once decided) */
+	st.winner = s->last_winner;
+	st.no_sp = !s->cfg.advertise_sp;
+	if (s->at_s) {
+		st.hold = s->hold;
+		st.cdl = 0; /* deviation: no live countdown input (S3 scope) */
+	}
+	if (s->at_s && s->phase == BO_PH_BARRIER && s->setup_key_len) {
+		st.setup_key = s->setup_key;
+		st.setup_key_len = s->setup_key_len;
+		st.setup_start = START_FRAME;
+		st.setup_cv = BO_SETUP_COUNTDOWN_VERSION;
+	}
+	st.have_seed = s->have_seed;
+	st.seed = s->session_seed;
+	if (host && s->has_init) {
+		st.init_block = s->init_block;
+		st.init_match = s->init_match;
+	}
+	/* the sync block and task order only until the countdown (GS:3316-3330) */
+	if (host && s->at_s && s->sync_valid && !past_barrier) {
+		st.sync = &s->sync;
+		st.ports = s->match_ports;
+		st.task_lists = s->task_order.lists;
+		st.task_counts = s->task_order.counts;
+		st.task_packed = s->task_order.names;
+		st.holds_valid = s->holds_valid;
+		memcpy(st.holds, s->holds, sizeof(st.holds));
+		st.holds_until = s->holds_until;
+	}
+	len = bo_write_state(&st, s->text, sizeof(s->text));
+	if (!len) {
+		say(s, "bo_session: our state message does not fit", 0);
+		return;
+	}
+	h = text_hash(s->text, len);
+	changed = !s->state_sent_once || h != s->state_hash || len != s->state_len;
+	if (changed)
+		s->state_repeats = STATE_REPEATS;
+	else if (tick &&
+		 (s->phase == BO_PH_RUNNING || s->phase == BO_PH_COUNTDOWN || s->phase == BO_PH_START_BARRIER) &&
+		 s->state_repeats <= 0 && now - s->state_sent_at < STATE_KEEPALIVE_US)
+		return;
+	else if (tick && s->state_repeats > 0)
+		--s->state_repeats;
+	s->state_sent_at = now;
+	/* a copy of the same text keeps its id and starts one piece further on (GS:3368-3378) */
+	if (changed) {
+		s->state_id = s->control_id++;
+		s->state_first = 0;
+	} else {
+		++s->state_first;
+	}
+	control_copy(s, s->text, len, s->state_id, s->state_first);
+	s->state_hash = h;
+	s->state_len = len;
+	s->state_sent_once = 1;
+}
+
+/* GekkoNet's messages of this poll (GekkoSend, GekkoBatch): one 'B' datagram to a peer that takes
+ * bundles ("gb"), a message that does not fit (or the only one) alone as 'G' */
+static void flush_gekko(BoSession *s)
+{
+	BoLockstep *r = &s->run;
+	uint32_t len = 0, i, count = 0;
+	for (i = 0; i < r->out_n; ++i) {
+		const uint32_t n = bo_gekko_encode(&r->out[i], s->genc + 1, sizeof(s->genc) - 1);
+		if (!n)
+			continue;
+		if (s->peer.gekko_bundles && r->out_n > 1 && bo_bundle_append(s->dgram, &len, s->genc + 1, n) == 0) {
+			++count;
+			continue;
+		}
+		s->genc[0] = BO_DG_GEKKO;
+		send_peer(s, s->genc, n + 1);
+	}
+	r->out_n = 0;
+	if (len)
+		send_peer(s, s->dgram, len);
+	(void)count;
+}
+
+/* ---- the peer */
+
+/* OnPeerLeft GS:3467-3490 (a 1v1: fewer than two players are left) */
+static void on_peer_left(BoSession *s, const char *reason)
+{
+	BoPeer *p = &s->peer;
+	if (p->left)
+		return;
+	p->left = 1;
+	copy_str(p->left_reason, sizeof(p->left_reason), reason);
+	say(s, "bo_session: the peer left the session: ", reason);
+	if (!s->peer_left) {
+		s->peer_left = 1;
+		copy_str(s->peer_left_reason, sizeof(s->peer_left_reason), reason);
+	}
+}
+
+/* The task order of a host's message, converted once (TaskListsFromJson GS:3535-3555 via
+ * bo_tasks_next): 0, or -1 when it would not fit (it cannot: a 16 KiB message's names fit). */
+static int read_tasks(const BoControlIn *in, BoTaskOrder *out)
+{
+	char name[BO_TASK_NAME_MAX + 1];
+	uint32_t pos = 0, list = 0, prev = 0, n;
+	out->lists = in->task_lists;
+	out->len = 0;
+	memset(out->counts, 0, sizeof(out->counts));
+	while (bo_tasks_next(in, &pos, &list, name) == 0) {
+		if (list >= BO_TASK_LISTS_MAX || list < prev)
+			return -1;
+		prev = list;
+		n = (uint32_t)strlen(name) + 1;
+		if (out->len + n > sizeof(out->names) || out->counts[list] == 0xFFFF)
+			return -1;
+		memcpy(out->names + out->len, name, n);
+		out->len += n;
+		++out->counts[list];
+	}
+	return 0;
+}
+
+/* ---- the lobby: GS:2791-2870, 3006-3182 */
+
+/* DefaultStages (GS:10540-10549): P+ v3.2's legal list */
+static const uint16_t default_stages[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x09, 0x0C,
+					  0x0D, 0x1C, 0x1F, 0x21, 0x23, 0x2D, 0x2E};
+
+static uint32_t next_game(const BoSession *s)
+{
+	return s->match_index + 1;
+}
+
+static int locked_for(const BoLock *l, uint32_t game)
+{
+	return l->ready && l->game == game && l->kind != 0xFF;
+}
+
+/* AllowedStages: the server's list, else P+'s */
+static uint32_t allowed_stages(const BoSession *s, const uint16_t **list)
+{
+	*list = s->cfg.num_stages ? s->cfg.stages : default_stages;
+	return s->cfg.num_stages ? s->cfg.num_stages : (uint32_t)(sizeof(default_stages) / sizeof(default_stages[0]));
+}
+
+static int in_pool(const BoSession *s, uint32_t i)
+{
+	return (s->pool[i >> 5] >> (i & 31)) & 1u;
+}
+
+/* The pool is the allowed list less the stages played (upstream erases a stage's first entry, so
+ * its order stays the list's): refilled when empty. */
+static uint32_t pool_filled(BoSession *s, const uint16_t **list)
+{
+	const uint32_t n = allowed_stages(s, list);
+	uint32_t i, any = 0;
+	for (i = 0; i < BO_STAGES_MAX / 32; ++i)
+		any |= s->pool[i];
+	for (i = 0; !any && i < n; ++i)
+		s->pool[i >> 5] |= 1u << (i & 31);
+	return n;
+}
+
+/* Output k (k < 227) of std::mt19937(seed): the first 227 come from the seeded state alone, as
+ * x[k] ^ twist(x[k], x[k+1]) at x[k+397], so no 624-word state is kept */
+static uint32_t mt_out(uint32_t seed, uint32_t k)
+{
+	uint32_t x = seed, a = seed, b = 0, i, y;
+	for (i = 1; i <= k + 397; ++i) {
+		x = 1812433253u * (x ^ (x >> 30)) + i;
+		if (i == k)
+			a = x;
+		if (i == k + 1)
+			b = x;
+	}
+	y = (a & 0x80000000u) | (b & 0x7FFFFFFFu);
+	y = x ^ (y >> 1) ^ ((y & 1u) ? 0x9908B0DFu : 0u);
+	y ^= y >> 11;
+	y ^= (y << 7) & 0x9D2C5680u;
+	y ^= (y << 15) & 0xEFC60000u;
+	return y ^ (y >> 18);
+}
+
+/* std::uniform_int_distribution<size_t>(0, n - 1)(mt19937(seed)) as MSVC's STL draws it (Lemire's
+ * method, <random> _Rng_from_urng_v2): m = x * n, redrawn while m mod 2^32 < (2^32 - n) mod n, the
+ * result m >> 32. Only the host draws (the joiner takes its setup), so another standard library's
+ * draw would serve as well; this one is the test harness's. n <= BO_STAGES_MAX. */
+static uint32_t draw_index(uint32_t seed, uint32_t n)
+{
+	const uint32_t threshold = (0u - n) % n;
+	uint32_t k = 0, x, lo, hi, mlo;
+	for (;;) {
+		x = mt_out(seed, k++);
+		lo = (x & 0xFFFFu) * n;
+		hi = (x >> 16) * n;
+		mlo = (hi << 16) + lo;
+		if (mlo >= threshold)
+			return (hi >> 16) + (mlo < lo);
+	}
+}
+
+/* DrawRandomStage (GS:2838-2852): from the pool, never the last game's stage while it has another */
+static uint16_t draw_stage(BoSession *s, uint32_t game)
+{
+	const uint16_t *list;
+	const uint32_t n = pool_filled(s, &list);
+	uint32_t i, count = 0, k;
+	int any_stage = 0;
+	for (i = 0; i < n; ++i)
+		count += in_pool(s, i) && list[i] != s->last_stage;
+	if (!count) {
+		any_stage = 1;
+		for (i = 0; i < n; ++i)
+			count += in_pool(s, i);
+	}
+	k = draw_index(s->session_seed ^ (game * 0x9E3779B9u), count);
+	for (i = 0;; ++i) {
+		if (in_pool(s, i) && (any_stage || list[i] != s->last_stage) && k-- == 0)
+			return list[i];
+	}
+}
+
+/* NoteGameStage (GS:2858-2870): the game's stage is the last one and leaves the pool (every
+ * machine: the joiner's pool stays the host's) */
+static void note_stage(BoSession *s, uint16_t stage)
+{
+	const uint16_t *list;
+	const uint32_t n = pool_filled(s, &list);
+	uint32_t i;
+	s->last_stage = stage;
+	for (i = 0; i < n; ++i) {
+		if (in_pool(s, i) && list[i] == stage) {
+			s->pool[i >> 5] &= ~(1u << (i & 31));
+			break;
+		}
+	}
+}
+
+/* StagePickers (GS:3006-3016) */
+static uint8_t stage_pickers(const BoSession *s)
+{
+	if (!s->cfg.anyone_picks)
+		return s->last_pickers;
+	return (uint8_t)(1u << s->local_slot | (s->peer.left ? 0u : 1u << (s->local_slot ^ 1)));
+}
+
+/* MaybeDecideSetup (GS:3023-3182) for a 1v1: no rooms (teams, pools that carry on), Ranked (stage
+ * decider) or desync restarts. Host only, once both are locked in for the next game and the peer
+ * has been heard. */
+static void decide_setup(BoSession *s)
+{
+	const uint32_t game = next_game(s);
+	const BoLock *locks[2], *pick = 0;
+	const uint8_t pickers = stage_pickers(s);
+	uint16_t picks[2] = {BO_NO_STAGE, BO_NO_STAGE};
+	int port, pick_pending = 0, pick_port = -1;
+	BoMatchSetup *st = &s->setup;
+	Line l = {{0}, 0};
+	if (!is_host(s) || s->phase != BO_PH_CONNECTED || st->game == game || s->await_scene_exit || s->peer.left ||
+	    !s->peer.seen)
+		return;
+	locks[s->local_slot] = &s->lock;
+	locks[s->local_slot ^ 1] = &s->peer.lock;
+	if (!locked_for(locks[0], game) || !locked_for(locks[1], game))
+		return;
+	/* the stage: the pickers' first pick in port order (StagePickPort), waited for while a picker's
+	 * is to come (STAGE_PENDING, or none where anyone picks: Direct's game 1 search lock-in) */
+	for (port = 0; port < 2; ++port) {
+		const uint16_t sp = locks[port]->stage;
+		if (sp == BO_STAGE_PENDING || (s->cfg.anyone_picks && sp == BO_NO_STAGE))
+			pick_pending |= (pickers >> port) & 1;
+		else
+			picks[port] = sp;
+	}
+	for (port = 0; port < 2 && pick_port < 0; ++port) {
+		if (((pickers >> port) & 1) && picks[port] != BO_NO_STAGE)
+			pick_port = port;
+	}
+	if (pick_pending && pick_port < 0)
+		return;
+	memset(st, 0, sizeof(*st));
+	st->game = game;
+	st->num_players = 2;
+	for (port = 0; port < 2; ++port) {
+		BoSetupPlayer *pl = &st->players[port];
+		pl->present = 1;
+		pl->kind = locks[port]->kind;
+		pl->costume = locks[port]->costume;
+		memcpy(pl->pv, locks[port]->pv, BO_PORT_VALUES_SIZE);
+		pl->team = BO_NO_TEAM; /* DecideTeams: two players are a 1v1 */
+	}
+	if (pick_port >= 0) {
+		const uint16_t *list;
+		const uint32_t n = allowed_stages(s, &list);
+		uint32_t i;
+		pick = locks[pick_port];
+		for (i = 0; s->cfg.pick_from_stages && i < n && list[i] != pick->stage; ++i)
+			;
+		if (s->cfg.pick_from_stages && i == n)
+			pick = 0; /* off the room's list: drawn instead */
+	}
+	if (pick) {
+		st->stage = pick->stage;
+		st->asl = s->cfg.alternate_stages ? pick->asl : 0;
+	} else {
+		st->stage = draw_stage(s, game);
+	}
+	/* the buttons above the asl byte only when both machines play them (AslHigh) */
+	if (!(st->asl & 0x80) && (st->asl & 0x1F00) && !(locks[0]->asl_high && locks[1]->asl_high))
+		st->asl &= 0xFF;
+	note_stage(s, st->stage);
+	ls(&l, "bo_session: game ");
+	lu(&l, game);
+	ls(&l, " setup: stage ");
+	lx(&l, st->stage, 0);
+	if (pick) {
+		ls(&l, " (picked by P");
+		lu(&l, (uint32_t)pick_port + 1);
+		ls(&l, ")");
+	} else {
+		ls(&l, " (random)");
+	}
+	for (port = 0; port < 2; ++port) {
+		ls(&l, ", P");
+		lu(&l, (uint32_t)port + 1);
+		ls(&l, " ");
+		lx(&l, st->players[port].kind, 0);
+		ls(&l, "/");
+		lu(&l, st->players[port].costume);
+	}
+	emit(s, &l);
+}
+
+/* HandleControl GS:3772-4137, for the one peer of a 1v1 */
+static void handle_control(BoSession *s, const char *text, uint32_t len, uint32_t ip, uint16_t port,
+			   uint64_t now)
+{
+	BoControlIn *in = &s->in;
+	BoPeer *p = &s->peer;
+	int first, from_host;
+
+	if (bo_read_control(text, len, in) != 0)
+		return;
+	/* ControlSender GS:3399-3425: once confirmed only ip:port; before, the first message from the
+	 * peer's IP (any port), or from anywhere when no address is known, confirms it */
+	if (!(p->confirmed && p->ip == ip && p->port == port)) {
+		if (p->confirmed || (p->has_ip && p->ip != ip))
+			return;
+		p->ip = ip;
+		p->port = port;
+		p->has_ip = 1;
+		p->confirmed = 1;
+	}
+	if (in->type == BO_CT_LEAVE) {
+		/* GS:3787-3810 ("abort":"quality" counts only in Ranked: not here) */
+		Line l = {{0}, 0};
+		if (in->why[0]) {
+			ls(&l, "peer gave up: ");
+			ls(&l, in->why);
+		} else {
+			ls(&l, "peer left");
+		}
+		on_peer_left(s, l.b);
+		return;
+	}
+	if (in->type == BO_CT_DESYNC) {
+		/* GS:3810-3840: the peer found the game states differ in this match: it ends */
+		if (s->phase == BO_PH_RUNNING && !s->desync_end && (in->has & BO_HAS_MATCH) && in->m == s->match_index) {
+			Line l = {{0}, 0};
+			s->desync_end = 1;
+			ls(&l, "bo_session: the peer found the game states differ from frame ");
+			if (in->has & BO_HAS_DESYNC_F)
+				lu(&l, in->f);
+			else
+				ls(&l, "?");
+			ls(&l, ": the game ends");
+			emit(s, &l);
+		}
+		return;
+	}
+	if (in->type == BO_CT_CD)
+		return; /* the live countdown input's (not in S3) */
+	if (p->left)
+		return;
+	first = !p->seen;
+	p->seen = 1;
+	p->last_heard = now;
+	if (p->kept_by_datagrams) {
+		p->kept_by_datagrams = 0;
+		say(s, "bo_session: the peer's messages come whole again", 0);
+	}
+	if (in->has & BO_HAS_NAME)
+		copy_str(p->name, sizeof(p->name), in->name);
+	if (in->gb != BO_ABSENT)
+		p->gekko_bundles = in->gb;
+	if (in->sp != BO_ABSENT)
+		p->small_pieces = in->sp;
+	from_host = !s->cfg.host; /* slot == HostSlot() && !IsHost(): the peer, unless we are the host */
+	if (in->at_s != BO_ABSENT)
+		p->at_s = in->at_s;
+	if (in->applied != BO_ABSENT)
+		p->applied = in->applied;
+	if (in->at_start != BO_ABSENT)
+		p->at_start = in->at_start;
+	if (in->go != BO_ABSENT)
+		p->go = in->go;
+	if (in->has & BO_HAS_MATCH)
+		p->match_index = in->match;
+	if ((in->has & BO_HAS_HOLD) && p->at_s && p->match_index == s->match_index) {
+		p->hold = in->hold;
+		p->hold_valid = 1;
+		p->hold_after = in->hold_after;
+		p->cd_ok = in->cd_ok;
+	}
+	if (in->has & BO_HAS_INIT) {
+		memcpy(p->init_block, in->init_block, BO_INIT_BLOCK_SIZE);
+		p->init_match = in->init_match;
+		p->has_init = 1;
+	}
+	if (in->has & BO_HAS_SETUP)
+		p->setup_hash = in->setup_hash;
+	if (in->has & BO_HAS_SETUP_KEY)
+		p->setup_key_len = in->setup_key_len;
+	if (in->has & BO_HAS_LOCK)
+		p->lock = in->lock;
+	/* the host's setup of the next game (GS:4010-4066) */
+	if ((in->has & BO_HAS_MATCH_SETUP) && from_host) {
+		const BoMatchSetup *st = &in->match_setup;
+		if (!st->players[s->local_slot].present) {
+			say(s, "bo_session: the host's setup has no player on our port; ignored", 0);
+		} else if (st->game == next_game(s) && s->setup.game != st->game) {
+			Line l = {{0}, 0};
+			s->setup = *st;
+			note_stage(s, st->stage);
+			ls(&l, "bo_session: game ");
+			lu(&l, st->game);
+			ls(&l, " setup from the host: stage ");
+			lx(&l, st->stage, 0);
+			emit(s, &l);
+		}
+	}
+	if ((in->has & BO_HAS_SEED) && from_host) {
+		p->session_seed = in->seed;
+		s->session_seed = in->seed;
+		s->have_seed = 1;
+	}
+	if (in->has & BO_HAS_PORTS)
+		p->match_ports = in->ports;
+	if (in->has & BO_HAS_SYNC) {
+		p->sync = in->sync;
+		p->sync_valid = 1;
+	}
+	if (in->has & BO_HAS_TASKS) {
+		if (read_tasks(in, &p->task_order) == 0)
+			p->task_order_valid = 1;
+		else
+			say(s, "bo_session: the host's task order did not fit", 0);
+	}
+	if ((in->has & BO_HAS_HOLDS) && p->at_s && p->match_index == s->match_index) {
+		memcpy(p->holds, in->holds, sizeof(p->holds));
+		p->holds_valid = 1;
+		p->holds_until = in->holds_until;
+		p->cd_ahead = in->cd_ahead;
+	}
+	if (first)
+		say(s, "bo_session: peer heard: ", p->name);
+	if (s->phase == BO_PH_CONNECTING)
+		s->phase = BO_PH_CONNECTED; /* GS:4122-4135 */
+	decide_setup(s);
+}
+
+/* A GekkoNet message from the peer: the connect handshake from the countdown on, then the match */
+static void on_gekko(BoSession *s, const uint8_t *d, uint32_t n, uint64_t now)
+{
+	BoGekkoMsg m;
+	if (!s->gekko)
+		return;
+	if (bo_gekko_decode(d, n, &m) != 0) {
+		++s->run.decode_errors;
+		return;
+	}
+	bo_ls_on_msg(&s->run, &m, now_ms(s, now));
+}
+
+/* A pong (GS:4523-4545, PeerData::PongFilter) */
+static void on_pong(BoSession *s, const uint8_t *d, uint64_t now)
+{
+	BoRtt *r = &s->peer.rtt;
+	const uint64_t sent = bo_pong_time(d);
+	int burst, got = 0;
+	int32_t x, out = 0;
+	if (sent > now || now - sent > (uint64_t)MAX_RTT_US)
+		return;
+	x = (int32_t)(now - sent);
+	burst = r->has_last && now - r->last_at < PONG_BURST_US;
+	if (r->pending >= 0 && !(r->pending_burst || burst)) {
+		out = r->pending;
+		got = 1;
+	}
+	r->pending = x;
+	r->pending_burst = (uint8_t)burst;
+	r->last_at = now;
+	r->has_last = 1;
+	if (got)
+		r->rtt_us = r->rtt_us < 0 ? out : (4 * r->rtt_us + out) / 5;
+}
+
+void bo_session_recv(BoSession *s, uint32_t ip, uint16_t port, const uint8_t *data, uint32_t len,
+		     uint64_t now)
+{
+	BoPeer *p = &s->peer;
+	int known;
+	if (len == 0)
+		return;
+	/* NetThread GS:4420-4520: only control datagrams may come from an address not the peer's */
+	known = p->confirmed && p->ip == ip && p->port == port && !p->left;
+	if (known) {
+		p->last_packet = now;
+		p->have_packet = 1;
+	}
+	switch (data[0]) {
+	case BO_DG_GEKKO:
+		if (known)
+			on_gekko(s, data + 1, len - 1, now);
+		break;
+	case BO_DG_BUNDLE:
+		if (known && s->gekko) {
+			BoBytes msgs[BO_BUNDLE_MAX_MSGS];
+			const int k = bo_bundle_split(data, len, msgs);
+			int i;
+			for (i = 0; i < k; ++i)
+				on_gekko(s, msgs[i].p, msgs[i].n, now);
+		}
+		break;
+	case BO_DG_CONTROL:
+		if (len - 1 <= BO_CONTROL_MAX)
+			handle_control(s, (const char *)data + 1, len - 1, ip, port, now);
+		break;
+	case BO_DG_PIECE: {
+		/* Deviation: ControlReassembler keeps one message in progress per address (a piece of
+		 * another id restarts it); keyed here by address and id, so the pieces of two messages
+		 * that interleave (reordering, a new state while the last is in flight) both complete.
+		 * The id goes above the address's bits (one peer address per session: no collision). */
+		const uint8_t *text;
+		const uint64_t id = len >= 5 ? (uint64_t)(data[1] | (uint32_t)data[2] << 8 | (uint32_t)data[3] << 16 |
+							  (uint32_t)data[4] << 24) : 0;
+		const uint32_t n = bo_reasm_add(&s->reasm, ((uint64_t)ip << 16 | port) ^ (id << 32), data, len, &text);
+		if (n)
+			handle_control(s, (const char *)text, n, ip, port, now);
+		break;
+	}
+	case BO_DG_PING:
+		if (len == BO_PING_SIZE && known) {
+			memcpy(s->dgram, data, BO_PING_SIZE);
+			s->dgram[0] = BO_DG_PONG;
+			s->env.send(s->env.ctx, ip, port, s->dgram, BO_PING_SIZE);
+		}
+		break;
+	case BO_DG_PONG:
+		if (len == BO_PING_SIZE && known)
+			on_pong(s, data, now);
+		break;
+	default:
+		break; /* 'K' (IPv6) and 'S' (suggestions): not advertised */
+	}
+}
+
+/* ---- the session's end of a match: EndRunning GS:5566-5837, the parts a Wii has */
+
+/* ReadSessionByte (GS:5278-5282): a byte of PPOnline's SESSION (0 without PPOnline) */
+static uint8_t session_byte(const BoSession *s, uint32_t off)
+{
+	const BoGuest *g = &s->env.mem.r;
+	const uint8_t *p = g->session ? g->ptr(g->ctx, g->session + off, 1) : 0;
+	return p ? *p : 0;
+}
+
+static void end_running(BoSession *s, const char *reason)
+{
+	BoPeer *p = &s->peer;
+	const int seen = p->seen && !p->left;
+	int runback = 0;
+	Line l = {{0}, 0};
+	if (!strcmp(reason, "quit")) {
+		/* GS:5662-5701: a quit that ended the match for everyone: who quit and whether with L+R+Y,
+		 * from the state both machines ended on (the game wrote it from the session's inputs). Not
+		 * counted (no winner, the stage pickers kept); a runback sets the next game up as this one
+		 * again, below. (Ranked's SetQuitLoses, where the quitter loses, is not in this port.) */
+		const uint8_t by = session_byte(s, SESSION_QUIT_BY);
+		if (by >= 1 && by <= 4 && (s->match_ports & (1u << (by - 1)))) {
+			Line q = {{0}, 0};
+			const int rb = session_byte(s, SESSION_QUIT_RUNBACK) != 0;
+			runback = rb && s->setup.game != 0;
+			ls(&q, "bo_session: game ");
+			lu(&q, next_game(s));
+			ls(&q, " quit by P");
+			lu(&q, by);
+			ls(&q, rb ? " with L+R+Y (runback)" : "");
+			ls(&q, runback ? ": the same match again" : ": not counted");
+			emit(s, &q);
+		}
+	}
+	if (!strcmp(reason, "game set")) {
+		/* the winner, and the loser picks the next stage (both after a draw): GS:5704-5722 */
+		Line w = {{0}, 0};
+		s->last_winner = bo_game_winner(&s->env.mem, s->match_ports);
+		s->last_pickers = (uint8_t)(s->last_winner == 0xFE ? s->match_ports : s->match_ports & ~(1u << s->last_winner));
+		ls(&w, "bo_session: game ");
+		lu(&w, next_game(s));
+		ls(&w, " winner ");
+		lu(&w, s->last_winner);
+		ls(&w, ", stage pickers ");
+		lx(&w, s->last_pickers, 0);
+		emit(s, &w);
+	}
+	if (s->phase == BO_PH_RUNNING && !strcmp(reason, "game set")) {
+		/* PadsKeepLocalAfterEnd: the last pads with every player standing still, ours live */
+		uint32_t port;
+		memcpy(s->still, s->pads, sizeof(s->still));
+		for (port = 0; port < 4; ++port) {
+			memset(s->still + port * BO_PAD_SIZE, 0, 0x18);
+			memset(s->still + port * BO_PAD_SIZE + 0x30, 0, 6);
+		}
+		s->after_end = 1;
+	}
+	if (s->phase == BO_PH_RUNNING) {
+		Line r = {{0}, 0};
+		ls(&r, "bo_session: the running match: ");
+		lu(&r, s->run_frames);
+		ls(&r, " frames, waited for the peer ");
+		lu(&r, s->run_waits);
+		ls(&r, " times (");
+		lu(&r, s->wait_ms_total);
+		ls(&r, " ms, longest ");
+		lu(&r, s->wait_ms_max);
+		ls(&r, " ms); checksums compared ");
+		lu(&r, s->run.health_compared);
+		ls(&r, "; inputs in ");
+		lu(&r, s->run.inputs_in);
+		ls(&r, ", sent ");
+		lu(&r, s->run.inputs_sent);
+		ls(&r, " (");
+		lu(&r, s->run.inputs_resent);
+		ls(&r, " repeats), ping ");
+		lu(&r, (uint32_t)s->run.rtt_ms);
+		ls(&r, " ms");
+		if (s->timer_raised) {
+			ls(&r, "; overtime ");
+			lu(&r, s->timer_raised);
+			ls(&r, " times");
+		}
+		emit(s, &r);
+		{
+			/* what the players saw, and how much of the peer's input was in hand (docs/
+			 * PPONLINE_ON_WII.md "The Wii's waits"): a wait within a frame's idle time shows
+			 * nothing; a pass over 1.5 frames showed a frame twice */
+			static const char *const wait_names[5] = {"up to 2 ms ", ", 8 ms ", ", 1 frame ", ", 2 frames ", ", longer "};
+			Line t = {{0}, 0}, a = {{0}, 0};
+			int i;
+			ls(&t, "bo_session: frames shown twice or more ");
+			lu(&t, s->frames_lost);
+			ls(&t, " (loop passes over 1.5 frames ");
+			lu(&t, s->long_passes);
+			ls(&t, ", longest pass ");
+			lu(&t, s->pass_max_ms);
+			ls(&t, " ms); waits ");
+			for (i = 0; i < 5; ++i) {
+				ls(&t, wait_names[i]);
+				lu(&t, s->wait_hist[i]);
+			}
+			ls(&t, "; passes late on our own ");
+			lu(&t, s->own_late);
+			ls(&t, s->behind ? ", saying behind" : ", not behind");
+			emit(s, &t);
+			ls(&a, "bo_session: the peer's input when a frame ran: none spare ");
+			lu(&a, s->spare_hist[0]);
+			ls(&a, ", 1 frame spare ");
+			lu(&a, s->spare_hist[1]);
+			ls(&a, ", 2 or more ");
+			lu(&a, s->spare_hist[2]);
+			ls(&a, "; the peer's frame advantage ");
+			if (s->run.adv_n) {
+				const int32_t c = s->run.adv_sum * 100 / (int32_t)s->run.adv_n; /* hundredths */
+				const uint32_t u = c < 0 ? 0u - (uint32_t)c : (uint32_t)c;
+				ld(&a, s->run.adv_min);
+				ls(&a, "..");
+				ld(&a, s->run.adv_max);
+				ls(&a, c < 0 ? ", mean -" : ", mean +");
+				lu(&a, u / 100);
+				ls(&a, u % 100 < 10 ? ".0" : ".");
+				lu(&a, u % 100);
+				ls(&a, " over ");
+				lu(&a, s->run.adv_n);
+				ls(&a, " acks");
+			} else {
+				ls(&a, "none came");
+			}
+			emit(s, &a);
+		}
+	}
+	s->gekko = 0; /* DestroyGekko */
+	s->behind = 0; /* GS:5611 */
+	s->pads_valid = s->after_end; /* PadsClearCurrent, unless our controller plays on */
+	copy_str(s->end_reason, sizeof(s->end_reason), reason);
+	ls(&l, "bo_session: session ended at game frame ");
+	lu(&l, bo_frame_counter(&s->env.mem));
+	ls(&l, " (");
+	ls(&l, reason);
+	ls(&l, ")");
+	emit(s, &l);
+	p->at_s = p->applied = p->at_start = p->go = 0;
+	p->sync_valid = 0;
+	p->task_order_valid = 0;
+	p->match_ports = 0;
+	p->hold_valid = p->holds_valid = 0;
+	p->hold_after = 0;
+	p->holds_until = 0;
+	p->cd_ok = 0;
+	p->cd_ahead = 0;
+	s->phase = seen && !s->peer_left ? BO_PH_CONNECTED : BO_PH_ENDED;
+	s->at_s = s->applied = s->at_start = s->go = 0;
+	s->holds_valid = 0;
+	s->holds_until = 0;
+	s->did_frame0 = 0;
+	s->sync_valid = 0;
+	s->has_start_at = s->has_countdown_at = 0;
+	s->waiting_init = 0;
+	++s->match_index;
+	s->await_scene_exit = 1;
+	if (runback) {
+		/* GS:5820-5830: every machine sets it up itself from the same setup (the host's copy is
+		 * then the same and is not taken again, handle_control): the game goes from the match
+		 * straight into this one (PPOnline's afterMatch sees SESSION MATCH_READY for the next game).
+		 * New seeds as for any match (MatchSeeds of the next match index). */
+		Line r = {{0}, 0};
+		s->setup.game = next_game(s);
+		note_stage(s, s->setup.stage);
+		ls(&r, "bo_session: game ");
+		lu(&r, s->setup.game);
+		ls(&r, " setup: the last game again (runback), stage ");
+		lx(&r, s->setup.stage, 0);
+		emit(s, &r);
+	}
+	s->match_ports = 0;
+}
+
+static void fail(BoSession *s, const char *why, int end)
+{
+	copy_str(s->error, sizeof(s->error), why);
+	say(s, "bo_session: ", why);
+	if (end)
+		end_running(s, s->error);
+	s->phase = BO_PH_ERROR;
+}
+
+/* GS:12521-12547: the peer left during a match */
+static void end_peer_left(BoSession *s)
+{
+	end_running(s, s->peer_left_reason);
+	s->phase = BO_PH_ENDED;
+	s->disconnected = 1;
+	copy_str(s->error, sizeof(s->error), s->peer_left_reason);
+}
+
+/* ---- the network duties (NetThread's, GS:4542-4703) */
+
+void bo_session_poll(BoSession *s, uint64_t now)
+{
+	BoPeer *p = &s->peer;
+	/* silence: outside a match GekkoNet is not running and a peer silent for 7.2 s is gone, unless
+	 * its datagrams still come (GS:4544-4600) */
+	if (p->seen && !p->left && !s->gekko && now - p->last_heard > s->silence_us) {
+		if (p->have_packet && now - p->last_packet <= s->silence_us) {
+			if (!p->kept_by_datagrams) {
+				p->kept_by_datagrams = 1;
+				say(s, "bo_session: no whole message from the peer, but its datagrams come: still waiting on it", 0);
+			}
+		} else {
+			on_peer_left(s, "peer timed out");
+		}
+	}
+	/* never heard (GS:4606-4643) */
+	if (s->phase == BO_PH_CONNECTING && now - s->connecting_since > (s->cfg.never_heard_us ? s->cfg.never_heard_us : NEVER_HEARD_US) &&
+	    !p->seen && !p->left) {
+		fail(s, s->cfg.host ? "never heard from P2" : "never heard from P1", 0);
+		send_leave(s, s->error);
+	}
+	if (s->peer_left && (s->phase == BO_PH_CONNECTED || s->phase == BO_PH_CONNECTING)) {
+		s->phase = BO_PH_ENDED;
+		s->disconnected = 1;
+		copy_str(s->error, sizeof(s->error), s->peer_left_reason);
+	}
+	/* the state every 50 ms; a session in Error tells the peer (GS:4661-4678) */
+	if (!s->ticked || now - s->last_state >= STATE_TICK_US) {
+		s->ticked = 1;
+		s->last_state = now;
+		send_state(s, now, 1);
+		if (s->phase == BO_PH_ERROR) {
+			if (!s->leave_sent) {
+				say(s, "bo_session: leaving the session: ", s->error);
+				send_leave(s, s->error);
+			}
+			s->disconnected = 1;
+		}
+	}
+	/* pings (GS:4692-4702) */
+	if (!s->pinged || now - s->last_ping >= (s->phase == BO_PH_RUNNING ? PING_RUNNING_US : PING_US)) {
+		uint8_t ping[BO_PING_SIZE];
+		s->pinged = 1;
+		s->last_ping = now;
+		bo_ping(ping, now);
+		if (!p->left)
+			send_peer(s, ping, BO_PING_SIZE);
+	}
+	/* GekkoNet: its connect handshake (PumpGekkoInCountdown GS:8158-8184, the start barrier's
+	 * update), then the running match's messages and its silence timeout (GekkoPlayerDisconnected,
+	 * GS:7098-7139) */
+	if (s->gekko) {
+		const int st = bo_ls_poll(&s->run, now_ms(s, now));
+		flush_gekko(s);
+		if (st == BO_LS_DISCONNECTED && s->phase == BO_PH_RUNNING && !p->left)
+			on_peer_left(s, s->run.drop_reason);
+	}
+}
+
+/* ---- the match start: ApplyMatchStart GS:11682-11797 */
+
+static void pin_substage(BoSession *s, uint32_t seed0)
+{
+	int late = 0;
+	const int sub = bo_pin_substage(&s->env.mem, seed0, &late);
+	if (sub >= 0) {
+		Line l = {{0}, 0};
+		ls(&l, "bo_session: substage ");
+		lu(&l, (uint32_t)sub);
+		ls(&l, late ? " (P+ had picked another one)" : "");
+		emit(s, &l);
+	}
+}
+
+static void write_u32(BoSession *s, uint32_t addr, uint32_t v)
+{
+	uint8_t *w = s->env.mem.w ? s->env.mem.w(s->env.mem.r.ctx, addr, 4) : 0;
+	if (!w)
+		return;
+	w[0] = (uint8_t)(v >> 24);
+	w[1] = (uint8_t)(v >> 16);
+	w[2] = (uint8_t)(v >> 8);
+	w[3] = (uint8_t)v;
+}
+
+static int match_start(BoSession *s, uint64_t now)
+{
+	const BoMem *m = &s->env.mem;
+	uint32_t seeds[3];
+	int moved;
+	Line l = {{0}, 0};
+	if (!is_host(s)) {
+		/* the joiner waits for the host's init block of this match, 60 s (GS:11691-11712) */
+		if (!(s->peer.has_init && s->peer.init_match == s->match_index)) {
+			if (!s->waiting_init) {
+				s->waiting_init = 1;
+				s->init_wait_since = now;
+				say(s, "bo_session: waiting for the host's match setup", 0);
+			}
+			if (now - s->init_wait_since > WAIT_US) {
+				s->waiting_init = 0;
+				fail(s, "the host's match setup never arrived", 0);
+				return MS_ERROR;
+			}
+			return MS_WAIT;
+		}
+	}
+	s->waiting_init = 0;
+	/* deviation (S3_DESIGN section 2): a 4:3 screen byte refuses the match, before any write */
+	if (!s->cfg.pin_screen) {
+		const int b = bo_screen_setting(m);
+		if (b >= 0 && (b & 0xC0) != 0xC0) {
+			Line e = {{0}, 0};
+			ls(&e, "the screen setting is not 16:9 (");
+			lx(&e, (uint32_t)b, 0);
+			ls(&e, "): set the Wii to 16:9");
+			fail(s, e.b, 0);
+			return MS_ERROR;
+		}
+	}
+	bo_match_seeds(s->session_seed, s->match_index, seeds);
+	if (is_host(s)) {
+		pin_substage(s, seeds[0]);
+		s->has_init = bo_init_block(m, s->init_block) == 0;
+		s->init_match = s->match_index;
+	} else {
+		uint8_t mine[BO_INIT_BLOCK_SIZE], merged[BO_INIT_BLOCK_SIZE];
+		if (bo_init_block(m, mine) == 0) {
+			if (bo_merge_init_block(mine, s->peer.init_block, merged))
+				say(s, "bo_session: the host's match init block differs beyond the stage variant; kept ours", 0);
+			if (memcmp(merged, mine, BO_INIT_BLOCK_SIZE) != 0) {
+				bo_write_init_block(m, merged);
+				say(s, "bo_session: joiner took the host's match init block", 0);
+			}
+		}
+		pin_substage(s, seeds[0]);
+	}
+	if (s->cfg.pin_screen)
+		bo_pin_screen(m);
+	bo_write_seeds(m, seeds);
+	write_u32(s, BO_OBJECT_SERIAL_COUNTER, BO_SERIAL_COUNTER_START);
+	moved = bo_move_task_ids(m, BO_SERIAL_COUNTER_START, s->env.scratch, s->env.scratch_words);
+	if (moved == BO_RELINK_REFUSED)
+		say(s, "bo_session: task id move refused (nothing written)", 0);
+	s->did_frame0 = 1;
+	ls(&l, "bo_session: match ");
+	lu(&l, s->match_index);
+	ls(&l, " RNG seeded (");
+	lx(&l, seeds[0], 8);
+	ls(&l, " ");
+	lx(&l, seeds[1], 8);
+	ls(&l, " ");
+	lx(&l, seeds[2], 8);
+	ls(&l, ")");
+	emit(s, &l);
+	return MS_DONE;
+}
+
+/* ---- the barrier: entry GS:12850-12940, the wait GS:12946-13110 */
+
+static int barrier_entry(BoSession *s, uint64_t now)
+{
+	const BoMem *m = &s->env.mem;
+	const int host = is_host(s);
+	const uint8_t *pad;
+	Line l = {{0}, 0};
+	s->setup_key_len = bo_setup_key(&m->r, s->setup_key, BO_SETUP_KEY_MAX);
+	s->setup_hash =
+	    s->setup_key_len ? bo_setup_hash(s->setup_key, s->setup_key_len, START_FRAME, BO_SETUP_COUNTDOWN_VERSION) : 0;
+	/* only the host's order is ever sent (the joiner's TaskOrderNames is unused upstream) */
+	if (host && bo_task_order_names(m, &s->task_order) != 0) {
+		fail(s, "our task order is too large for a message", 1); /* deviation: upstream sends it, the peer refuses it */
+		return -1;
+	}
+	s->match_ports = 0x3; /* unported 1v1 */
+	if (host) {
+		bo_read_sync(m, &s->sync);
+		s->sync_valid = 1;
+	}
+	pad = m->r.ptr(m->r.ctx, BO_PAD_STATUS + (uint32_t)(s->cfg.local_pad & 7) * BO_PAD_SIZE, BO_PAD_SIZE);
+	s->hold = pad ? bo_sample_hold(pad) : 0;
+	s->holds_valid = 0;
+	s->holds_until = 0;
+	s->at_s = 1;
+	s->applied = (uint8_t)host;
+	s->barrier_host_left = (uint8_t)host;
+	s->barrier_since = now;
+	s->phase = BO_PH_BARRIER;
+	send_state(s, now, 0);
+	ls(&l, "bo_session: at the barrier (P");
+	lu(&l, s->local_slot + 1u);
+	ls(&l, ", holding ");
+	lx(&l, s->hold, 4);
+	ls(&l, ", setup ");
+	lx(&l, s->setup_hash, 16);
+	ls(&l, ")");
+	emit(s, &l);
+	return 0;
+}
+
+static int barrier(BoSession *s, uint64_t now)
+{
+	const BoMem *m = &s->env.mem;
+	BoPeer *p = &s->peer;
+	BoPeer *hp = host_peer(s);
+	Line d = {{0}, 0};
+	int all_applied = 1, proceed;
+
+	if (!p->left) {
+		if (p->at_s && p->setup_hash && s->setup_hash && p->setup_hash != s->setup_hash) {
+			ls(&d, "match setup differs (local ");
+			lx(&d, s->setup_hash, 16);
+			ls(&d, ", peer ");
+			lx(&d, p->setup_hash, 16);
+			ls(&d, ")");
+		}
+		all_applied = p->at_s && p->applied;
+	}
+	if (!d.n && is_host(s) != s->barrier_host_left)
+		ls(&d, "the host left before the match started");
+	if (!d.n && hp && !s->applied && hp->at_s && hp->sync_valid && hp->match_ports != s->match_ports) {
+		ls(&d, "the match's ports differ (local ");
+		lx(&d, s->match_ports, 0);
+		ls(&d, ", host ");
+		lx(&d, hp->match_ports, 0);
+		ls(&d, ")");
+	}
+	if (d.n) {
+		fail(s, d.b, 1);
+		return BO_RUN;
+	}
+	/* host: every port's countdown buttons once the peer's hold is in (GS:12999-13031) */
+	if (is_host(s) && !s->holds_valid) {
+		const int all_holds = p->left || (p->at_s && p->hold_valid);
+		const int all_after = p->left || p->hold_after;
+		uint16_t h[4] = {0, 0, 0, 0};
+		int port;
+		h[s->local_slot] = s->hold;
+		if (!p->left)
+			h[s->local_slot ^ 1] = p->hold;
+		if (all_holds) {
+			for (port = 0; port < 4; ++port)
+				s->holds[port] = (s->match_ports >> port) & 1 ? (uint16_t)(h[port] & BO_HOLD_MASK) : 0;
+			s->holds_valid = 1;
+			s->holds_until = all_after ? BO_HOLDS_AFTER_UNTIL : 0;
+			/* live countdown input stays off: this side does not take it (deviation, S3 scope) */
+			send_state(s, now, 0);
+		}
+	}
+	/* joiner: the host's values (GS:13033-13058) */
+	if (hp && !s->applied && hp->at_s && hp->sync_valid && hp->holds_valid && hp->task_order_valid) {
+		Line l = {{0}, 0};
+		int port, moved = 0;
+		int32_t rtt;
+		for (port = 0; port < 4; ++port)
+			s->holds[port] = (uint16_t)(hp->holds[port] & BO_HOLD_MASK);
+		s->holds_valid = 1;
+		s->holds_until = hp->holds_until < BO_HOLDS_AFTER_MAX ? hp->holds_until : BO_HOLDS_AFTER_MAX;
+		if (s->holds_until && hp->cd_ahead)
+			say(s, "bo_session: the host turned on live countdown input: not supported here", 0);
+		s->sync_flags = bo_write_sync(m, &hp->sync, s->env.scratch, s->env.scratch_words, &moved);
+		s->ids_moved = (uint32_t)moved;
+		s->relink_result = bo_apply_task_order(m, &hp->task_order, s->env.scratch, s->env.scratch_words);
+		s->relinked = s->relink_result > 0 ? (uint32_t)s->relink_result : 0;
+		ls(&l, "bo_session: joiner applied the host's sync block (task lists relinked: ");
+		if (s->relink_result == BO_RELINK_REFUSED)
+			ls(&l, "refused, nothing written");
+		else if (s->relink_result < 0)
+			ls(&l, "-1");
+		else
+			lu(&l, s->relinked);
+		ls(&l, ")");
+		emit(s, &l);
+		s->applied = 1;
+		send_state(s, now, 0);
+		rtt = clamp_rtt(p);
+		s->countdown_at = now + (uint32_t)(rtt / 2);
+		s->has_countdown_at = 1;
+	}
+	if (s->peer_left) {
+		end_peer_left(s);
+		return BO_RUN;
+	}
+	proceed = is_host(s) ? all_applied : (s->applied && all_applied && s->has_countdown_at && now >= s->countdown_at);
+	if (proceed) {
+		s->phase = BO_PH_COUNTDOWN;
+		s->gekko = 1; /* CreateGekko: its handshake runs in the countdown */
+		bo_ls_init(&s->run, s->cfg.gekko_magic, s->cfg.input_delay, (uint32_t)s->silence_us / 1000u);
+		bo_countdown_slots(s->match_ports, s->holds_valid, s->holds, s->pads);
+		s->pads_valid = 1;
+		say(s, "bo_session: barrier passed, countdown", 0);
+		return BO_WAIT; /* upstream returns to the loop top, which runs the countdown's pass next */
+	}
+	if (now - s->barrier_since > WAIT_US) {
+		fail(s, "barrier timed out", 1);
+		return BO_RUN;
+	}
+	return BO_WAIT;
+}
+
+static int running(BoSession *s, uint64_t now);
+
+/* ---- the countdown and the start barrier: GS:12576-12787 */
+
+static int countdown(BoSession *s, uint64_t now)
+{
+	const BoMem *m = &s->env.mem;
+	BoPeer *hp;
+	uint32_t fc;
+	int all_at_start, host, start;
+	int32_t rtt;
+	if (!bo_scene_melee(m)) {
+		end_running(s, "left the match scene during the countdown");
+		return BO_RUN;
+	}
+	fc = bo_frame_counter(m);
+	bo_countdown_slots(s->match_ports, s->holds_valid, s->holds, s->pads);
+	s->pads_valid = 1;
+	if (s->phase == BO_PH_COUNTDOWN && fc + 1 < START_FRAME)
+		return BO_RUN;
+	if (s->phase == BO_PH_COUNTDOWN) {
+		if (s->env.io_wait && s->env.io_wait(s->env.ctx))
+			return BO_WAIT;
+		s->at_start = 1;
+		s->barrier_since = now;
+		s->phase = BO_PH_START_BARRIER;
+		send_state(s, now, 0);
+		say(s, "bo_session: at the start barrier", 0);
+	}
+	all_at_start = s->peer.left || s->peer.at_start;
+	rtt = clamp_rtt(&s->peer);
+	host = is_host(s);
+	if (host && !s->go && all_at_start && s->run.link.connected) {
+		s->go = 1;
+		send_state(s, now, 0);
+		s->start_at = now + (uint32_t)(rtt / 2);
+		s->has_start_at = 1;
+	}
+	hp = host_peer(s);
+	start = host ? (s->go && s->has_start_at && now >= s->start_at) : (hp && hp->go && s->run.link.connected);
+	if (start) {
+		Line l = {{0}, 0};
+		ls(&l, "bo_session: start barrier passed after ");
+		lu(&l, (uint32_t)(now - s->barrier_since) / 1000u);
+		ls(&l, " ms");
+		s->phase = BO_PH_RUNNING;
+		emit(s, &l);
+		bo_ls_start(&s->run, now_ms(s, now));
+		s->crc_done = -1;
+		s->game_set_frame = s->sd_tie_frame = s->sd_clear_frame = -1;
+		s->sd_stage = s->game_set_quit = s->desync_told = 0;
+		s->waiting = 0;
+		s->run_frames = s->run_waits = s->wait_ms_max = s->frames_unchecked = s->counter_moved = 0;
+		s->timer_last = s->timer_raised = 0;
+		s->wait_ms_total = 0;
+		s->pass_frame = -1;
+		s->frames_lost = s->long_passes = s->pass_max_ms = 0;
+		s->pass_wait_us = s->own_late = s->behind_prev_late = 0;
+		s->behind_prev_frame = 0;
+		s->behind = 0;
+		memset(s->wait_hist, 0, sizeof(s->wait_hist));
+		memset(s->spare_hist, 0, sizeof(s->spare_hist));
+		s->counter_base = (int32_t)fc; /* the counter at GekkoNet frame 0's loop top: 119 */
+		return running(s, now);
+	}
+	if (s->peer_left) {
+		end_peer_left(s);
+		return BO_RUN;
+	}
+	if (now - s->barrier_since > WAIT_US) {
+		fail(s, "start barrier timed out", 1);
+		return BO_RUN;
+	}
+	return BO_WAIT;
+}
+
+/* ---- the running match: ProcessGekkoUpdate GS:7084-7330 and OnLoopTop's running part
+ * GS:9500-9800, for a peer that never predicts (bo_lockstep.h) */
+
+/* "desync" (SendDesync GS:2224-2240): 3 copies, so the peer ends its game too; our parts are left out */
+static void send_desync(BoSession *s, int32_t frame)
+{
+	Line t = {{0}, 0};
+	int i;
+	ls(&t, "{\"t\":\"desync\",\"v\":1,\"m\":");
+	lu(&t, s->match_index);
+	ls(&t, ",\"f\":");
+	lu(&t, (uint32_t)frame);
+	ls(&t, "}");
+	for (i = 0; i < 3; ++i)
+		control_copy(s, t.b, t.n, s->control_id++, 0);
+}
+
+/* The pads of frame `frame` for every port (GS:7212-7236): ports nobody plays unplugged, each
+ * player's input sanitised, kept to its barrier controller type, with the holds until holds_until */
+static void running_pads(BoSession *s, const uint8_t *local, const uint8_t *remote, int32_t frame)
+{
+	const uint32_t ports = s->match_ports ? s->match_ports : 0x3u;
+	uint32_t port;
+	memset(s->pads, 0, sizeof(s->pads));
+	for (port = 0; port < 4; ++port) {
+		uint8_t *pad = s->pads + port * BO_PAD_SIZE;
+		if (!((ports >> port) & 1u)) {
+			pad[0x38] = 0xFF;
+			continue;
+		}
+		memcpy(pad, port == s->local_slot ? local : remote, BO_PAD_SIZE);
+		bo_sanitize_pad(pad);
+		if (s->holds_valid) {
+			bo_keep_port_type(pad, s->holds[port]);
+			bo_holds_after_countdown(pad, s->holds[port], (uint32_t)(START_FRAME + frame), s->holds_until);
+		}
+	}
+	s->pads_valid = 1;
+}
+
+/* GS:9702-9779 at the loop top of frame `frame`: the state here is the end of frame - 1. 1 when
+ * the match ends here. */
+static int game_set_check(BoSession *s, int32_t frame)
+{
+	const BoMem *m = &s->env.mem;
+	const int32_t prev = frame - 1;
+	const int rule_set = bo_game_set(m);
+	int game_set = 0, quit;
+	if (s->sd_stage == 0) {
+		const int tie = rule_set && bo_sudden_death_follows(m);
+		if (!tie)
+			s->sd_tie_frame = -1;
+		else if (s->sd_tie_frame < 0 || prev < s->sd_tie_frame)
+			s->sd_tie_frame = prev;
+		if (s->sd_tie_frame >= 0 && frame >= s->sd_tie_frame + END_AFTER_GAME_SET) {
+			s->sd_stage = 1;
+			say(s, "bo_session: the game set is a tie: the match goes on to sudden death", 0);
+		}
+		game_set = rule_set && !tie;
+	} else if (s->sd_stage == 1) {
+		if (bo_scene_shows_game_set(m))
+			s->sd_clear_frame = -1;
+		else if (s->sd_clear_frame < 0 || prev < s->sd_clear_frame)
+			s->sd_clear_frame = prev;
+		if (s->sd_clear_frame >= 0 && frame >= s->sd_clear_frame + END_AFTER_GAME_SET) {
+			s->sd_stage = 2;
+			say(s, "bo_session: sudden death", 0);
+		}
+	} else {
+		game_set = rule_set && bo_scene_shows_game_set(m);
+	}
+	quit = !game_set && bo_quit_requested(m);
+	if (game_set || quit) {
+		if (s->game_set_frame < 0 || prev < s->game_set_frame) {
+			Line l = {{0}, 0};
+			s->game_set_frame = prev;
+			s->game_set_quit = (uint8_t)quit;
+			ls(&l, quit ? "bo_session: the match was quit at frame " : "bo_session: game set at frame ");
+			lu(&l, (uint32_t)prev);
+			emit(s, &l);
+		}
+	}
+	return s->game_set_frame >= 0 && frame >= s->game_set_frame + END_AFTER_GAME_SET;
+}
+
+static int running(BoSession *s, uint64_t now)
+{
+	const BoMem *m = &s->env.mem;
+	BoLockstep *r = &s->run;
+	const int32_t frame = r->frame; /* the frame this pass makes (game frame 120 + frame) */
+	uint8_t local[BO_PAD_SIZE], remote[BO_PAD_SIZE];
+	if (!bo_scene_melee(m)) {
+		end_running(s, "left the match scene");
+		return BO_RUN;
+	}
+	if (frame != s->pass_frame) {
+		/* the first call for a frame is its loop pass's loop top (a wait's calls come after it in
+		 * the same pass): loop top to loop top, waits and the game's own work in it. On a Wii the
+		 * pass ends at a retrace, so it is one frame unless one was missed; on a Dolphin this is
+		 * emulated time (a stall of the emulator itself is not in it). */
+		if (s->pass_frame >= 0) {
+			const uint64_t d = now - s->pass_at;
+			const uint32_t us = d > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)d;
+			if (us / 1000u > s->pass_max_ms)
+				s->pass_max_ms = us / 1000u;
+			if (us > FRAME_US + FRAME_US / 2) {
+				++s->long_passes;
+				s->frames_lost += (us + FRAME_US / 2) / FRAME_US - 1;
+			}
+			if (us > FRAME_US + LATE_US && s->pass_wait_us <= 2000u)
+				++s->own_late;
+		}
+		/* UpdatePeerFollow's own test (GS:7429-7443), on the same frames as upstream's time sync */
+		if (frame % TIME_SYNC_INTERVAL == 0 && frame != s->behind_prev_frame) {
+			const int32_t frames = frame - s->behind_prev_frame;
+			const uint32_t late = s->own_late - s->behind_prev_late;
+			s->behind_prev_frame = frame;
+			s->behind_prev_late = s->own_late;
+			if (frames > 0 && frame > HARD_SYNC_UNTIL)
+				s->behind = (uint8_t)(late * 2u > (uint32_t)frames);
+		}
+		s->pass_frame = frame;
+		s->pass_at = now;
+		s->pass_wait_us = 0;
+	}
+	/* the frame before ended: its checksum (PerformQueuedSave, at the loop top) */
+	if (frame >= 1 && s->crc_done < frame - 1) {
+		/* the counter stands still in the game set's freeze, and starts again in a sudden death:
+		 * noted once (the checksum hashes it, the same on both machines) */
+		const int32_t moved = (int32_t)bo_frame_counter(m) - s->counter_base - frame;
+		if (moved != 0 && !s->counter_moved++) {
+			Line l = {{0}, 0};
+			ls(&l, "bo_session: the game's frame counter stopped following GekkoNet's frames at frame ");
+			lu(&l, (uint32_t)frame);
+			ls(&l, " (game frame ");
+			lu(&l, bo_frame_counter(m));
+			ls(&l, ")");
+			emit(s, &l);
+		}
+		bo_ls_checksum(r, frame - 1, bo_frame_checksum(m, 0));
+		s->crc_done = frame - 1;
+		if (r->state == BO_LS_DESYNC && !s->desync_told) {
+			Line l = {{0}, 0};
+			s->desync_told = 1;
+			ls(&l, "bo_session: desync: the game states differ from frame ");
+			lu(&l, (uint32_t)r->desync_frame);
+			ls(&l, " (ours ");
+			lx(&l, r->desync_ours, 8);
+			ls(&l, ", the peer's ");
+			lx(&l, r->desync_theirs, 8);
+			ls(&l, ")");
+			emit(s, &l);
+			send_desync(s, r->desync_frame);
+			s->desync_end = 1; /* GS:7155-7161: it does not heal; the game ends on both */
+		}
+	}
+	{
+		/* Log only (nothing upstream does here). Project+'s "RoA Overtime v2.1" (BOOST.GCT,
+		 * Source/Project+/Timeout.asm, hook 0x80953D54) puts 10 s (600 frames) back on the clock
+		 * when the time runs out in a stock match without items with more than one player ranked
+		 * first (its Tiebreaker: stocks, then less damage), instead of the time-up game set. Two
+		 * idle players at 0% loop on it forever; the game set comes once one of them is ahead. */
+		const uint32_t left = bo_remaining_frames(m);
+		if (left > s->timer_last && s->timer_last != 0) {
+			Line l = {{0}, 0};
+			++s->timer_raised;
+			ls(&l, "bo_session: the match timer went up from ");
+			lu(&l, s->timer_last);
+			ls(&l, " to ");
+			lu(&l, left);
+			ls(&l, " frames at frame ");
+			lu(&l, (uint32_t)frame);
+			ls(&l, s->sd_stage ? " (in the sudden death)" : " (Project+'s overtime: a tie when the time ran out)");
+			emit(s, &l);
+		}
+		s->timer_last = left;
+	}
+	if (game_set_check(s, frame)) {
+		end_running(s, s->game_set_quit ? "quit" : "game set");
+		if (s->after_end) { /* this pass already: RefreshAfterEnd */
+			memcpy(s->pads, s->still, sizeof(s->pads));
+			if (s->local_valid)
+				memcpy(s->pads + s->local_slot * BO_PAD_SIZE, s->local_input, BO_PAD_SIZE);
+		}
+		return BO_RUN;
+	}
+	if (r->local_last < frame + r->delay) {
+		bo_ls_add_local(r, s->local_input); /* (no controller given: the zero pad) */
+		/* GekkoNet sends a new input at once (its poll after AddLocalInput), not at our next poll */
+		bo_ls_poll(r, now_ms(s, now));
+		flush_gekko(s);
+	}
+	if (!bo_ls_ready(r)) {
+		/* past the game set the result is final: a missing input of the peer's (it may have ended
+		 * its session already, END_AFTER_GAME_SET after its own game set) is its last one */
+		if (s->game_set_frame < 0 || r->local_last < frame) {
+			if (!s->waiting) {
+				s->waiting = 1;
+				s->wait_since = now;
+				++s->run_waits;
+			}
+			return BO_WAIT;
+		}
+		bo_ls_inputs(r, local, remote);
+		bo_ls_last_remote(r, remote);
+	} else {
+		const int32_t spare = r->remote_have - frame;
+		bo_ls_inputs(r, local, remote);
+		++s->spare_hist[spare < 2 ? spare : 2];
+	}
+	if (s->waiting) {
+		const uint64_t w = now - s->wait_since;
+		const uint32_t us = w > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)w;
+		const uint32_t ms = us / 1000u;
+		s->waiting = 0;
+		s->wait_ms_total += ms;
+		s->pass_wait_us += us;
+		if (ms > s->wait_ms_max)
+			s->wait_ms_max = ms;
+		++s->wait_hist[us <= 2000u ? 0 : us <= 8000u ? 1 : us <= FRAME_US ? 2 : us <= 2 * FRAME_US ? 3 : 4];
+	}
+	running_pads(s, local, remote, frame);
+	bo_ls_advance(r);
+	++s->run_frames;
+	/* our input for the frame went with this poll's messages already, or goes with the next */
+	return BO_RUN;
+}
+
+/* ---- the loop top: OnLoopTop's network part, GS:12521-13110 */
+
+int bo_session_loop_top(BoSession *s, uint64_t now)
+{
+	const BoMem *m = &s->env.mem;
+	bo_session_poll(s, now);
+	/* GS:12521-12547, at a loop top's start. The barrier and the start barrier are loops inside one
+	 * upstream loop top (each of our BO_WAIT returns is one pass of them): their own checks come
+	 * first there, and they end on a peer that left themselves (GS:13062-13063, 12766-12767). */
+	if (s->peer_left && (s->phase == BO_PH_COUNTDOWN || s->phase == BO_PH_RUNNING)) {
+		end_peer_left(s);
+		return BO_RUN;
+	}
+	/* GS:12555-12574: a desync ends the game with no winner, still connected (the game shows DESYNC
+	 * DETECTED and goes back to the character select for the next game) */
+	if (s->desync_end && s->phase == BO_PH_RUNNING) {
+		end_running(s, "desync");
+		s->desync_end = 0;
+		s->desynced = 1;
+		return BO_RUN;
+	}
+	if (s->phase == BO_PH_RUNNING)
+		return running(s, now);
+	if (s->phase == BO_PH_COUNTDOWN || s->phase == BO_PH_START_BARRIER)
+		return countdown(s, now);
+	if (s->phase == BO_PH_CONNECTED || s->phase == BO_PH_CONNECTING) {
+		const int melee = bo_scene_melee(m);
+		const int pending = !melee && bo_next_scene_melee(m) && !s->await_scene_exit;
+		uint32_t fc;
+		if (!melee && !pending) {
+			s->did_frame0 = 0;
+			s->await_scene_exit = 0;
+			s->waiting_init = 0;
+			s->after_end = 0;
+			s->pads_valid = 0;
+			return BO_RUN;
+		}
+		if (s->after_end && melee) {
+			/* RefreshAfterEnd: the still pads, our controller's newest in our port */
+			memcpy(s->pads, s->still, sizeof(s->pads));
+			if (s->local_valid)
+				memcpy(s->pads + s->local_slot * BO_PAD_SIZE, s->local_input, BO_PAD_SIZE);
+			s->pads_valid = 1;
+		}
+		if (s->await_scene_exit)
+			return BO_RUN;
+		if (!s->did_frame0 && s->phase == BO_PH_CONNECTED && (is_host(s) || s->have_seed)) {
+			const int r = match_start(s, now);
+			if (r == MS_ERROR)
+				return BO_RUN;
+			if (r == MS_WAIT)
+				return BO_WAIT;
+		}
+		if (pending)
+			return BO_RUN;
+		if (s->phase != BO_PH_CONNECTED || !bo_is_sim_start(m, &fc))
+			return BO_RUN;
+		if (barrier_entry(s, now) != 0)
+			return BO_RUN;
+	}
+	if (s->phase != BO_PH_BARRIER)
+		return BO_RUN;
+	return barrier(s, now);
+}
+
+/* OnStageCreate GS:13159-13216 */
+int bo_session_stage_create(BoSession *s, uint64_t now)
+{
+	const BoMem *m = &s->env.mem;
+	uint32_t seeds[3];
+	bo_session_poll(s, now);
+	if (bo_waiting_room(m))
+		return BO_RUN;
+	if (s->phase != BO_PH_CONNECTED || s->await_scene_exit || !(is_host(s) || s->have_seed))
+		return BO_RUN;
+	if (!s->did_frame0)
+		return match_start(s, now) == MS_WAIT ? BO_WAIT : BO_RUN;
+	/* seeded at the loop top already: the seeds again (not the serial counter), and the pin */
+	bo_match_seeds(s->session_seed, s->match_index, seeds);
+	bo_write_seeds(m, seeds);
+	say(s, "bo_session: RNG seeded again at the stage's construction", 0);
+	pin_substage(s, seeds[0]);
+	return BO_RUN;
+}
+
+void bo_session_end_match(BoSession *s, const char *reason)
+{
+	if (in_match_phase(s))
+		end_running(s, reason);
+}
+
+/* Stop (GS:10563-10589): leaving tells the peer at once, so it does not wait for the silence
+ * timeout; a session that gave up says why. */
+void bo_session_stop(BoSession *s)
+{
+	send_leave(s, s->phase == BO_PH_ERROR ? s->error : "");
+	if (in_match_phase(s))
+		end_running(s, "stopped");
+	if (!s->error[0])
+		copy_str(s->error, sizeof(s->error), "stopped");
+	s->phase = BO_PH_ENDED;
+}
+
+int bo_session_init(BoSession *s, const BoSessionConfig *cfg, const BoSessionEnv *env, uint64_t now)
+{
+	int frames;
+	memset(s, 0, sizeof(*s));
+	if (!cfg->gekko_magic || !env->send || !env->mem.r.ptr || (!cfg->host && (!cfg->peer_ip || !cfg->peer_port)) ||
+	    cfg->num_stages > BO_STAGES_MAX || (cfg->num_stages && !cfg->stages))
+		return -1;
+	s->cfg = *cfg;
+	s->env = *env;
+	s->local_slot = cfg->host ? 0 : 1;
+	/* Connect GS:10056-10088: the joiner's peer is the host at its address, confirmed; a host
+	 * that knows the joiner's address sends to it from the start, confirmed by its first message */
+	if (cfg->peer_ip && cfg->peer_port) {
+		s->peer.ip = cfg->peer_ip;
+		s->peer.port = cfg->peer_port;
+		s->peer.has_ip = 1;
+		s->peer.confirmed = !cfg->host;
+	}
+	s->peer.rtt.rtt_us = -1;
+	s->peer.rtt.pending = -1;
+	s->have_seed = cfg->host;
+	s->session_seed = cfg->host ? cfg->session_seed : 0;
+	s->phase = BO_PH_CONNECTING;
+	s->connecting_since = now;
+	s->control_id = cfg->control_id;
+	/* LockIn's defaults (GS.h:379-398) and a new session's lobby (GS:10165-10173) */
+	s->lock.css = s->lock.kind = 0xFF;
+	s->lock.stage = BO_NO_STAGE;
+	s->lock.team = BO_NO_TEAM;
+	s->peer.lock = s->lock;
+	s->last_winner = 0xFF;
+	s->last_stage = BO_NO_STAGE;
+	/* Online::PeerSilenceTimeoutMs (Timeouts.h): delay + 7 + 1 + 421 frames of 16683 us, in ms */
+	frames = (cfg->input_delay < 0 ? 0 : cfg->input_delay) + 7 + 1 + 60 * 7 + 1;
+	s->silence_us = (((uint32_t)frames * 16683u + 999u) / 1000u) * 1000u;
+	s->ms_base_us = now;
+	bo_reasm_init(&s->reasm, s->reasm_slots, 2);
+	return 0;
+}
+
+void bo_session_set_lock(BoSession *s, const BoLock *lock)
+{
+	const BoLock *o = &s->lock;
+	BoLock l = *lock;
+	bo_sanitize_port_values(l.pv);
+	if (l.ready != o->ready || l.game != o->game || l.kind != o->kind || l.stage != o->stage || l.team != o->team ||
+	    memcmp(l.pv, o->pv, BO_PORT_VALUES_SIZE) != 0) {
+		Line m = {{0}, 0};
+		ls(&m, "bo_session: local lock-in ");
+		ls(&m, l.ready ? "ready" : "not ready");
+		ls(&m, " for game ");
+		lu(&m, l.game);
+		ls(&m, " (char ");
+		lx(&m, l.kind, 0);
+		ls(&m, "/");
+		lu(&m, l.costume);
+		ls(&m, ", stage ");
+		lx(&m, l.stage, 0);
+		ls(&m, ")");
+		emit(s, &m);
+	}
+	s->lock = l;
+	decide_setup(s);
+}
+
+void bo_session_lobby(const BoSession *s, BoLobby *out)
+{
+	const uint32_t game = next_game(s);
+	out->game = game;
+	out->remote_ready = s->peer.left || locked_for(&s->peer.lock, game);
+	out->pickers = stage_pickers(s);
+	out->last_winner = s->last_winner;
+	out->setup = s->setup.game == game ? &s->setup : 0;
+	out->num_stages = allowed_stages(s, &out->stages);
+}
+
+void bo_session_set_local_input(BoSession *s, const uint8_t pad[BO_PAD_SIZE])
+{
+	memcpy(s->local_input, pad, BO_PAD_SIZE);
+	s->local_valid = 1;
+}
+
+int bo_session_drives_loop(const BoSession *s)
+{
+	return s->phase == BO_PH_RUNNING || s->phase == BO_PH_COUNTDOWN || s->phase == BO_PH_START_BARRIER;
+}
+
+const uint8_t *bo_session_pads(const BoSession *s)
+{
+	return s->pads_valid ? s->pads : 0;
+}
+
+int bo_session_is_host(const BoSession *s)
+{
+	return is_host(s);
+}
