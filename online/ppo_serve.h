@@ -20,13 +20,12 @@
  * GP_COMPLETE_STEP through ranked_setup.c (GameSetup), GET_MATCH_STATE's Ranked ends (the set over,
  * the ping check's end, the end notices), the restore of a desynced game into SESSION, the online
  * connection to mm (online.c: game-alive, a spectate-end per game), and the reports with GET_RANK's
- * rating (ranked_report.c, R5). Refused unless the account says "ranked": true and neither mm nor the
- * accounts server is Brawl Online's (ranked_allowed).
+ * rating (ranked_report.c). Refused when "ranked" is false or there is no accounts server for the
+ * reports (ranked_allowed).
  *
  * Chat (PpoEnv.chat): the online connection carries a chatKey, chat-* messages go
  * to the chat member before anything else reads them, its frame runs every loop top (its public-key
- * work only on the menus), CLEANUP_CONNECTION leaves the match's group. Under the same rule as Ranked:
- * never on Brawl Online's mm (CHAT_PLAN section 6 / C6: production only after BO's owners agree).
+ * work only on the menus), CLEANUP_CONNECTION leaves the match's group.
  */
 #ifndef PPW_PPO_SERVE_H
 #define PPW_PPO_SERVE_H
@@ -56,10 +55,9 @@ typedef struct {
 	char display_name[32];
 	char app_version[16];    /* the Brawl Online release whose netcode we speak */
 	uint32_t netcode;
-	uint8_t ranked;          /* "ranked": true: Ranked may be searched (only on an mm that is not
-				    Brawl Online's: a private address, or a name not under brawlonline.net) */
+	uint8_t ranked;          /* "ranked" (default on): Ranked may be searched */
 	char accounts[96];       /* "accounts": the accounts server for Ranked's reports, http://host[:port]
-				    or https://host[:port], by the same rule as `server`; Ranked needs it */
+				    or https://host[:port] (default https://brawlonline.net with BO's mm) */
 } PpoAccount;
 
 typedef struct {

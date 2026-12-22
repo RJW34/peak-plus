@@ -168,7 +168,7 @@ static struct {
 	int online;              /* the online connection: 0 not started, 1 started, -1 could not */
 	OnlineState online_last;
 	uint32_t online_tick;
-	int chat;                /* env.chat on an mm that is not BO's (private_server) */
+	int chat;                /* env.chat with an account */
 } g;
 
 /* ---- big-endian memory, text */
@@ -260,58 +260,13 @@ static uint16_t asl_word(uint8_t low, uint8_t high) { return (low & 0x80) ? low 
 /* ---- Ranked: GameSetup (ranked_setup.c) on the session, as GameBridge and
  * Ranked.cpp drive it. The reports (report-game, report-leave, the result for GET_RANK) are R5's. */
 
-/* The owner's rule: no rated play on Brawl Online's servers. A server
- * that is not theirs: a private IPv4 address (10/8, 172.16/12, 192.168/16, 127/8) or a host name not
- * under brawlonline.net. */
-static int host_allowed(const char *h)
-{
-	static const char bo[] = "brawlonline.net";
-	uint32_t len = (uint32_t)strlen(h), i;
-	int name = 0;
-	if (!len)
-		return 0;
-	for (i = 0; i < len && !name; ++i)
-		name = (h[i] < '0' || h[i] > '9') && h[i] != '.';
-	if (!name) {
-		uint32_t q[4] = {0, 0, 0, 0}, k = 0, digits = 0;
-		for (i = 0; i < len; ++i) {
-			if (h[i] == '.') {
-				if (!digits || ++k > 3)
-					return 0;
-				digits = 0;
-			} else if (++digits > 3 || (q[k] = q[k] * 10 + (uint32_t)(h[i] - '0')) > 255) {
-				return 0;
-			}
-		}
-		if (k != 3 || !digits)
-			return 0;
-		return q[0] == 10 || q[0] == 127 || (q[0] == 172 && q[1] >= 16 && q[1] < 32) || (q[0] == 192 && q[1] == 168);
-	}
-	if (h[len - 1] == '.')
-		--len;
-	if (len < 15 || (len > 15 && h[len - 16] != '.'))
-		return 1;
-	for (i = 0; i < 15; ++i) {
-		char c = h[len - 15 + i];
-		if (c >= 'A' && c <= 'Z')
-			c = (char)(c + 32);
-		if (c != bo[i])
-			return 1;
-	}
-	return 0;
-}
-
-/* Ranked only with "ranked": true, an mm that is not Brawl Online's and an accounts server for the
- * reports that is not theirs either: without reports a Wii's sets could be dodged by its opponents
- * and by the Wii's player. */
+/* Ranked needs "ranked" on and an accounts server for the reports: without reports a Wii's sets
+ * could be dodged by its opponents and by the Wii's player. */
 static int ranked_allowed(void)
 {
 	RrUrl u;
-	return g.a.ranked && host_allowed(g.a.server) && rr_url(g.a.accounts, &u) == 0 && host_allowed(u.host);
+	return g.a.ranked && rr_url(g.a.accounts, &u) == 0;
 }
-
-/* Chat: no chat on Brawl Online's mm until BO's owners agree. */
-static int private_server(void) { return host_allowed(g.a.server); }
 
 /* The peer's extra ("x"), read once each time it changed (GetPlayerExtra) */
 static void read_peer_extra(const BoSession *s)
@@ -849,7 +804,8 @@ static void find_opponent(const uint8_t *in)
 	g.avoid = g.mode == MODE_RANKED && g.requeue_at && ppw_time_ms() - g.requeue_at < REQUEUE_MS;
 	g.requeue_at = 0;
 	if (g.mode > MODE_DIRECT || (g.mode == MODE_RANKED && !ranked_allowed()))
-		fail("Peak+ on the Wii plays Direct and Unranked only, for now.");
+		fail(g.mode > MODE_DIRECT ? "Peak+ on the Wii plays Direct, Unranked and Ranked."
+					   : "Ranked is off on this Wii (see ppw_net.json).");
 	else if (g.mode == MODE_RANKED && g.b.local_size > L_LOCK_PAD && g.b.local[L_LOCK_PAD] >= 4 && g.b.local[L_LOCK_PAD] < 8)
 		/* a Wii Remote's match does not sync with Brawl Online's (README "Wii Remotes") */
 		fail("Ranked from a Wii is played with a GameCube controller only.");
@@ -1263,7 +1219,7 @@ void ppo_serve_init(const PpoBlock *block, const PpoAccount *account, const PpoE
 	g.env = *env;
 	g.last_ms = -1;
 	g.account = g.a.server[0] && g.a.uid[0] && g.a.play_key[0];
-	g.chat = g.env.chat && g.account && private_server();
+	g.chat = g.env.chat && g.account;
 	if (g.account)
 		g.net = ppw_net_init() == 0 ? 1 : -1;
 	sprintf(line, "PPOM v%u: LOCAL %u bytes, SESSION %u bytes. Online as \"%s\" (code \"%s\"); %s", g.b.version,
@@ -1276,12 +1232,10 @@ void ppo_serve_init(const PpoBlock *block, const PpoAccount *account, const PpoE
 		sprintf(line, "mm at %s:%u, app version %s, netcode %u; Ranked %s", g.a.server, g.a.port ? g.a.port : 43113,
 			g.a.app_version[0] ? g.a.app_version : "0.1.0", g.a.netcode ? g.a.netcode : 2,
 			ranked_allowed() ? "on (with the online connection to mm and reports to the accounts server)"
-			: !g.a.ranked ? "off (\"ranked\": true not set)"
-			: !g.a.accounts[0] ? "off (no \"accounts\" server for the reports)"
-					   : "off: never on Brawl Online's servers (mm and accounts)");
+			: !g.a.ranked ? "off (\"ranked\": false)"
+				      : "off (no usable \"accounts\" server for the reports)");
 		say(line);
-		sprintf(line, "chat %s", g.chat ? "on (match groups through the online connection to mm)"
-			: g.env.chat ? "off: never on Brawl Online's servers" : "off");
+		sprintf(line, "chat %s", g.chat ? "on (match groups through the online connection to mm)" : "off");
 		say(line);
 		if (ranked_allowed()) {
 			RrUrl u;

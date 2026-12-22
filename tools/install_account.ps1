@@ -23,10 +23,9 @@
 #   - writes SD:/Project+/ppw_net.json: the account, the server, the version and "nwc24": true, keeping any other
 #     settings an older ppw_net.json had (an old file is kept as ppw_net.json.bak-<date>);
 #   - writes SD:/Project+/chat-identity.key once (kept on later runs): this card's own chat identity, a
-#     random Ed25519 seed (64 hex digits) from Windows' cryptographic random generator, used only when
-#     ppw_net.json says "chat": true;
-#   - checks the card has Peak+'s three files and not Brawl Online's PPOnline.rel (and PPWCHAT.rel when
-#     ppw_net.json says "chat": true).
+#     random Ed25519 seed (64 hex digits) from Windows' cryptographic random generator (chat is on
+#     unless ppw_net.json says "chat": false);
+#   - checks the card has Peak+'s files and not Brawl Online's PPOnline.rel.
 #
 # It never prints your playKey or the chat identity. Treat ppw_net.json and chat-identity.key like
 # passwords: anyone with them can play, or chat, as you.
@@ -180,7 +179,7 @@ $text = "{`n" + ($lines -join ",`n") + "`n}`n"
 Write-Host "Wrote     $path"
 
 # 5. The chat identity: made once for this card, never copied from the PC (mm keeps up to 20 keys per
-# account, and a lost card then gives away only its own). Only used with "chat": true.
+# account, and a lost card then gives away only its own).
 $keyPath = "$pp\chat-identity.key"
 if (Test-Path -LiteralPath $keyPath) {
     Write-Host "Kept      $keyPath"
@@ -197,11 +196,8 @@ if (Test-Path -LiteralPath $keyPath) {
 
 # 6. The rest of the install.
 $problems = @()
-foreach ($f in "pf\plugins\PPS1.rel", "pf\ppwnet\PPWNET_main.rel", "pf\ppwnet\PPWUPD.rel", "pf\ppwnet\PPOnlineMain.rel") {
-    if (!(Test-Path -LiteralPath "$pp\$f")) { $problems += "Missing $pp\$f (copy all four Peak+ files from the release zip)." }
-}
-if ($ours["chat"] -eq "true" -and !(Test-Path -LiteralPath "$pp\pf\ppwnet\PPWCHAT.rel")) {
-    $problems += "ppw_net.json says ""chat"": true but $pp\pf\ppwnet\PPWCHAT.rel is missing (chat stays off)."
+foreach ($f in "pf\plugins\PPS1.rel", "pf\ppwnet\PPWNET_main.rel", "pf\ppwnet\PPWUPD.rel", "pf\ppwnet\PPWCHAT.rel", "pf\ppwnet\PPOnlineMain.rel") {
+    if (!(Test-Path -LiteralPath "$pp\$f")) { $problems += "Missing $pp\$f (copy all the Peak+ files from the release zip)." }
 }
 if (Test-Path -LiteralPath "$pp\pf\plugins\PPOnline.rel") {
     $problems += "Brawl Online's own $pp\pf\plugins\PPOnline.rel is on the card: take it out (it is for Dolphin only)."

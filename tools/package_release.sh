@@ -18,7 +18,7 @@
 # (like 0.2.64) goes into the manifest when set.
 #
 # The zip holds SD/Project+/pf/plugins/PPS1.rel, SD/Project+/pf/ppwnet/PPWNET_main.rel,
-# SD/Project+/pf/ppwnet/PPWUPD.rel (the updater, in memory at boot only) and
+# SD/Project+/pf/ppwnet/PPWUPD.rel (the updater, in memory at boot only), SD/Project+/pf/ppwnet/PPWCHAT.rel (chat) and
 # SD/Project+/pf/ppwnet/PPOnlineMain.rel, the player's part of README.md, an example ppw_net.json,
 # the licences (ours, Brawl Online's game code, Syriinge, ENet, xxHash, Monocypher, BearSSL, liblzma's
 # SHA-256), BUILD_INFO.txt and SHA256SUMS.txt. No Nintendo or Project+ file is in it, and no account:
@@ -52,7 +52,7 @@ STAGE="$REL/peak-plus-$NAME"
 rm -rf "$STAGE" "$STAGE.zip" "$STAGE-source.zip"
 mkdir -p "$STAGE/SD/Project+/pf/plugins" "$STAGE/SD/Project+/pf/ppwnet" "$STAGE/licenses"
 cp s1/build/PPS1.rel "$STAGE/SD/Project+/pf/plugins/"
-cp .build/wii/PPWNET_main.rel .build/wii/PPWUPD.rel .build/ppo/PPOnlineMain.rel "$STAGE/SD/Project+/pf/ppwnet/"
+cp .build/wii/PPWNET_main.rel .build/wii/PPWUPD.rel .build/wii/PPWCHAT.rel .build/ppo/PPOnlineMain.rel "$STAGE/SD/Project+/pf/ppwnet/"
 
 cp LICENSE NOTICE "$STAGE/"
 cp online/enet/LICENSE "$STAGE/licenses/ENet-MIT.txt"

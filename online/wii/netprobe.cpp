@@ -68,9 +68,9 @@ struct Config {
     bool record;   // "mode": "record"
     bool session;  // "role": "host" / "joiner", or "play" through mm
     bool play;     // "play": true: play the match mm finds (the session on the P2P port), not a link test
-    bool ranked;   // "ranked": true: PPOnline may search Ranked (ppo_serve.c: only on an mm that is not BO's)
-    bool chat;     // "chat": true: the chat module (PPWCHAT.rel, chat_load.cpp; ppo_serve.c: only on an mm that is not BO's)
-    char accounts[96];  // "accounts": the accounts server for Ranked's reports (http:// or https://, not BO's)
+    bool ranked;   // "ranked" (default true): PPOnline may search Ranked
+    bool chat;     // "chat" (default true): the chat module (PPWCHAT.rel, chat_load.cpp)
+    char accounts[96];  // "accounts": the accounts server for Ranked's reports (default BO's with BO's mm)
     SessionConfig sc;
 } cfg;
 const PpwHost* plugHost;
@@ -233,11 +233,13 @@ bool readConfig()
     int play = 0;
     if (json_get(obj, "play", &v) == 0)
         json_bool(v, &play);
-    int ranked = 0;
+    int ranked = 1;
     if (json_get(obj, "ranked", &v) == 0)
         json_bool(v, &ranked);
     cfg.ranked = ranked != 0;
-    int chat = 0;
+    if (!cfg.accounts[0] && strcmp(cfg.server, "mm.brawlonline.net") == 0)
+        memcpy(cfg.accounts, "https://brawlonline.net", sizeof("https://brawlonline.net"));
+    int chat = 1;
     if (json_get(obj, "chat", &v) == 0)
         json_bool(v, &chat);
     cfg.chat = chat != 0;
