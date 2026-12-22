@@ -631,14 +631,14 @@ self-hosted mm (as in every test so far), which needs no gate.
 
 | Phase | Status | Evidence |
 |---|---|---|
-| 0 | open (owner) | A **development** key pair was generated for testing: the public half is `online/update_key.h` (labelled "development key" there, in every log line and in `sign_manifest.py`'s output), the private half `.build/keys/update_dev_ed25519.pem` (gitignored, never committed). It is not a release key. |
+| 0 | key and host done (2026-12-22); BO's `wii` rule open (owner) | The **release** key pair was made on the development PC: public half in `online/update_key.h` ("release key"), private half in the owner's keeping and as `UPDATE_SIGNING_KEY` in the GitHub Environments `beta` and `stable` (stable has the owner as required reviewer). The development key is retired from the code. Host: GitHub Pages from the `gh-pages` branch at `peakplus.walterfam.xyz`, HTTPS not enforced; the Wii's default `updateUrl` is `http://peakplus.walterfam.xyz`. Checked: GitHub answers plain HTTP for that name with 200 and no redirect (before DNS, by its address). |
 | 1a | built, Dolphin-tested, run on a real Wii (2026-12-22) | `ppw_tcp_*`, since the split in the updater's `online/wii/update_tcp.c` (synchronous non-blocking ioctls, see "As built"); since update-before-play on the updater's own network start. Dolphin: fetches from `python -m http.server` on 127.0.0.1, a refused/absent server ends as "no answer in 10 s" (Dolphin did not report `ECONNREFUSED`), and a server that closes mid-body is seen. Not run on a Wii: IOS TCP may differ (as `SENDTO` flags did). |
 | 1b | built, Dolphin-tested, run on a real Wii (2026-12-22) | `online/wii/update.cpp` (state machine, card writes, readback, `installed.txt` last), since the split its own module `PPWUPD.rel` (the boot's confirmation moved to PPS1), and `online/update.c` (manifest, URLs, HTTP). Dolphin runs below. |
 | 1c | built, PC-tested, timed in Dolphin | `online/crypto/`: Monocypher 4.0.2's Ed25519 check (subset) and liblzma's SHA-256 (rounds as loops). PC suite: FIPS 180-2 vectors incl. one million 'a' fed in uneven pieces, RFC 8032 tests 1-3 plus tampered signature, message, key and S. Verify in Dolphin: 8.5-9.0 ms for a valid 683-710 byte manifest (five runs: 8.961, 8.628, 8.538, 8.950, 8.618 ms; OSGetTick, so Dolphin's emulated clock, not a Wii's), 0.9 ms to refuse a bad signature. Whole PC suite with the updater's 110 checks: 1,966,366 checks, 0 failed (a later run: 1 failed, the known `test_lockstep.cpp:493` flake, which passed twice when rerun alone). |
 | 1d | built, not run | `ppo_serve.c` `fail_refused` (the lines in "As built"; the "downloaded, restart" line is gone with update-before-play). Showing them needs a search refused by mm as outdated, through PPOnline's CSS: menu navigation, left for the owner (Dolphin with the local mm and a raised minimum version, then the Wii). |
 | 1e | built, Dolphin-tested, run on a real Wii (2026-12-22) | `s1/source/s1.cpp` `ppo::chooseSlot` and `loadMain`; the main module's read buffer 256 KB, 384 KB when the file fills it; main tables of API 5 or newer accepted; since update-before-play `countLastBoot`, `runUpdater` (the hold in the plugin load), `confirmStep` and a Network heap free-list log (`ppwupd_loader.txt`). `s1/build.sh`: "no unresolved calls or symbols"; PPS1's only outside symbols are the game's (FAF*, OSReport, sprintf, memcpy, MOD_PATCH_DIR), the same set as before. `online/wii/build.sh` runs the same check on `PPWNET_main.rel` and `PPWUPD.rel` (ids 21299, 21300) and finds no relative branch leaving either. |
-| 1f | open | needs the release key, the mirror's address and a release. |
-| 2a | built, run locally | `tools/sign_manifest.py` (refuses a key that does not match `update_key.h` and a serial not above every earlier one); `package_release.sh` signs when `UPDATE_CHANNEL` is set and ships the Monocypher and SHA-256 licences; `.github/workflows/release.yml` is `workflow_dispatch` only, publishes nothing (artifacts only), and has no secret set. Not run on GitHub. |
+| 1f | open | the DNS record is in (2026-12-22: `peakplus` CNAME to `rjw34.github.io`, DNS only; `http://peakplus.walterfam.xyz/` answers 200 over plain HTTP, `stable/manifest.json` 404 until a release). First release published 2026-12-22: v0.3.0 on **beta**, serial 10, by `release.yml` (run 51022051340); checked from the mirror: signature good with the release key, all three files' sizes and hashes match. Stable has none yet, so a Wii on the default channel gets a 404 and boots on. Was: needs the first release through `release.yml`, with a serial above 7 (the owner's card holds test serial 7). Cards with a development-key build move to the release key by a manual install. |
+| 2a | built, run locally; publishes to gh-pages since 2026-12-22 | `tools/sign_manifest.py` (refuses a key that does not match `update_key.h` and a serial not above every earlier one); `package_release.sh` signs when `UPDATE_CHANNEL` is set and ships the Monocypher and SHA-256 licences; `.github/workflows/release.yml` is `workflow_dispatch` only, publishes nothing (artifacts only), and has no secret set. Not run on GitHub. |
 | 2b, 2c, 3, 4 | open | |
 
 Dolphin runs (P+ Dolphin `D:\pplus-dolphin-321b\app`, its SD folder backed up first and restored
@@ -774,6 +774,18 @@ Found on the Wii:
   cut download or a bad signature on the Wii (both Dolphin-tested), power loss during a write, and
   the CSS lines of 1d.
 
+**From the live mirror on a real Wii** (2026-12-22; the owner's Wii and card, the release-key build
+hand-installed as serial 0, `"channel": "beta"`, no `updateUrl`, so the default
+`http://peakplus.walterfam.xyz`; release v0.3.0 serial 10 as `release.yml` published it): the Wii
+looked the name up through IOS's DNS, took the manifest (893 bytes, Ed25519 check 6.8 ms), wrote the
+three files to slot 1 over the Internet (661,568 bytes, each read back and hash-checked, 2.1 s from
+"taken" to the last file), and PPS1 chose again and ran slot 1 in the same boot. Hold 8,784 ms: the
+WiiConnect24 start 4,112 ms, an address after 6,445 ms, the check 0.2 s, the download 2.1 s. The boot
+confirmed after 1,800 passes with the network up; `boot.txt` shows `reached 1` and `confirmed 1`, and
+the `last_` logs held the boot before, so both fixes of the earlier Wii runs work on the Wii. The
+updater's block came back as one 1,324,896-byte Network heap block. Syringe heap largest free at
+PPS1's load: 3,648 bytes.
+
 Sizes (bytes; asks = fixSize + bss + 0xCC, what `gfModule::create` takes). (a) is the build before
 the updater (eedf435 rebuilds `PPWNET_main.rel` 325627ac, the file of the 0b4b518 release), (b) the
 updater inside the main module (b49aac8), (c) the split (4cb85da), (d) update before play:
@@ -870,9 +882,9 @@ To check by hand (Dolphin or the Wii, PPOnline installed, an account in `ppw_net
 
 1. **Ask BO's owners for the `wii` rule (section 4)?** Recommended: yes, before any production play.
    Without it, auto-update cannot keep a Wii playable on production.
-2. **Mirror host:** (a, recommended) GitHub Pages on a custom subdomain, HTTPS not enforced;
+2. **Mirror host:** decided 2026-12-22: GitHub Pages at `peakplus.walterfam.xyz`, HTTPS not enforced. (Was: (a, recommended) GitHub Pages on a custom subdomain, HTTPS not enforced;
    (b) a Cloudflare Worker; (c) ubunztu nginx. And which domain: a subdomain of `walterfam.xyz` or a
-   separate one.
+   separate one.)
 3. **Stable releases:** (a, recommended) beta is automatic, stable needs your approval after a
    Dolphin check; (b) fully automatic stable when the tests are green; (c) everything manual.
 4. **PPS1:** (a, recommended) not auto-updated, kept API-compatible; (b) do the bootstrap split

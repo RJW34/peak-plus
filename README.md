@@ -6,54 +6,38 @@ own online menus, against people playing on Brawl Online's Dolphin. It's the sam
 the game-side code is Brawl Online's, unchanged, and Peak+ does on the Wii the job Brawl Online's
 Dolphin does on a PC.
 
-> [!IMPORTANT]
-> **You can't play online with Brawl Online players yet.** Peak+ has played full matches on a real
-> Wii, but only against our own copy of Brawl Online's servers on a home network. It doesn't work
-> with Brawl Online's real servers yet, and that needs Brawl Online's owners to agree to it (see
-> [Where things stand](#where-things-stand)).
->
+> [!TIP]
+> **New to all this? Follow [SETUP.md](SETUP.md)**: the whole setup from a plain Wii to your first
+> online match, one small step at a time, for playing from the disc or from a USB drive.
+
+> [!NOTE]
 > This is an unofficial fan project. It isn't affiliated with or endorsed by Brawl Online, SlippWii,
 > Project Slippi, the Project+ Development Team or Nintendo, so please don't ask them for help with
 > it. Open an issue here instead.
 
 ## Where things stand
 
-Last updated 2026-12-21. Every test so far ran on one home network (LAN), against a copy of Brawl
-Online's matchmaking and account servers running on our own PC, with test accounts on that copy.
-The Brawl Online owners approved this testing.
+Last updated 2026-12-22.
 
 **What works**
 
-- **A real Wii against a Project+ Dolphin running Peak+.** The Wii shows Brawl Online's online
-  menus (the ONLINE page, Direct with the connect code typed on the keypad, the character select,
-  the stage pick), finds the other player through matchmaking, connects to them directly, and
-  plays. Two full games went to game set with every frame's checksum identical on both sides,
-  followed by a quit from the pause screen and leaving from the character select. One Wii, playing
-  from the disc, on Wi-Fi.
-- **Peak+ against Brawl Online's real client.** Peak+ on a Project+ Dolphin played Brawl Online's
-  own netplay Dolphin (launcher 0.2.64): a game to game set, a salty runback, a quit and leaving,
-  with no desyncs on either side.
+- **A real Wii against Brawl Online players, on Brawl Online's own servers, over the internet.**
+  The Wii logs in with the player's Brawl Online account, finds the other player through Brawl
+  Online's matchmaking (Direct: both players type each other's connect code), connects to them
+  through both home routers, and plays: game set, a salty runback and a quit, with every checksum
+  identical on both sides.
+- **The Wii against Brawl Online's real Dolphin client** on a home network: a full game with no
+  desyncs over 3,700 compared checksums.
+- **Automatic updates.** Every time Project+ starts, Peak+ checks
+  `http://peakplus.walterfam.xyz` for a newer release, downloads and checks it, and the game runs it
+  in the same boot.
 
 **What isn't done yet**
 
-- **The Wii against Brawl Online's real client.** The two halves above both passed; this is the
-  next test.
-- **Brawl Online's real servers.** Their matchmaking server would turn Peak+ away today: it holds
-  every client to a minimum version, and the Wii has no entry of its own. Fixing that properly needs
-  Brawl Online's owners. A Wii player would also need a Brawl Online account, and a simple way to get
-  its key onto the SD card (today it's copied by hand, see [Your account](#your-account)).
-- **Playing over the internet.** Two players on different home networks need their routers to let
-  the direct connection through (NAT). Nothing has been tested outside one LAN.
-- **Unranked from the Wii.** Only Direct (both players type each other's code) has been played.
-  Ranked isn't planned.
+- **Ranked.** Not supported yet.
+- **Unranked search from the Wii.** Direct is the way to play.
 - **Wii Remotes.** Only GameCube controllers work. With a Wii Remote the match won't stay in sync.
-- **The salty runback on a Wii.** It works between Peak+ and Brawl Online's Dolphin, but hasn't been
-  run on a real Wii.
-- **Automatic updates on a Wii.** The Wii side is built and has run on a real Wii from a test
-  server on the same network (download, checking, running the new release in the same boot, going
-  back after a boot that didn't finish), but there's no update server or release key yet. See [docs/AUTO_UPDATE_PLAN.md](docs/AUTO_UPDATE_PLAN.md).
-- **Other setups.** Only one Wii has been tested, playing from the disc on IOS 56. Playing from a
-  USB drive and a Wii U's vWii haven't been tried.
+- **Other setups.** Playing from a USB drive and a Wii U's vWii haven't been tried.
 
 The detailed record, with every test and where its logs are, is
 [docs/PPONLINE_ON_WII.md](docs/PPONLINE_ON_WII.md). [docs/README.md](docs/README.md) lists which
@@ -149,10 +133,6 @@ and read `SD:/debug.txt` after a boot.
 <!-- release:start -->
 ## Installing Peak+
 
-> [!NOTE]
-> Peak+ can't play Brawl Online's real players yet. Until it can, these steps are for testers who
-> have a matchmaking server to point it at.
-
 **Before you start, set up Brawl Online on a PC.** Peak+ plays with a Brawl Online account, and the
 way to get one is Brawl Online's own launcher: install it from [brawlonline.net](https://brawlonline.net),
 make an account, sign in and start the game once. Your Wii then uses that same account (step 3
@@ -197,11 +177,15 @@ and double-click `Install account.bat` (it runs `install_account.ps1` next to it
 - finds the SD card with a `Project+` folder (asks which one if there are several; or name it:
   `install_account.ps1 -Sd E:`);
 - writes `ppw_net.json` with your account, Brawl Online's server (or the one your Brawl Online
-  Dolphin is set to; `-Server` and `-Port` pick another), and `"nwc24": true`, keeping any other
+  Dolphin is set to; `-Server` and `-Port` pick another), the version of the Brawl Online launcher
+  on this PC (`appVersion`: Brawl Online's server only lets in clients at least as new as its
+  launcher), and `"nwc24": true`, keeping any other
   settings an older file had, and keeping the old file as `ppw_net.json.bak-<date>`;
 - checks that all four Peak+ files are on the card and that Brawl Online's `PPOnline.rel` isn't.
 
-It never shows your `playKey`. Do it again whenever you sign in to Brawl Online with another account.
+It never shows your `playKey`. Do it again whenever you sign in to Brawl Online with another account,
+and **whenever Brawl Online's launcher updates itself**: until you do, the Wii reports the old
+version and Brawl Online's server may turn it away.
 
 **By hand** (on a Mac or Linux PC, or if you'd rather), the file looks like this; copy the four
 values from your `user.json`:
@@ -214,12 +198,15 @@ values from your `user.json`:
   "playKey": "from your user.json",
   "connectCode": "from your user.json, like ABCD#123",
   "displayName": "from your user.json",
-  "nwc24": true
+  "nwc24": true,
+  "appVersion": "0.2.64"
 }
 ```
 
-`server` is the matchmaking server: Brawl Online's is `mm.brawlonline.net` (port 43113), which
-doesn't accept the Wii yet, or the address of the one you're testing against. Keep `"nwc24": true`:
+`server` is the matchmaking server: Brawl Online's is `mm.brawlonline.net` (port 43113).
+`appVersion` is the version of Brawl Online's launcher (its About screen, or Windows' installed
+programs list): Brawl Online's server only lets in clients at least that new, so change it when the
+launcher updates. Keep `"nwc24": true`:
 the Wii's network doesn't start without it.
 
 Treat `playKey` like a password: anyone who has it can play as you. Don't share `ppw_net.json` or

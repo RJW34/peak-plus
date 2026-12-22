@@ -64,7 +64,7 @@ sed -n '1,/^\/\/ <https:\/\/creativecommons.org/p' online/crypto/monocypher.c > 
 awk '{print} /^\/\/\/\/\/\/\/\/\/\/+$/ && ++n == 2 {exit}' online/crypto/sha256.c > "$STAGE/licenses/liblzma-sha256-public-domain.txt"
 
 # the account installer (Windows): writes SD:/Project+/ppw_net.json from Brawl Online's user.json
-cp "$ROOT/tools/install_account.ps1" "$ROOT/tools/Install account.bat" "$STAGE/"
+cp "$ROOT/tools/install_account.ps1" "$ROOT/tools/Install account.bat" "$ROOT/SETUP.md" "$STAGE/"
 
 cat > "$STAGE/ppw_net.example.json" <<'EOF'
 {

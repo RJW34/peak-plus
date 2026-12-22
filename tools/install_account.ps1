@@ -16,7 +16,11 @@
 #     (asks which one when there are several);
 #   - the server: -Server/-Port, else what your Brawl Online Dolphin is set to (its Dolphin.ini,
 #     [Online] MatchmakingHost/MatchmakingPort), else Brawl Online's own (mm.brawlonline.net 43113);
-#   - writes SD:/Project+/ppw_net.json: the account, the server and "nwc24": true, keeping any other
+#   - the version: Brawl Online's matchmaking only lets in clients that report a version at least as
+#     new as its launcher's, so the card reports the version of the Brawl Online launcher installed on
+#     this PC (Windows' installed-programs list, else its exe; -AppVersion sets it). Run this again
+#     after Brawl Online's launcher updates itself;
+#   - writes SD:/Project+/ppw_net.json: the account, the server, the version and "nwc24": true, keeping any other
 #     settings an older ppw_net.json had (an old file is kept as ppw_net.json.bak-<date>);
 #   - checks the card has Peak+'s three files and not Brawl Online's PPOnline.rel.
 #
@@ -28,7 +32,8 @@ param(
     [string]$Sd = "",
     [string]$UserJson = (Join-Path $env:APPDATA "Brawl Online\netplay\User\Online\user.json"),
     [string]$Server = "",
-    [int]$Port = 0
+    [int]$Port = 0,
+    [string]$AppVersion = ""
 )
 $ErrorActionPreference = "Stop"
 
@@ -65,6 +70,28 @@ foreach ($k in "uid", "playKey", "connectCode", "displayName") {
     if (!$user.$k) { Stop-WithMessage "$UserJson has no `"$k`". Sign in to Brawl Online's launcher again, then run this again." }
 }
 Write-Host ("Account:  {0} ({1})" -f $user.connectCode, $user.displayName)
+
+# The Brawl Online launcher's version (see the top of this file).
+if (!$AppVersion) {
+    $keys = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    $app = Get-ItemProperty $keys -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like "Brawl Online*" -and $_.DisplayVersion } | Select-Object -First 1
+    if ($app) { $AppVersion = $app.DisplayVersion }
+}
+if (!$AppVersion) {
+    foreach ($exe in (Join-Path $env:ProgramFiles "Brawl Online\Brawl Online.exe"),
+                     (Join-Path $env:LOCALAPPDATA "Programs\Brawl Online\Brawl Online.exe")) {
+        if (Test-Path -LiteralPath $exe) { $AppVersion = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion; break }
+    }
+}
+if ($AppVersion -match '^(\d+\.\d+\.\d+)') { $AppVersion = $Matches[1] } else { $AppVersion = "" }
+if ($AppVersion) {
+    Write-Host "Version:  $AppVersion (Brawl Online's launcher on this PC)"
+} else {
+    Write-Host "Brawl Online's launcher wasn't found on this PC, so the card can't report its version, and Brawl Online's server may turn the Wii away. Install Brawl Online here (brawlonline.net) and run this again." -ForegroundColor Yellow
+}
 
 # 2. The SD card.
 if ($Sd) {
@@ -122,6 +149,7 @@ $ours = [ordered]@{
     displayName = ConvertTo-JsonText $user.displayName
     nwc24       = "true"
 }
+if ($AppVersion) { $ours["appVersion"] = ConvertTo-JsonText $AppVersion }
 if (Test-Path -LiteralPath $path) {
     $old = $null
     try { $old = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
