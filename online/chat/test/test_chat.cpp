@@ -1231,6 +1231,17 @@ static void test_chat_hidden()
   const uint32_t serial = s_st.members_serial;
   Feed(Group({picojson::value(MyMember()), picojson::value(bob.Member(GROUP, "bob"))}));
   CHECK(s_st.members_serial != serial && chat_member(&s_st, 1)->hidden);
+
+  // An ignored player's lines arrive marked, so the Wii leaves them out; the others' are not.
+  Reset();
+  Peer bob2(BOB, 2), carol2(CAROL, 3);
+  const CC::Key32 my_kx = Join({&bob2, &carol2});
+  CHECK(chat_hidden_apply(&s_st, file.data(), static_cast<uint32_t>(file.size())) == 0);
+  Feed(Msg(BOB, bob2.Box(GROUP, my_kx, ME, "from bob")));
+  Feed(Msg(CAROL, carol2.Box(GROUP, my_kx, ME, "from carol")));
+  Pump();
+  CHECK(chat_line_count(&s_st) == 2 && chat_line(&s_st, 0)->hidden && std::string(chat_line(&s_st, 0)->text) == "from bob" &&
+        !chat_line(&s_st, 1)->hidden);
 }
 
 // Two of ours in a match group through a pretend mm: both ends of the protocol in C, one public-key
@@ -1334,7 +1345,7 @@ static void test_chat_two_wiis()
 }
 
 // ---------------------------------------------------------------------------------------------
-// Quick chat (upstream QuickChatTest.cpp: the file and the presses; the pad filter is phase C3's)
+// Quick chat (upstream QuickChatTest.cpp: the file and the presses)
 
 static void test_quick_chat()
 {
@@ -1435,6 +1446,166 @@ static void test_quick_chat()
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Quick chat on the controllers (upstream QuickChatTest.cpp's FilterPad cases, through chat_qc_pads)
+
+namespace
+{
+struct Pads
+{
+  ChatQcPads p;
+  ChatQcMessages m;
+  uint32_t mask[4];
+  // One frame with port `port`'s buttons; the bits that reach the game for that port.
+  uint32_t Frame(uint32_t buttons, uint32_t now, int usable = 1, int port = 0)
+  {
+    uint32_t b[4] = {0, 0, 0, 0};
+    b[port] = buttons;
+    chat_qc_pads(&p, &s_st, &m, b, usable, now, mask);
+    return buttons & ~mask[port];
+  }
+};
+
+void Some(ChatQcMessages* m)
+{
+  std::memset(m, 0, sizeof *m);
+  std::strcpy(m->text[chat_qc_index(CHAT_QC_UP, CHAT_QC_UP)], "ggs");
+  std::strcpy(m->text[chat_qc_index(CHAT_QC_UP, CHAT_QC_RIGHT)], "one more?");
+  std::strcpy(m->text[chat_qc_index(CHAT_QC_LEFT, CHAT_QC_DOWN)], "brb");
+}
+}  // namespace
+
+static void test_quick_chat_pads()
+{
+  static Pads t;
+  const uint32_t A = 0x100;
+  Reset();
+  Peer bob(BOB, 2);
+  const CC::Key32 my_kx = Join({&bob}, "mode.direct-2026-12-22T10:00:00.000Z-1a2", "match");
+
+  // LeavesTheDpadAloneWhenItCantBeUsed: not usable, the D-pad reaches the game and opens nothing.
+  chat_qc_pads_init(&t.p);
+  Some(&t.m);
+  CHECK(t.Frame(CHAT_PAD_UP | A, 1000, 0) == (CHAT_PAD_UP | A) && !t.p.menu.open);
+
+  // OpensAGroupAndSendsItsMessage
+  chat_qc_pads_init(&t.p);
+  t.Frame(0, 990);
+  CHECK(t.Frame(CHAT_PAD_UP | A, 1000) == A);  // the D-pad never reaches the game; the rest does
+  CHECK(t.p.menu.open && t.p.menu.group == CHAT_QC_UP);
+  CHECK(t.Frame(CHAT_PAD_UP, 1010) == 0 && t.p.menu.open && t.p.chosen == 0);  // held: one press
+  t.Frame(0, 1020);
+  t.Frame(CHAT_PAD_RIGHT, 1030);
+  CHECK(!t.p.menu.open && t.p.chosen == 1 && t.p.last_index == chat_qc_index(CHAT_QC_UP, CHAT_QC_RIGHT) &&
+        t.p.last_result == CHAT_SENT && t.p.notice == 0);
+  t.Frame(0, 1040);
+  t.Frame(CHAT_PAD_LEFT, 1050);
+  CHECK(t.p.menu.open && t.p.menu.group == CHAT_QC_LEFT);
+  {
+    // What was sent is an ordinary line, as BO's player opens it.
+    const auto sends = Pump("chat-send");
+    CHECK(sends.size() == 1);
+    if (sends.size() == 1)
+    {
+      const auto p = OpenFor(sends[0], bob, my_kx, "mode.direct-2026-12-22T10:00:00.000Z-1a2");
+      CHECK(p && p->text == "one more?");
+    }
+    CHECK(chat_line_count(&s_st) == 1 && chat_line(&s_st, 0)->kind == CHAT_LINE_OWN &&
+          std::string(chat_line(&s_st, 0)->text) == "one more?");
+  }
+
+  // ClosesAfterAWhileOrOnB
+  chat_qc_pads_init(&t.p);
+  t.Frame(CHAT_PAD_UP, 2000);
+  CHECK(t.p.menu.open);
+  t.Frame(0, 2000 + CHAT_QC_OPEN_MS);
+  CHECK(!t.p.menu.open);
+  chat_qc_pads_init(&t.p);
+  t.Frame(CHAT_PAD_UP, 3000);
+  CHECK(t.Frame(CHAT_PAD_B, 3010) == 0 && !t.p.menu.open);  // B closes and is kept from the game
+  CHECK(t.Frame(CHAT_PAD_B, 3020) == 0);                    // until it is let go
+  CHECK(t.Frame(0, 3030) == 0);
+  CHECK(t.Frame(CHAT_PAD_B, 3040) == CHAT_PAD_B && t.p.chosen == 0);
+  // B with no group open is the game's (the CSS's hold-B-to-leave).
+  CHECK(t.Frame(CHAT_PAD_B, 3050) == CHAT_PAD_B);
+
+  // EmptyGroupsDontOpenAndEmptySlotsClose, through the pad
+  chat_qc_pads_init(&t.p);
+  t.Frame(CHAT_PAD_RIGHT, 4000);
+  CHECK(!t.p.menu.open);
+  t.Frame(0, 4010);
+  t.Frame(CHAT_PAD_LEFT, 4020);
+  t.Frame(0, 4030);
+  t.Frame(CHAT_PAD_UP, 4040);  // Left's Up is unset: closes, nothing sent
+  CHECK(!t.p.menu.open && t.p.chosen == 0);
+
+  // Two presses in one frame (two controllers): the first opens, the second sends (SameDirectionTwice).
+  chat_qc_pads_init(&t.p);
+  {
+    uint32_t b[4] = {CHAT_PAD_UP, 0, 0, CHAT_PAD_UP};
+    chat_qc_pads(&t.p, &s_st, &t.m, b, 1, 5000, t.mask);
+    CHECK(t.p.chosen == 1 && t.p.last_index == 0 && t.mask[0] == CHAT_PAD_DPAD && t.mask[3] == CHAT_PAD_DPAD &&
+          t.mask[1] == CHAT_PAD_DPAD);
+  }
+  Pump();
+
+  // AFailedSendStaysOpen: too fast (5 in 5 s), with why under it; sent again later clears it.
+  chat_qc_pads_init(&t.p);
+  uint32_t now = 10000;
+  for (int i = 0; i < 6 && !t.p.menu.open; ++i)
+  {
+    t.Frame(CHAT_PAD_LEFT, now);
+    t.Frame(0, now + 10);
+    t.Frame(CHAT_PAD_DOWN, now + 20);
+    t.Frame(0, now + 30);
+    Pump();
+    now += 100;
+  }
+  CHECK(t.p.chosen == 6 && t.p.last_result == CHAT_TOO_FAST && t.p.menu.open && t.p.notice == CHAT_TOO_FAST &&
+        std::string(chat_qc_notice_text(t.p.notice)) == "You're sending messages too fast.");
+  t.Frame(0, now + CHAT_QC_OPEN_MS);
+  CHECK(!t.p.menu.open && t.p.notice == 0);  // the notice goes with the group
+  Pump();
+
+  // Nobody can read chat yet: no other member's key.
+  Reset();
+  Feed(Group({picojson::value(MyMember())}, "mode.direct-2026-12-22T10:00:00.000Z-1a3", "match"));
+  Pump();
+  chat_qc_pads_init(&t.p);
+  t.Frame(CHAT_PAD_UP, 1000);
+  t.Frame(0, 1010);
+  t.Frame(CHAT_PAD_UP, 1020);
+  CHECK(t.p.menu.open && t.p.notice == CHAT_NO_READERS &&
+        std::string(chat_qc_notice_text(t.p.notice)) == "Nobody can read chat yet.");
+  // Not usable any more (left the CSS): the group closes and the D-pad is the game's again.
+  CHECK(t.Frame(CHAT_PAD_DOWN, 1030, 0) == CHAT_PAD_DOWN && !t.p.menu.open);
+
+  // Each of the 16 defaults goes out as itself.
+  Reset();
+  Peer bob3(BOB, 2);
+  const CC::Key32 kx3 = Join({&bob3}, "mode.direct-2026-12-22T10:00:00.000Z-1a4", "match");
+  chat_qc_pads_init(&t.p);
+  chat_qc_set_defaults(&t.m);
+  int same = 0;
+  now = 100000;
+  static const uint32_t dirs[4] = {CHAT_PAD_UP, CHAT_PAD_RIGHT, CHAT_PAD_DOWN, CHAT_PAD_LEFT};
+  for (int i = 0; i < 16; ++i)
+  {
+    t.Frame(dirs[i / 4], now);
+    t.Frame(0, now + 16);
+    t.Frame(dirs[i % 4], now + 32);
+    t.Frame(0, now + 48);
+    const auto sends = Pump("chat-send");
+    if (sends.size() == 1)
+    {
+      const auto p = OpenFor(sends[0], bob3, kx3, "mode.direct-2026-12-22T10:00:00.000Z-1a4");
+      same += p && p->text == chat_qc_defaults[i];
+    }
+    now += 2100;  // under mm's 30 a minute
+  }
+  CHECK(same == 16 && t.p.chosen == 16);
+}
+
 int main(int argc, char** argv)
 {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1467,6 +1638,7 @@ int main(int argc, char** argv)
       {"chat: ignore list", test_chat_hidden},
       {"chat: two of ours through a pretend mm", test_chat_two_wiis},
       {"quick chat: file, defaults, presses, sent as chat", test_quick_chat},
+      {"quick chat: the controllers (pad filter, B, refusals, all 16 sent)", test_quick_chat_pads},
   };
   for (const auto& t : tests)
   {

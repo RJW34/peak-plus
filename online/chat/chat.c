@@ -970,6 +970,7 @@ static int receive_one(ChatState *st, ChatQueued *q, uint32_t *budget)
 	scpy(l->uid, m->uid, sizeof l->uid);
 	scpy(l->name, m->name, sizeof l->name);
 	l->color = color_of(st, slot);
+	l->hidden = m->hidden;
 	return 1;
 }
 

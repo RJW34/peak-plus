@@ -41,6 +41,13 @@
  * the drawing) on ppo_serve.c's online connection: the probe prints every chat
  * line it shows (CHAT lines), and with --chat the exit code also needs a line from someone else. The
  * other side's chat member is BO's mmclient on that account (`mmclient online --chat --say ...`).
+ * With "disableChat": true in user.json (the installer's copy of Brawl Online's Disable Chat) --chat is
+ * ignored, as the Wii skips its chat module: no chatKey goes out.
+ * --quick[=quick-chat.json]: quick chat as the Wii's pads hook drives it (chat_member_pads): once someone
+ * can read, D-pad presses on GameCube port 0 send each of the 16 messages (the file's, else the
+ * defaults) in turn, 2.1 s apart, on the CSS only (LOCAL screen 2 or 4; 5 during a pretend match);
+ * QUICK lines say what was sent or refused, and the exit code also needs all 16 sent. --hidden=file:
+ * the ignore list (chat-hidden.json); an ignored player's lines are printed as hidden.
  * Ranked's reports (R5, ranked_report.c): --accounts is the accounts server (ppw_net.json's
  * "accounts"; Ranked is refused without it), --ca a trust anchor for a local TLS endpoint (a file of
  * u16 BE DN length, the DN, u8 curve, u8 point length, the point; the shipped anchors otherwise).
@@ -404,6 +411,19 @@ static int read_user(const char *path, PpoAccount *a)
 
 static void chat_log(const char *line) { printf("chat log: %s\n", line); }
 
+/* A whole small file (the chat files), 0-terminated; its length, or -1. */
+static int read_file(const char *path, char *buf, uint32_t max)
+{
+	FILE *f = fopen(path, "rb");
+	size_t n;
+	if (!f)
+		return -1;
+	n = fread(buf, 1, max - 1, f);
+	fclose(f);
+	buf[n] = 0;
+	return (int)n;
+}
+
 int main(int argc, char **argv)
 {
 	static const char *const ms_names[] = {"IDLE", "INITIALIZING", "MATCHMAKING", "OPPONENT_CONNECTING",
@@ -425,9 +445,12 @@ int main(int argc, char **argv)
 	uint32_t report_wait = 30, ended_at = 0;
 	int argn = 0, i, have_step = 0, fetch_turn = 0, games_done = 0, ranked_idle = 0, rank_asked = 0;
 	uint32_t act_seq = 0, quiet_until = 0;
-	const char *chat_key_path = 0;
+	const char *chat_key_path = 0, *quick_path = 0, *hidden_path = 0;
 	uint32_t chat_serial = 0;
-	int chat_others = 0;
+	int chat_others = 0, chat_hidden = 0, disable_chat = 0;
+	/* quick chat: the next message, the press under way (0 none, 1 group pressed, 2 let go, 3 sent) */
+	int quick = 0, q_next = 0, q_step = 0, q_sent = 0, q_refused = 0, q_presses = 0, q_masked = 0;
+	uint32_t q_at = 0, q_chosen = 0;
 
 	for (i = 0; i < argc; ++i) {
 		if (!strncmp(argv[i], "--delay=", 8))
@@ -444,6 +467,11 @@ int main(int argc, char **argv)
 			expect = argv[i][9];
 		else if (!strncmp(argv[i], "--chat=", 7))
 			chat_key_path = argv[i] + 7;
+		else if (!strncmp(argv[i], "--quick", 7) && (argv[i][7] == 0 || argv[i][7] == '=')) {
+			quick = 1;
+			quick_path = argv[i][7] ? argv[i] + 8 : 0;
+		} else if (!strncmp(argv[i], "--hidden=", 9))
+			hidden_path = argv[i] + 9;
 		else if (!strncmp(argv[i], "--accounts=", 11))
 			strncpy(accounts, argv[i] + 11, sizeof(accounts) - 1);
 		else if (!strncmp(argv[i], "--ca=", 5) && read_anchor(argv[i] + 5) != 0)
@@ -474,6 +502,14 @@ int main(int argc, char **argv)
 	if (read_user(argv[1], &acct) != 0) {
 		fprintf(stderr, "%s: cannot read it\n", argv[1]);
 		return 2;
+	}
+	{
+		static char uj[4096];
+		JsonSpan j, v;
+		j.p = uj;
+		j.n = (uint32_t)(read_file(argv[1], uj, sizeof(uj)) > 0 ? strlen(uj) : 0);
+		if (json_get(j, "disableChat", &v) == 0)
+			json_bool(v, &disable_chat);
 	}
 	strncpy(acct.server, argv[2], sizeof(acct.server) - 1);
 	colon = strchr(acct.server, ':');
@@ -513,6 +549,11 @@ int main(int argc, char **argv)
 	b.session = session;
 	b.session_size = sizeof(session);
 	b.version = 15;
+	if (chat_key_path && disable_chat) {
+		printf("ppoprobe: chat off: \"disableChat\": true (Brawl Online's Disable Chat): no chat member, no chatKey\n");
+		chat_key_path = 0;
+		quick = 0;
+	}
 	if (chat_key_path) {
 		static const PpwChatHost host = {PPW_CHAT_MAGIC, PPW_CHAT_VERSION, online_send, chat_log, ppw_time_ms};
 		static char key[300];
@@ -528,6 +569,18 @@ int main(int argc, char **argv)
 			return 2;
 		}
 		env.chat = c;
+		if (quick) {
+			static char qf[64 * 1024];
+			const int n = quick_path ? read_file(quick_path, qf, sizeof(qf)) : -1;
+			printf("ppoprobe: quick chat: %s\n", n >= 0 && chat_member_set_quick(qf, (uint32_t)n) == 0 ? quick_path
+			       : "the default messages");
+		}
+		if (hidden_path) {
+			static char hf[64 * 1024];
+			const int n = read_file(hidden_path, hf, sizeof(hf));
+			printf("ppoprobe: ignore list %s: %s\n", hidden_path,
+			       n >= 0 && chat_member_set_hidden(hf, (uint32_t)n) == 0 ? "taken" : "not {\"hidden\": [...]}");
+		}
 	}
 	ppo_serve_init(&b, &acct, &env);
 
@@ -546,7 +599,54 @@ int main(int argc, char **argv)
 				bo_session_recv(&sess, h, p, buf, (uint32_t)n, now_us());
 			bo_session_loop_top(&sess, now_us());
 		}
+		/* LOCAL.screen as PPOnline writes it: a match (pretended), a set's CSS, the online CSS */
+		local[0x36] = match_over_at ? 5 : connected ? 4 : 2;
 		ppo_serve_step();
+		/* the GameCube controllers after gfPadSystem::updateSystem, as the Wii's pads hook sees them */
+		if (env.chat) {
+			static const uint32_t dpad[4] = {CHAT_PAD_UP, CHAT_PAD_RIGHT, CHAT_PAD_DOWN, CHAT_PAD_LEFT};
+			const ChatState *cs = chat_member_state();
+			const ChatQcPads *q = chat_member_quick();
+			uint32_t buttons[4] = {0, 0, 0, 0}, mask[4];
+			const uint32_t now = ppw_time_ms();
+			if (quick && q_next < 16) {
+				if (q_step == 0 && local[0x36] != 5 && chat_any_reader(cs) && (int32_t)(now - q_at) >= 0) {
+					buttons[0] = dpad[q_next / 4];
+					q_step = 1;
+				} else if (q_step == 1) {
+					q_step = 2;
+				} else if (q_step == 2) {
+					if (q->menu.open) {
+						buttons[0] = dpad[q_next % 4];
+						q_step = 3;
+					} else {
+						q_step = 0; /* not usable just then: again shortly */
+						q_at = now + 500;
+					}
+				} else if (q_step == 3) {
+					q_step = 0;
+				}
+			}
+			chat_member_pads(buttons, 1, mask);
+			if (buttons[0]) {
+				++q_presses;
+				q_masked += (mask[0] & buttons[0]) == buttons[0];
+			}
+			if (q->chosen != q_chosen) {
+				const ChatQcMessages *qm = chat_member_quick_messages();
+				q_chosen = q->chosen;
+				printf("QUICK message %d \"%s\": %s (+%u ms)\n", q->last_index, qm->text[q->last_index],
+				       q->last_result == CHAT_SENT ? "sent" : chat_qc_notice_text(q->last_result), now - t_start);
+				if (q->last_result == CHAT_SENT) {
+					++q_sent;
+					++q_next;
+					q_at = now + 2100;
+				} else {
+					++q_refused;
+					q_at = now + CHAT_QC_OPEN_MS + 200; /* the refused group closes by itself first */
+				}
+			}
+		}
 		if (env.chat && chat_member_state()->lines_serial != chat_serial) {
 			const ChatState *cs = chat_member_state();
 			const uint32_t k = chat_line_count(cs), fresh = cs->lines_serial - chat_serial;
@@ -554,9 +654,10 @@ int main(int argc, char **argv)
 			chat_serial = cs->lines_serial;
 			for (j = fresh < k ? k - fresh : 0; j < k; ++j) {
 				const ChatLine *l = chat_line(cs, j);
-				printf("CHAT  line kind %u from %s: %s (+%u ms)\n", l->kind, l->kind == CHAT_LINE_SYSTEM ? "-" : l->name,
-				       l->text, ppw_time_ms() - t_start);
+				printf("CHAT  line kind %u from %s: %s%s (+%u ms)\n", l->kind, l->kind == CHAT_LINE_SYSTEM ? "-" : l->name,
+				       l->text, l->hidden ? " [hidden: ignored player]" : "", ppw_time_ms() - t_start);
 				chat_others += l->kind == CHAT_LINE_MESSAGE;
+				chat_hidden += l->hidden;
 			}
 		}
 
@@ -840,7 +941,9 @@ int main(int argc, char **argv)
 		       "(json %u, member %u, box %u, signature %u, replay %u, rate %u, queue %u, stale %u)\n", chat_others,
 		       k->accepted, k->groups, k->pk_ops, k->drop_json, k->drop_member, k->drop_box, k->drop_signature,
 		       k->drop_replay, k->drop_rate, k->drop_queue, k->drop_stale);
-		if (!chat_others)
+		printf("ppoprobe: chat: %d line(s) hidden (ignored player); quick chat: %d sent, %d refused, %d D-pad press(es), "
+		       "%d taken from the game\n", chat_hidden, q_sent, q_refused, q_presses, q_masked);
+		if (!chat_others || (quick && q_sent < 16))
 			return 1;
 	}
 	if (mode == 0) {

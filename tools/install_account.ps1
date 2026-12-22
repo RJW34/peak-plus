@@ -25,6 +25,9 @@
 #   - writes SD:/Project+/chat-identity.key once (kept on later runs): this card's own chat identity, a
 #     random Ed25519 seed (64 hex digits) from Windows' cryptographic random generator (chat is on
 #     unless ppw_net.json says "chat": false);
+#   - copies your chat settings from Brawl Online: your 16 quick chat messages (quick-chat.json, else
+#     Brawl Online's defaults), the players you ignore (chat-hidden.json) and Disable Chat (Dolphin.ini
+#     [Online] DisableChat, as "disableChat" in ppw_net.json);
 #   - checks the card has Peak+'s five files and not Brawl Online's PPOnline.rel.
 #
 # It never prints your playKey or the chat identity. Treat ppw_net.json and chat-identity.key like
@@ -125,18 +128,22 @@ if ($Sd) {
 $pp = "$root\Project+"
 Write-Host "SD card:  $root"
 
-# 3. The server.
-if (!$Server) {
-    $ini = Join-Path (Split-Path (Split-Path $UserJson)) "Config\Dolphin.ini"
-    $section = ""
-    if (Test-Path -LiteralPath $ini) {
-        foreach ($line in Get-Content -LiteralPath $ini) {
-            if ($line -match '^\s*\[(.+)\]') { $section = $Matches[1]; continue }
-            if ($section -ne "Online") { continue }
-            if ($line -match '^\s*MatchmakingHost\s*=\s*(\S+)') { $Server = $Matches[1] }
-            if ($line -match '^\s*MatchmakingPort\s*=\s*(\d+)' -and !$Port) { $Port = [int]$Matches[1] }
-        }
+# 3. The server, and Disable Chat, from your Brawl Online Dolphin's settings.
+$ini = Join-Path (Split-Path (Split-Path $UserJson)) "Config\Dolphin.ini"
+$iniServer = ""; $iniPort = 0; $disableChat = $false
+$section = ""
+if (Test-Path -LiteralPath $ini) {
+    foreach ($line in Get-Content -LiteralPath $ini) {
+        if ($line -match '^\s*\[(.+)\]') { $section = $Matches[1]; continue }
+        if ($section -ne "Online") { continue }
+        if ($line -match '^\s*MatchmakingHost\s*=\s*(\S+)') { $iniServer = $Matches[1] }
+        if ($line -match '^\s*MatchmakingPort\s*=\s*(\d+)') { $iniPort = [int]$Matches[1] }
+        if ($line -match '^\s*DisableChat\s*=\s*(\S+)') { $disableChat = $Matches[1] -eq "True" }
     }
+}
+if (!$Server) {
+    $Server = $iniServer
+    if (!$Port) { $Port = $iniPort }
     if (!$Server) { $Server = "mm.brawlonline.net" }
 }
 if (!$Port) { $Port = 43113 }
@@ -152,6 +159,7 @@ $ours = [ordered]@{
     connectCode = ConvertTo-JsonText $user.connectCode
     displayName = ConvertTo-JsonText $user.displayName
     nwc24       = "true"
+    disableChat = $(if ($disableChat) { "true" } else { "false" })
 }
 if ($AppVersion) { $ours["appVersion"] = ConvertTo-JsonText $AppVersion }
 if (Test-Path -LiteralPath $path) {
@@ -194,7 +202,32 @@ if (Test-Path -LiteralPath $keyPath) {
     Write-Host "Wrote     $keyPath (this card's chat identity)"
 }
 
-# 6. The rest of the install.
+# 6. Your chat settings from Brawl Online: the quick chat messages (the launcher's Settings > Social;
+# without its file, the defaults every player starts with) and the players you ignore (none without
+# its file). Peak+ reads them when chat starts.
+$online = Split-Path $UserJson
+$quickFrom = Join-Path $online "quick-chat.json"
+if (Test-Path -LiteralPath $quickFrom) {
+    Copy-Item -LiteralPath $quickFrom -Destination "$pp\quick-chat.json" -Force
+    Write-Host "Copied    your quick chat messages to $pp\quick-chat.json"
+} else {
+    $defaults = "ggs", "brb", "good luck", "one more", "sorry", "lol", "nerf jigglypuff", "my b",
+                "gotta go", "let's play again later", "bad connection", "one sec", "well played", "thanks", "too good", "that was fun"
+    $text = '{"version": 1, "messages": [' + (($defaults | ForEach-Object { ConvertTo-JsonText $_ }) -join ", ") + "]}`n"
+    [System.IO.File]::WriteAllText("$pp\quick-chat.json", $text, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Wrote     $pp\quick-chat.json (the default quick chat messages)"
+}
+$hiddenFrom = Join-Path $online "chat-hidden.json"
+if (Test-Path -LiteralPath $hiddenFrom) {
+    Copy-Item -LiteralPath $hiddenFrom -Destination "$pp\chat-hidden.json" -Force
+    Write-Host "Copied    the players you ignore in chat to $pp\chat-hidden.json"
+} else {
+    [System.IO.File]::WriteAllText("$pp\chat-hidden.json", "{`"hidden`": []}`n", (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Wrote     $pp\chat-hidden.json (you ignore nobody)"
+}
+if ($disableChat) { Write-Host "Chat:     off (Disable Chat is on in Brawl Online)" }
+
+# 7. The rest of the install.
 $problems = @()
 foreach ($f in "pf\plugins\PPS1.rel", "pf\ppwnet\PPWNET_main.rel", "pf\ppwnet\PPWUPD.rel", "pf\ppwnet\PPOnlineMain.rel", "pf\ppwnet\PPWCHAT.rel") {
     if (!(Test-Path -LiteralPath "$pp\$f")) { $problems += "Missing $pp\$f (copy all five Peak+ files from the release zip)." }

@@ -12,7 +12,7 @@
 #                    module, run until its check is over and unlinked again. It starts the network itself and links against the game's symbols
 #                    only: it needs nothing of the main module, which is not linked yet.
 #   PPWCHAT.rel      the chat module: chat_wii.cpp (the draw hook and the
-#                    drawing), online/chat's member (chat.c, chat_crypto.c, chat_text.c, chat_member.c), the
+#                    drawing), online/chat's member (chat.c, chat_crypto.c, chat_text.c, chat_quick.c, chat_member.c), the
 #                    vendored Monocypher, json.c; linked into the Network heap by the main module
 #                    (chat_load.cpp) when ppw_net.json says "chat": true, and there for the session. Like the
 #                    updater it links against the game's symbols only, with its own copies of json.c and
@@ -122,7 +122,7 @@ done > "$OUT/dol_calls.lst"
 # PPWCHAT.rel: the chat module (above). chat_wii.cpp with hardware floats (the game's GX and MTX calls
 # take floats in FPRs); the rest soft-float as everywhere else (it has no floats).
 COBJS=""
-for f in ../chat/chat.c ../chat/chat_crypto.c ../chat/chat_text.c ../chat/chat_member.c \
+for f in ../chat/chat.c ../chat/chat_crypto.c ../chat/chat_text.c ../chat/chat_quick.c ../chat/chat_member.c \
          ../chat/monocypher/monocypher.c ../chat/monocypher/monocypher-ed25519.c ../json.c libc.c; do
   o="$OUT/chat_$(basename "$f" .c).o"
   "$LLVM/clang" -x c -std=c99 $MAIN $FLAGS -DPPW_UPD -ffunction-sections -fdata-sections "$f" -o "$o"

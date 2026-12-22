@@ -110,6 +110,7 @@ typedef struct {
 typedef struct {
 	uint8_t kind;                  /* CHAT_LINE_* */
 	uint8_t color;                 /* 0-3, the sender's joining order */
+	uint8_t hidden;                /* the sender was ignored when it arrived (ChatMember.hidden) */
 	char uid[CHAT_UID_LEN + 1];    /* sender (message, own); empty for system lines */
 	char name[CHAT_NAME_CAP];      /* sender's name when it arrived */
 	char text[CHAT_TEXT_CAP];      /* cleaned */
