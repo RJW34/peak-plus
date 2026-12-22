@@ -45,7 +45,7 @@ const ModuleCreateFn MODULE_CREATE = (ModuleCreateFn)0x800264D8;  // gfModule::c
 const GetTimeFn OS_GET_TIME = (GetTimeFn)0x801E1B34;              // OSGetTime
 const int HEAP_NETWORK = 6, HEAP_MENU_INSTANCE = 0x2A;
 const u32 REL_ID = 21302;               // online/wii/build.sh
-const u32 FILE_MAX = 128 * 1024;        // PPWCHAT.rel is about 92 KB
+const u32 FILE_MAX = 128 * 1024;        // PPWCHAT.rel is about 111 KB
 
 typedef const PpwChat* (*ChatPrologFn)(const PpwChatHost*);
 const PpwChatHost HOST = {PPW_CHAT_MAGIC, PPW_CHAT_VERSION, online_send, ppw_log, ppw_time_ms};
