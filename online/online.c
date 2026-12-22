@@ -370,7 +370,8 @@ OnlineState online_poll(int ranked)
 	if (!on.host)
 		return on.state;
 
-	elapsed = now - on.since_ms;
+	/* Read the clock again: enter() above may have stamped a time later than `now`. */
+	elapsed = ppw_time_ms() - on.since_ms;
 	if (on.state == ONLINE_CONNECTING && elapsed > CONNECT_TIMEOUT_MS)
 		dropped("could not reach mm");
 	else if (on.state == ONLINE_HELLO && elapsed > HELLO_TIMEOUT_MS)
