@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RJW34
-"""Writes and signs the auto-updater's manifest (docs/AUTO_UPDATE_PLAN.md sections 2.3 and 3.3).
+"""Writes and signs the auto-updater's manifest.
 
     python tools/sign_manifest.py --out DIR --version v0.4.1 [--channel stable]
         [--main .build/wii/PPWNET_main.rel] [--upd .build/wii/PPWUPD.rel] [--ppo .build/ppo/PPOnlineMain.rel]

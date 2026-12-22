@@ -2,7 +2,7 @@
  * Copyright (C) 2026 RJW34
  *
  * bo_session.h: one player's side of a Brawl Online 1v1 Direct session, from "both peers in the
- * session" through the match start to frame 120 (docs/S3_DESIGN.md sections 1-3, step 2 of 7.1).
+ * session" through the match start to frame 120.
  * Upstream: core/src/Rollback/GameplaySession.cpp (GS below): NetThread GS:4381-4709,
  * HandleControl GS:3772-4137, SendState GS:3230-3392, SendLeave GS:2188-2205, OnPeerLeft
  * GS:3467-3530, OnLoopTop's network part GS:12521-13110, ApplyMatchStart GS:11682-11797,
@@ -27,8 +27,31 @@
  * Scope: host and joiner of an unported 1v1 (host P1, joiner P2), through the running match (S4:
  * GekkoNet inputs without prediction, bo_lockstep.h; desync checks; the end at game set). Not here:
  * the live countdown input ("cd"; this side never sends "cdl", so a Brawl Online host leaves it
- * off), rooms, Ranked, 2v2, 3-4 players, desync recovery (a desync ends the game, as upstream's
- * does, and the next game starts fresh), Ranked's quit that loses the game, IPv6.
+ * off), rooms, 2v2, 3-4 players, IPv6. Outside Ranked a desync ends the game, as upstream's does,
+ * and the next game starts fresh.
+ *
+ * Ranked (cfg.ranked; what Online/Ranked.cpp sets on the session, RK:402-418:
+ * SetQuitLoses, SetQualityAbort, SetDesyncRecovery, SetDesyncLimit(3)). All of it is off otherwise.
+ *   - The GameSetup extra: bo_session_set_extra (ours, "x" in our state); the peer's as last heard
+ *     in s->peer.x (x_len bytes, x_seq counts its changes): rs_read_extra it when x_seq moves.
+ *   - The stage decider: env.decide (SetStageDecider): the host sets a game up with it, the joiner
+ *     logs a setup of the host's that differs from it (GS:4023-4031).
+ *   - Desync recovery: every frame's checksum, stocks, damage and timer are kept (the last
+ *     BO_REC_RING frames). A desync sends our checksums of the last confirmed frames ("dsr") until
+ *     the next game starts; the host sets the same game up again (same players and stage) with
+ *     the values of the last frame both agree on ("rs", DecideRestart GS:2924-2999); the joiner
+ *     checks them against its own record (and plays them either way, as upstream). The game
+ *     applies the setup's `restore` (SESSION restore, players[i].restoreStocks/restoreDamage,
+ *     rules.restoreFrames: GameBridge PutRestore).
+ *   - Desync limit: the third desync of the session cancels the game (s->desync_cancelled, the game
+ *     shows BO_DESYNC_CANCEL_TEXT; the result says cancelled; the set ends).
+ *   - Match quality (UpdateMatchQuality GS:7619-7714): every 150 frames from frame 120 a debt for
+ *     the interval's slowness or round trip; at 30 we leave with "abort":"quality" and the session
+ *     ends as a disconnect (s->quality_aborted, s->quality_cause); a peer's such leave in a match
+ *     ends ours the same way. bo_session_quality_ignore_ping once both chose to play at a high
+ *     ping. bo_session_early: an end now is reported early (Lobby.early).
+ *   - A pause-screen quit loses the game for the quitter (SetQuitLoses).
+ * The game result (GameResult, for the reporter): s->result, s->result_seq counts them.
  *
  * A quit that ends the match (the pause screen's L+R+A+START, Unranked's client pause): not counted,
  * as upstream's Unranked and Direct; with L+R+Y held (P+'s salty runback, PPOnline's SESSION quitBy
@@ -79,6 +102,13 @@ typedef void (*BoSendFn)(void *ctx, uint32_t ip, uint16_t port, const uint8_t *d
  * (or after waiting for it), else 1: the loop top stays and asks again. May be 0 (no wait). */
 typedef int (*BoIoWaitFn)(void *ctx);
 typedef void (*BoLogFn)(void *ctx, const char *line);
+/* Gprb::Session::StageDecision: applies 0, the usual rule (picks, then random); wait, the stage is
+ * not decided yet (hold the setup back); else stage / asl (AslWord). */
+typedef struct {
+	uint8_t applies, wait;
+	uint16_t stage, asl;
+} BoStageDecision;
+typedef BoStageDecision (*BoDecideFn)(void *ctx, uint32_t game);
 
 typedef struct {
 	BoSendFn send;
@@ -88,6 +118,7 @@ typedef struct {
 	BoMem mem;            /* guest memory (bo_start.h); mem.r.session 0 without PPOnline */
 	uint32_t *scratch;    /* for the task walks: BO_START_SCRATCH_WII words on the Wii */
 	uint32_t scratch_words;
+	BoDecideFn decide;    /* Ranked's stage decider (rs_decide), or 0 */
 } BoSessionEnv;
 
 typedef struct {
@@ -121,7 +152,48 @@ typedef struct {
 				     the host sees is played */
 	uint8_t pick_from_stages; /* "pickFromStages": a pick that is not on `stages` is drawn instead */
 	uint8_t alternate_stages; /* "alternateStages": a pick plays the alternate its held buttons select */
+	uint8_t ranked;           /* a Ranked set (mode 0): the rules above */
 } BoSessionConfig;
+
+#define BO_REC_RING 256 /* frames of checksums and restore values kept (> BO_RECOVERY_WINDOW + 8) */
+#define BO_DESYNC_LIMIT 3 /* Ranked.cpp DESYNC_LIMIT */
+#define BO_QUALITY_ABORT_DEBT 30
+#define BO_QUALITY_ABORT_TEXT "Match quality low, aborted."
+#define BO_DESYNC_CANCEL_TEXT "Game cancelled"
+/* PeerData::QualityCause */
+enum { BO_CAUSE_LINK = 0, BO_CAUSE_SELF = 1, BO_CAUSE_PEER = 2 };
+/* GameEnd */
+enum { BO_END_GAME_SET = 0, BO_END_QUIT = 1, BO_END_RUNBACK = 2, BO_END_DESYNC = 3 };
+
+/* GameResult of a 1v1 (ports 0 and 1): a game that ended with GAME SET or a pause-screen quit
+ * (both read from the state both machines ended on), or a desync. */
+typedef struct {
+	uint8_t end;       /* BO_END_* */
+	uint8_t quitter;   /* port of the player who quit (quit, runback), else 0xFF */
+	uint8_t winner;    /* port, 0xFE a draw, 0xFF none (a quit that does not count, a desync) */
+	uint8_t pickers;   /* ports (bits) that pick the next stage */
+	uint8_t cancelled; /* a desync: the session's last allowed (the set is over) */
+	uint8_t present[2], char_kind[2];
+	int32_t stocks[2];
+	uint32_t damage[2]; /* a float's bits */
+	uint32_t game;     /* the session's game (1-based) */
+	uint16_t stage, asl;
+	uint32_t frames;   /* game frames the match ran */
+} BoGameResult;
+
+/* A frame's record (FrameRecord's part a desync restart reads): ports 0 and 1. */
+typedef struct {
+	int32_t frame; /* -1: none */
+	uint32_t checksum, frames_left;
+	uint32_t stocks[2], damage[2];
+} BoFrameRec;
+
+/* A RecoveryList: the checksums of frames from .. from + n - 1 (0: no record), of match `match`. */
+typedef struct {
+	uint8_t valid;
+	uint32_t match, from, n;
+	uint32_t crcs[BO_RECOVERY_WINDOW];
+} BoRecovery;
 
 #define BO_STAGES_MAX 256 /* Matchmaking.cpp:1411 */
 
@@ -138,12 +210,16 @@ typedef struct {
 	uint32_t num_stages;
 } BoLobby;
 
+#define BO_LINK_SAMPLES 8 /* GameplaySession.h PING_CHECK_SAMPLES */
 typedef struct {
 	/* the pong filter (PeerData::PongFilter) and smoothed round trip, in us (-1 unknown) */
 	uint64_t last_at;
 	uint8_t has_last, pending_burst;
 	int32_t pending;
 	int32_t rtt_us;
+	/* the first BO_LINK_SAMPLES round trips the filter passed (GS:4535-4537), for Ranked's ping check */
+	int32_t first[BO_LINK_SAMPLES];
+	uint32_t samples;
 } BoRtt;
 
 typedef struct {
@@ -175,6 +251,10 @@ typedef struct {
 	BoRtt rtt;
 	BoTaskOrder task_order;
 	BoLock lock;            /* its lock-in (LockFromJson) */
+	uint8_t behind;         /* its state's "behind" (BO_ABSENT: never said, counts as behind) */
+	uint32_t x_len, x_seq;  /* its extra ("x") as last heard, and how often it changed */
+	char x[BO_EXTRA_MAX + 1];
+	BoRecovery recovery;    /* its "dsr" */
 } BoPeer;
 
 typedef struct {
@@ -277,6 +357,23 @@ typedef struct {
 	/* counters for the caller's log */
 	uint32_t relinked, ids_moved, sync_flags;
 	int relink_result;
+	/* Ranked (see the top) */
+	uint32_t extra_len;
+	char extra[BO_EXTRA_MAX + 1];
+	BoFrameRec rec[BO_REC_RING];   /* by frame % BO_REC_RING */
+	uint8_t recovery_pending;      /* the next game plays the desynced one again */
+	BoRecovery recovery;           /* our checksums, sent as "dsr" while pending */
+	BoMatchSetup recovery_setup;   /* the desynced game's setup */
+	uint32_t session_desyncs;
+	uint8_t desync_cancelled;      /* the last match's desync was the session's last allowed */
+	uint8_t quality_ignore_ping, quality_aborted, quality_cause, past_early, poor_start, early_bad;
+	int32_t q_frame;               /* the quality interval's first frame (-1: not started) */
+	uint64_t q_at;
+	uint32_t q_ping_sum, q_pings, q_own_late;
+	int32_t q_debt, q_cause_debt[3];
+	BoGameResult result;
+	uint32_t result_seq;
+	uint32_t test_bad_crc;         /* tests: 1 + a frame whose checksum is sent wrong once (0: none) */
 } BoSession;
 
 /* 0, or -1 for a config that cannot work (a joiner without the host's address, magic 0). */
@@ -308,5 +405,30 @@ int bo_session_drives_loop(const BoSession *s);
 /* The pads every port reads this pass (4 x 0x40 bytes), or 0 when the game's own pads apply. */
 const uint8_t *bo_session_pads(const BoSession *s);
 int bo_session_is_host(const BoSession *s);
+
+/* Ranked: our GameSetup extra (rs->extra, picojson's text of an object, at most BO_EXTRA_MAX
+ * bytes; "{}" or len 0: none), sent in our state as "x" (SetLocalExtra). Call when rs->extra_seq
+ * changes. */
+void bo_session_set_extra(BoSession *s, const char *json, uint32_t len);
+/* SetQualityIgnorePing: both players chose to play at a high round trip (RsView.play_at_ping). */
+void bo_session_quality_ignore_ping(BoSession *s, int ignore);
+/* Lobby.early: the set's first seconds, or its first match poor from its start. */
+int bo_session_early(const BoSession *s);
+/* GetLinkRoundTrip (GS:10337-10356): the median of the peer's first BO_LINK_SAMPLES round trips, us
+ * (the mean of the middle two for an even count, rounded down), -1 with none or a peer that left;
+ * *samples how many it has measured (0 then). */
+int32_t bo_session_link_us(const BoSession *s, uint32_t *samples);
+
+/* PeerData's match quality, without floats. An interval of `frames` frames (at most 5000) that took
+ * `wall_us` and sampled `pings` round trips summing to `ping_sum` ms (pings 0: none counted):
+ * QualityDebt(ratio, avg ping, lenient) and IntervalCause(..., own_behind, peer_behind), for ratio
+ * = wall_us / (frames * 16683.33 us), the same answer as upstream's doubles for every such input. */
+int bo_quality_debt(uint32_t wall_us, uint32_t frames, uint32_t ping_sum, uint32_t pings, int lenient);
+int bo_interval_cause(uint32_t wall_us, uint32_t frames, uint32_t ping_sum, uint32_t pings, int lenient,
+		      int own_behind, int peer_behind);
+/* RunCause over the debt each cause added since the debt was last 0 (BO_CAUSE_* order). */
+int bo_run_cause(const int32_t debt[3]);
+/* RestoreOf: the restore values of frame record `rec` for the players of `st`. */
+void bo_restore_of(const BoFrameRec *rec, const BoMatchSetup *st, BoRestore *r);
 
 #endif

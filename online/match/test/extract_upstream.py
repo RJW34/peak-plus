@@ -5,12 +5,19 @@ that cannot be compiled whole on their own (GameplaySession.cpp needs all of Dol
 C++ file. Each item is cut from its first line to its closing brace at column 0, unchanged; only
 the prelude around them (types and fixtures the functions expect) is ours.
 
-usage: python -I extract_upstream.py <upstream brawlonline.net dir> <out .cpp> [<out start .cpp>]
+usage: python -I extract_upstream.py <upstream brawlonline.net dir> <out .cpp> [<out start .cpp>
+       [<out setup .cpp>]]
 
 The optional second output (S3) holds the match start's functions (seeds, init block, substage,
 screen, scenes, sync block, task lists, task ids, holds, countdown pads), which write guest memory
 through a Core::System over the test's sparse image (upstream_prelude.h, test_image.h). It defines
 none of the first file's functions, so the two can be linked together.
+
+The optional third output (R2, test_ranked_setup.cpp's own executable) holds what the Ranked setup
+test needs around upstream's GameSetup.cpp and SetFormat.cpp, which it compiles whole: the session's
+DefaultStages, and GameBridge's GP_FETCH_STEP payload writer (GameStepResponse, with ToUtf16,
+WriteU16Text, RandomShown, Response and the payload's offsets). It is included by a file that
+includes upstream's own GameSetup.h and GameplaySession.h.
 """
 import re
 import sys
@@ -141,6 +148,37 @@ def main():
     out.write_text("\n".join(parts) + "\n", encoding="utf-8")
     if len(sys.argv) > 3:
         start_fns(up, Path(sys.argv[3]))
+    if len(sys.argv) > 4:
+        setup_fns(up, Path(sys.argv[4]))
+
+
+def setup_fns(up, out):
+    core = up / "core"
+    sess = lines_of(core / "src/Rollback/GameplaySession.cpp")
+    gb = lines_of(core / "src/Online/GameBridge.cpp")
+    parts = []
+
+    def emit(title, blocks):
+        parts.append("// ---- " + title)
+        for b in blocks:
+            parts.extend(b)
+            parts.append("")
+
+    parts.append("namespace Gprb::Session {")
+    emit("GameplaySession.cpp", [func(sess, "DefaultStages")])
+    parts.append("}")
+    parts.append("namespace Online::Ranked {")
+    parts.append("void OnStageSelect();  // the test's fixture")
+    parts.append("}")
+    parts.append("namespace Online::GameBridge {")
+    emit("GameBridge.cpp constants", [const(gb, n) for n in (
+        "RESP_PAYLOAD", "CMD_GP_FETCH_STEP", "STATUS_OK", "NAME_LEN", "GS_KINDS", "GS_PREVIEW", "GS_PAGE",
+        "GS_MAX_PAGE", "GS_PING")])
+    parts.append("std::array<std::string, 4> s_port_names;  // the test sets it (GameBridge's names by in-game port)")
+    emit("GameBridge.cpp", [struct(gb, "Response")] +
+         [func(gb, n) for n in ("ToUtf16", "WriteU16Text", "RandomShown", "GameStepResponse")])
+    parts.append("}")
+    out.write_text("\n".join(parts) + "\n", encoding="utf-8")
 
 
 def start_fns(up, out):
@@ -211,6 +249,9 @@ def start_fns(up, out):
         [func(sess_h, n) for n in ("AslWord", "AslLow", "AslHigh")] +
         [struct(sess_h, n) for n in ("LockIn", "LobbyPlayer", "Restore", "StageDecision")] +
         [struct(sess_h, "GameEnd", "enum class"), struct(sess_h, "GameResult")] + [struct(sess, "MatchSetup")])
+    # R1: what a desync restart reads (the fixture's state holds them)
+    emit("GameplaySession.cpp: frame records and desync recovery", [const(sess, n) for n in (
+        "CHECKSUM_HISTORY", "RECOVERY_WINDOW")] + [struct(sess, "FrameRecord"), struct(sess, "RecoveryList")])
     parts.append("#include \"upstream_start_fixture.h\"  // the session state these functions read")
     emit("GameplaySession.cpp types and constants", [const(sess, n) for n in (
         "TASK_SCHEDULER_PTR", "SERIAL_COUNTER_START", "INPUT_SIZE", "GG_RECORD", "RECORD_SCREEN", "SCREEN_BITS",
@@ -218,7 +259,7 @@ def start_fns(up, out):
         "TASK_LISTS", "TASK_ID_OFF", "TASK_NEXT_OFF", "SCHED_LISTS", "SCHED_LIST_COUNT", "SCHED_SUSPEND_LIST",
         "KEPT_TASK_ID_BASE", "STAGE_PTR", "STAGE_START_POS", "STEX", "STEX_MAGIC", "STEX_STAGE", "STEX_FLAGS",
         "STEX_KEEP_SUBSTAGE", "STEX_NO_SUBSTAGE", "MM_STAGE_KIND", "HOLD_BUTTONS", "HOLD_TYPE_SHIFT",
-        "HOLD_TYPE_MASK", "HOLD_MASK")] + [struct(sess, "SyncBlock"), struct(sess, "FrameRecord")])
+        "HOLD_TYPE_MASK", "HOLD_MASK")] + [struct(sess, "SyncBlock")])
     emit("GameplaySession.cpp functions", [func(sess, n) for n in (
         "WriteU32", "PinScreenSetting", "ModeMeleeAddr", "InitBlock", "ReadTaskLists", "TaskOrderNames",
         "ApplyTaskOrder", "MoveTaskIdsOutOf", "StageStartPosAddr", "ReadSyncBlock", "WriteSyncBlock",
@@ -231,7 +272,8 @@ def start_fns(up, out):
          [func(sess, n) for n in ("GuestOf", "ForEachPeer", "Twos", "NextGame", "TwosSplitFor", "LockedFor", "DefaultStages",
                                   "AllowedStages")] +
          [struct(sess, "RoomStagePool"), ["RoomStagePool s_room_pool;"]] +
-         [func(sess, n) for n in ("DrawRandomStage", "NoteGameStage", "StagePickers", "MaybeDecideSetup", "MatchTeams",
+         [func(sess, n) for n in ("DrawRandomStage", "NoteGameStage", "StagePickers", "RestoreOf", "DecideRestart",
+                                  "MaybeDecideSetup", "MatchTeams",
                                   "ReadQuitByte", "ReadSessionByte", "ReadScorePlaces", "ReadGameResult")])
     parts.append("}")
     out.write_text("\n".join(parts) + "\n", encoding="utf-8")

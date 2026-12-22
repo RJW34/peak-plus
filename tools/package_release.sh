@@ -10,7 +10,7 @@
 # "Building from source"): sh tools/fetch_upstream.sh first, and Python 3.
 #
 # With UPDATE_CHANNEL=stable or beta it also signs the release for the Wii's auto-updater
-# (docs/AUTO_UPDATE_PLAN.md): tools/sign_manifest.py writes .build/release/update/ (<channel>/
+#: tools/sign_manifest.py writes .build/release/update/ (<channel>/
 # manifest.json and manifest.sig, f/<sha256>.rel), the folder a mirror serves as the Wii's
 # "updateUrl". <name> is then the release's version (v plus three numbers, like v0.4.1). The key is
 # UPDATE_KEY (a PEM file; default .build/keys/update_release_ed25519.pem, the release key) or the
@@ -20,7 +20,7 @@
 # The zip holds SD/Project+/pf/plugins/PPS1.rel, SD/Project+/pf/ppwnet/PPWNET_main.rel,
 # SD/Project+/pf/ppwnet/PPWUPD.rel (the updater, in memory at boot only) and
 # SD/Project+/pf/ppwnet/PPOnlineMain.rel, the player's part of README.md, an example ppw_net.json,
-# the licences (ours, Brawl Online's game code, Syriinge, ENet, xxHash, Monocypher, liblzma's
+# the licences (ours, Brawl Online's game code, Syriinge, ENet, xxHash, Monocypher, BearSSL, liblzma's
 # SHA-256), BUILD_INFO.txt and SHA256SUMS.txt. No Nintendo or Project+ file is in it, and no account:
 # ppw_net.json is the player's own. The -source zip is `git archive` of the commit (GPL-2.0: the source goes with it).
 set -e
@@ -60,6 +60,7 @@ sed -n '1,/^ \*\/$/p' online/match/xxhash.h > "$STAGE/licenses/xxHash-BSD-2-Clau
 cp "$UP/game-code/LICENSE" "$STAGE/licenses/BrawlOnline-game-code-MIT.txt"
 cp "$UP/game-code/NOTICE" "$STAGE/licenses/BrawlOnline-game-code-NOTICE.txt"
 cp "$UP/game-code/lib/Syriinge/LICENSE" "$STAGE/licenses/Syriinge-MIT.txt"
+cp online/third_party/bearssl/LICENSE.txt "$STAGE/licenses/BearSSL-MIT.txt"
 sed -n '1,/^\/\/ <https:\/\/creativecommons.org/p' online/crypto/monocypher.c > "$STAGE/licenses/Monocypher-BSD-2-Clause-or-CC0.txt"
 awk '{print} /^\/\/\/\/\/\/\/\/\/\/+$/ && ++n == 2 {exit}' online/crypto/sha256.c > "$STAGE/licenses/liblzma-sha256-public-domain.txt"
 

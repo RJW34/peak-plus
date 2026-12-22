@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 RJW34
-// The auto-updater's portable half (docs/AUTO_UPDATE_PLAN.md section 2): the vendored SHA-256 and
+// The auto-updater's portable half: the vendored SHA-256 and
 // Ed25519 against their published vectors (FIPS 180-2 examples, RFC 8032 section 7.1 tests 1-3), the
 // signed manifest and the rule for taking it (online/update.c), the URLs and HTTP pieces the Wii's
 // state machine uses, and the slot files PPS1 reads at boot (online/update_slots.c). The Wii's half

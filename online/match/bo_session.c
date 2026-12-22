@@ -29,6 +29,13 @@
  * 10 frames after (P+'s salty runback). GameBridge.h:58-70, ppom.h:896-902. */
 #define SESSION_QUIT_BY 0x21Du
 #define SESSION_QUIT_RUNBACK 0x21Eu
+#define MAX_ROLLBACK_FRAMES 7     /* GS: the desync's recovery list ends this far behind */
+#define QUALITY_INTERVAL 150      /* PeerData.h QUALITY_INTERVAL_FRAMES */
+#define QUALITY_FIRST_FRAME HARD_SYNC_UNTIL
+#define QUALITY_LENIENT_AFTER 3600
+#define QUALITY_EARLY_FRAMES 900
+#define QUALITY_EARLY_BAD 3
+#define QUALITY_ABORT_REASON "match quality low" /* GS QUALITY_ABORT_REASON */
 
 enum { MS_DONE, MS_WAIT, MS_ERROR };
 
@@ -180,9 +187,9 @@ static uint32_t control_copy(BoSession *s, const char *text, uint32_t len, uint3
 }
 
 /* SendLeave GS:2188-2205: 3 copies, each its own id */
-static void send_leave(BoSession *s, const char *why)
+static void send_leave(BoSession *s, const char *why, int quality_abort)
 {
-	const uint32_t n = bo_write_leave(s->local_slot, why, 0, s->text, sizeof(s->text));
+	const uint32_t n = bo_write_leave(s->local_slot, why, quality_abort, s->text, sizeof(s->text));
 	int i;
 	for (i = 0; i < 3 && n; ++i)
 		control_copy(s, s->text, n, s->control_id++, 0);
@@ -252,6 +259,15 @@ static void send_state(BoSession *s, uint64_t now, int tick)
 		st.holds_valid = s->holds_valid;
 		memcpy(st.holds, s->holds, sizeof(st.holds));
 		st.holds_until = s->holds_until;
+	}
+	st.extra = s->extra;
+	st.extra_len = s->extra_len;
+	if (s->recovery_pending) {
+		st.dsr = 1;
+		st.dsr_match = s->recovery.match;
+		st.dsr_from = s->recovery.from;
+		st.dsr_n = s->recovery.n;
+		st.dsr_crcs = s->recovery.crcs;
 	}
 	len = bo_write_state(&st, s->text, sizeof(s->text));
 	if (!len) {
@@ -469,14 +485,107 @@ static uint8_t stage_pickers(const BoSession *s)
 	return (uint8_t)(1u << s->local_slot | (s->peer.left ? 0u : 1u << (s->local_slot ^ 1)));
 }
 
-/* MaybeDecideSetup (GS:3023-3182) for a 1v1: no rooms (teams, pools that carry on), Ranked (stage
- * decider) or desync restarts. Host only, once both are locked in for the next game and the peer
- * has been heard. */
+/* ---- Ranked's desync restart */
+
+void bo_restore_of(const BoFrameRec *rec, const BoMatchSetup *st, BoRestore *r)
+{
+	int port;
+	memset(r, 0, sizeof(*r));
+	r->valid = 1;
+	r->frame = (uint32_t)rec->frame;
+	r->checksum = rec->checksum;
+	for (port = 0; port < 2; ++port) {
+		const uint32_t d = rec->damage[port];
+		if (!st->players[port].present)
+			continue;
+		/* clamp<s32>(stocks, 0, 99); the damage d >= 0 ? min(d, 999) : 0 on the float's bits (NaN: 0,
+		 * -0 kept) */
+		r->stocks[port] = (int32_t)rec->stocks[port] < 0 ? 0 :
+				  rec->stocks[port] > BO_RESTORE_STOCKS_MAX ? BO_RESTORE_STOCKS_MAX : (uint8_t)rec->stocks[port];
+		r->damage[port] = d == 0x80000000u ? d : d > 0x7F800000u ? 0 : d > BO_RESTORE_DAMAGE_MAX ? BO_RESTORE_DAMAGE_MAX : d;
+	}
+	r->frames_left = rec->frames_left < BO_RESTORE_FRAMES_MAX ? rec->frames_left : BO_RESTORE_FRAMES_MAX;
+}
+
+/* DecideRestart (GS:2924-2999), host: the desynced game's setup again, from the last frame whose
+ * checksum is the same in both lists, in a row from the first frame both have. 0 when the restart
+ * does not apply (the players changed); 1 when it is set up or waits for the peer's checksums. */
+static int decide_restart(BoSession *s, uint32_t game, const BoLock *const locks[4])
+{
+	const BoMatchSetup *prev = &s->recovery_setup;
+	const BoRecovery *own = &s->recovery, *peer = s->peer.left ? 0 : &s->peer.recovery;
+	BoMatchSetup *st = &s->setup;
+	int32_t lo = (int32_t)own->from, hi = (int32_t)(own->from + own->n) - 1, agreed = -1, f;
+	const BoFrameRec *rec;
+	Line l = {{0}, 0};
+	int port;
+	for (port = 0; port < 4; ++port) {
+		if ((locks[port] != 0) != (prev->players[port].present != 0)) {
+			say(s, "bo_session: the players are not the desynced game's; a new game instead", 0);
+			s->recovery_pending = 0;
+			return 0;
+		}
+	}
+	if (peer && !(peer->valid && peer->match == own->match))
+		return 1; /* its checksums have not come yet (they come with every state message) */
+	if (peer) {
+		if ((int32_t)peer->from > lo)
+			lo = (int32_t)peer->from;
+		if ((int32_t)(peer->from + peer->n) - 1 < hi)
+			hi = (int32_t)(peer->from + peer->n) - 1;
+	}
+	for (f = lo; f <= hi; ++f) {
+		const uint32_t c = own->crcs[f - (int32_t)own->from];
+		if (c == 0 || (peer && peer->crcs[f - (int32_t)peer->from] != c))
+			break;
+		agreed = f;
+	}
+	*st = *prev;
+	st->game = game;
+	/* no agreed frame: the game's own start, which for a game itself restarted is its restored values */
+	st->restore.frame = st->restore.checksum = 0;
+	rec = &s->rec[(uint32_t)agreed % BO_REC_RING];
+	if (agreed >= 0 && rec->frame == agreed)
+		bo_restore_of(rec, st, &st->restore);
+	note_stage(s, st->stage);
+	ls(&l, "bo_session: game ");
+	lu(&l, game);
+	ls(&l, " setup: the desynced game again from ");
+	if (agreed >= 0) {
+		ls(&l, "frame ");
+		lu(&l, (uint32_t)agreed);
+		ls(&l, " (checksum ");
+		lx(&l, st->restore.checksum, 8);
+		ls(&l, ")");
+	} else {
+		ls(&l, "its start");
+	}
+	emit(s, &l);
+	return 1;
+}
+
+static int same_restore(const BoRestore *a, const BoRestore *b)
+{
+	int port;
+	if (a->valid != b->valid || a->frame != b->frame || a->checksum != b->checksum || a->frames_left != b->frames_left)
+		return 0;
+	for (port = 0; port < 4; ++port) {
+		/* the floats compared as floats: -0 == 0 */
+		if (a->stocks[port] != b->stocks[port] ||
+		    (a->damage[port] != b->damage[port] && ((a->damage[port] | b->damage[port]) & 0x7FFFFFFFu)))
+			return 0;
+	}
+	return 1;
+}
+
+/* MaybeDecideSetup (GS:3023-3182) for a 1v1: no rooms (teams, pools that carry on). Host only,
+ * once both are locked in for the next game and the peer has been heard. */
 static void decide_setup(BoSession *s)
 {
 	const uint32_t game = next_game(s);
-	const BoLock *locks[2], *pick = 0;
+	const BoLock *locks[4] = {0, 0, 0, 0}, *pick = 0;
 	const uint8_t pickers = stage_pickers(s);
+	BoStageDecision decided = {0, 0, 0, 0};
 	uint16_t picks[2] = {BO_NO_STAGE, BO_NO_STAGE};
 	int port, pick_pending = 0, pick_port = -1;
 	BoMatchSetup *st = &s->setup;
@@ -487,6 +596,13 @@ static void decide_setup(BoSession *s)
 	locks[s->local_slot] = &s->lock;
 	locks[s->local_slot ^ 1] = &s->peer.lock;
 	if (!locked_for(locks[0], game) || !locked_for(locks[1], game))
+		return;
+	/* after a desync where the game starts again: the same game, whatever the lock-ins say */
+	if (s->recovery_pending && s->recovery.match + 1 == s->match_index && decide_restart(s, game, locks))
+		return;
+	if (s->env.decide)
+		decided = s->env.decide(s->env.ctx, game);
+	if (decided.applies && decided.wait)
 		return;
 	/* the stage: the pickers' first pick in port order (StagePickPort), waited for while a picker's
 	 * is to come (STAGE_PENDING, or none where anyone picks: Direct's game 1 search lock-in) */
@@ -501,7 +617,7 @@ static void decide_setup(BoSession *s)
 		if (((pickers >> port) & 1) && picks[port] != BO_NO_STAGE)
 			pick_port = port;
 	}
-	if (pick_pending && pick_port < 0)
+	if (!decided.applies && pick_pending && pick_port < 0)
 		return;
 	memset(st, 0, sizeof(*st));
 	st->game = game;
@@ -524,7 +640,10 @@ static void decide_setup(BoSession *s)
 		if (s->cfg.pick_from_stages && i == n)
 			pick = 0; /* off the room's list: drawn instead */
 	}
-	if (pick) {
+	if (decided.applies) {
+		st->stage = decided.stage;
+		st->asl = decided.asl;
+	} else if (pick) {
 		st->stage = pick->stage;
 		st->asl = s->cfg.alternate_stages ? pick->asl : 0;
 	} else {
@@ -538,7 +657,9 @@ static void decide_setup(BoSession *s)
 	lu(&l, game);
 	ls(&l, " setup: stage ");
 	lx(&l, st->stage, 0);
-	if (pick) {
+	if (decided.applies) {
+		ls(&l, " (decided by the ranked game setup)");
+	} else if (pick) {
 		ls(&l, " (picked by P");
 		lu(&l, (uint32_t)pick_port + 1);
 		ls(&l, ")");
@@ -577,8 +698,16 @@ static void handle_control(BoSession *s, const char *text, uint32_t len, uint32_
 		p->confirmed = 1;
 	}
 	if (in->type == BO_CT_LEAVE) {
-		/* GS:3787-3810 ("abort":"quality" counts only in Ranked: not here) */
+		/* GS:3787-3810 */
 		Line l = {{0}, 0};
+		if (in->quality_abort && s->cfg.ranked && in_match_phase(s) && !s->peer_left && !p->left) {
+			/* the peer aborted the match for its quality: this machine ends it the same way */
+			s->quality_cause = (uint8_t)bo_run_cause(s->q_cause_debt);
+			s->quality_aborted = 1;
+			say(s, "bo_session: the peer aborted the match: its quality is low", 0);
+			on_peer_left(s, QUALITY_ABORT_REASON);
+			return;
+		}
 		if (in->why[0]) {
 			ls(&l, "peer gave up: ");
 			ls(&l, in->why);
@@ -648,6 +777,27 @@ static void handle_control(BoSession *s, const char *text, uint32_t len, uint32_
 		p->setup_key_len = in->setup_key_len;
 	if (in->has & BO_HAS_LOCK)
 		p->lock = in->lock;
+	if (in->behind != BO_ABSENT)
+		p->behind = in->behind;
+	if ((in->has & BO_HAS_X) && (in->x_len != p->x_len || memcmp(in->x, p->x, in->x_len) != 0)) {
+		memcpy(p->x, in->x, in->x_len);
+		p->x[in->x_len] = 0;
+		p->x_len = in->x_len;
+		++p->x_seq;
+	}
+	/* its checksums after a desync, of the match that just ended here (or ends here soon) */
+	if ((in->has & BO_HAS_DSR) && (in->dsr_m == s->match_index || in->dsr_m + 1 == s->match_index)) {
+		uint8_t b[4];
+		uint32_t i;
+		for (i = 0; i < in->dsr_n; ++i) {
+			bo_hex(in->dsr_hex + 8 * i, 4, b);
+			p->recovery.crcs[i] = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+		}
+		p->recovery.match = in->dsr_m;
+		p->recovery.from = in->dsr_from;
+		p->recovery.n = in->dsr_n;
+		p->recovery.valid = 1;
+	}
 	/* the host's setup of the next game (GS:4010-4066) */
 	if ((in->has & BO_HAS_MATCH_SETUP) && from_host) {
 		const BoMatchSetup *st = &in->match_setup;
@@ -655,12 +805,32 @@ static void handle_control(BoSession *s, const char *text, uint32_t len, uint32_
 			say(s, "bo_session: the host's setup has no player on our port; ignored", 0);
 		} else if (st->game == next_game(s) && s->setup.game != st->game) {
 			Line l = {{0}, 0};
+			const BoRestore *r = &st->restore;
+			if (s->env.decide) {
+				const BoStageDecision d = s->env.decide(s->env.ctx, st->game);
+				if (d.applies && !d.wait &&
+				    (d.stage != st->stage ||
+				     (d.asl != st->asl && !((st->asl & 0x80 || !(st->asl & 0x1F00)) && (d.asl & 0xFF) == st->asl))))
+					say(s, "bo_session: the host set up another stage than the ranked game setup decided", 0);
+			}
 			s->setup = *st;
 			note_stage(s, st->stage);
 			ls(&l, "bo_session: game ");
 			lu(&l, st->game);
 			ls(&l, " setup from the host: stage ");
 			lx(&l, st->stage, 0);
+			if (r->valid && r->checksum == 0) {
+				ls(&l, ", the desynced game again from its start");
+			} else if (r->valid) {
+				/* the host's restart: from a frame our record has, with the same checksum and values */
+				const BoFrameRec *rec = &s->rec[r->frame % BO_REC_RING];
+				BoRestore mine;
+				bo_restore_of(rec, st, &mine);
+				ls(&l, ", the desynced game again from frame ");
+				lu(&l, r->frame);
+				ls(&l, rec->frame == (int32_t)r->frame && rec->checksum == r->checksum && same_restore(&mine, r) ?
+					   " (the same here)" : ", which our record of it does not match");
+			}
 			emit(s, &l);
 		}
 	}
@@ -726,8 +896,30 @@ static void on_pong(BoSession *s, const uint8_t *d, uint64_t now)
 	r->pending_burst = (uint8_t)burst;
 	r->last_at = now;
 	r->has_last = 1;
-	if (got)
+	if (got) {
 		r->rtt_us = r->rtt_us < 0 ? out : (4 * r->rtt_us + out) / 5;
+		if (r->samples < BO_LINK_SAMPLES)
+			r->first[r->samples] = out;
+		++r->samples;
+	}
+}
+
+int32_t bo_session_link_us(const BoSession *s, uint32_t *samples)
+{
+	const BoRtt *r = &s->peer.rtt;
+	const uint32_t n = r->samples < BO_LINK_SAMPLES ? r->samples : BO_LINK_SAMPLES;
+	int32_t v[BO_LINK_SAMPLES];
+	uint32_t i, j;
+	*samples = s->peer.left ? 0 : r->samples;
+	if (!*samples)
+		return -1;
+	for (i = 0; i < n; ++i) {
+		const int32_t x = r->first[i];
+		for (j = i; j > 0 && v[j - 1] > x; --j)
+			v[j] = v[j - 1];
+		v[j] = x;
+	}
+	return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
 }
 
 void bo_session_recv(BoSession *s, uint32_t ip, uint16_t port, const uint8_t *data, uint32_t len,
@@ -803,33 +995,71 @@ static uint8_t session_byte(const BoSession *s, uint32_t off)
 static void end_running(BoSession *s, const char *reason)
 {
 	BoPeer *p = &s->peer;
-	const int seen = p->seen && !p->left;
-	int runback = 0;
+	const int seen = p->seen && !p->left, desync = !strcmp(reason, "desync"), quit = !strcmp(reason, "quit"),
+		  game_set = !strcmp(reason, "game set");
+	int runback = 0, pi;
 	Line l = {{0}, 0};
-	if (!strcmp(reason, "quit")) {
+	/* the game's result (GameResult, ReadGameResult GS:5330-5411 for a 1v1): reported (result_seq)
+	 * for a quit, a game set and a desync of Ranked's */
+	BoGameResult res;
+	int report = 0;
+	uint32_t dmg[4], stk[4];
+	uint8_t winner = 0xFF;
+	memset(&res, 0, sizeof(res));
+	res.quitter = res.winner = 0xFF;
+	res.game = next_game(s);
+	res.stage = s->setup.stage;
+	res.asl = s->setup.asl;
+	res.frames = bo_frame_counter(&s->env.mem);
+	if (quit || game_set) {
+		winner = bo_game_winner(&s->env.mem, s->match_ports, dmg, stk);
+		for (pi = 0; pi < 2; ++pi) {
+			if (!(s->match_ports & (1u << pi)))
+				continue;
+			res.present[pi] = 1;
+			res.stocks[pi] = (int32_t)stk[pi];
+			res.damage[pi] = dmg[pi];
+			res.char_kind[pi] = s->setup.players[pi].kind;
+		}
+	}
+	if (quit) {
 		/* GS:5662-5701: a quit that ended the match for everyone: who quit and whether with L+R+Y,
-		 * from the state both machines ended on (the game wrote it from the session's inputs). Not
-		 * counted (no winner, the stage pickers kept); a runback sets the next game up as this one
-		 * again, below. (Ranked's SetQuitLoses, where the quitter loses, is not in this port.) */
+		 * from the state both machines ended on (the game wrote it from the session's inputs). Ranked
+		 * (SetQuitLoses): the quitter lost the game. Otherwise not counted (no winner, the stage
+		 * pickers kept); a runback sets the next game up as this one again, below. */
 		const uint8_t by = session_byte(s, SESSION_QUIT_BY);
 		if (by >= 1 && by <= 4 && (s->match_ports & (1u << (by - 1)))) {
 			Line q = {{0}, 0};
 			const int rb = session_byte(s, SESSION_QUIT_RUNBACK) != 0;
-			runback = rb && s->setup.game != 0;
+			res.quitter = (uint8_t)(by - 1);
+			res.end = rb ? BO_END_RUNBACK : BO_END_QUIT;
+			report = 1;
+			if (s->cfg.ranked && s->match_ports == 0x3) {
+				res.end = BO_END_QUIT;
+				res.winner = (uint8_t)(res.quitter ^ 1);
+				res.pickers = (uint8_t)(1u << res.quitter);
+				s->last_winner = res.winner;
+				s->last_pickers = res.pickers;
+			} else {
+				runback = rb && s->setup.game != 0;
+			}
 			ls(&q, "bo_session: game ");
 			lu(&q, next_game(s));
 			ls(&q, " quit by P");
 			lu(&q, by);
 			ls(&q, rb ? " with L+R+Y (runback)" : "");
-			ls(&q, runback ? ": the same match again" : ": not counted");
+			ls(&q, res.winner < 2 ? ": the other player wins it" : runback ? ": the same match again" : ": not counted");
 			emit(s, &q);
 		}
 	}
-	if (!strcmp(reason, "game set")) {
+	if (game_set) {
 		/* the winner, and the loser picks the next stage (both after a draw): GS:5704-5722 */
 		Line w = {{0}, 0};
-		s->last_winner = bo_game_winner(&s->env.mem, s->match_ports);
+		s->last_winner = winner;
 		s->last_pickers = (uint8_t)(s->last_winner == 0xFE ? s->match_ports : s->match_ports & ~(1u << s->last_winner));
+		res.winner = s->last_winner;
+		res.pickers = s->last_pickers;
+		report = 1;
 		ls(&w, "bo_session: game ");
 		lu(&w, next_game(s));
 		ls(&w, " winner ");
@@ -923,6 +1153,54 @@ static void end_running(BoSession *s, const char *reason)
 			emit(s, &a);
 		}
 	}
+	/* GS:5734-5778: a desync. The session's last allowed (SetDesyncLimit): the game is cancelled.
+	 * Else, where the game starts again (SetDesyncRecovery), our checksums of the last confirmed
+	 * frames, sent with every state message until the next game starts, and the setup it repeats. */
+	s->recovery_pending = 0;
+	s->session_desyncs += (uint32_t)desync;
+	s->desync_cancelled = (uint8_t)(desync && s->cfg.ranked && s->session_desyncs >= BO_DESYNC_LIMIT);
+	if (desync && s->cfg.ranked) {
+		Line d = {{0}, 0};
+		res.end = BO_END_DESYNC;
+		res.cancelled = s->desync_cancelled;
+		report = 1;
+		ls(&d, "bo_session: game ");
+		lu(&d, next_game(s));
+		if (s->desync_cancelled) {
+			ls(&d, " desynced, the session's desync ");
+			lu(&d, s->session_desyncs);
+			ls(&d, ": cancelled");
+		} else {
+			BoRecovery *rl = &s->recovery;
+			const int32_t last = s->run.frame - 1 - MAX_ROLLBACK_FRAMES - 1;
+			int32_t f;
+			rl->valid = 1;
+			rl->match = s->match_index;
+			rl->from = last - BO_RECOVERY_WINDOW + 1 < 0 ? 0 : (uint32_t)(last - BO_RECOVERY_WINDOW + 1);
+			rl->n = 0;
+			for (f = (int32_t)rl->from; f <= last; ++f) {
+				const BoFrameRec *rec = &s->rec[(uint32_t)f % BO_REC_RING];
+				rl->crcs[rl->n++] = rec->frame == f ? rec->checksum : 0;
+			}
+			s->recovery_setup = s->setup;
+			s->recovery_pending = 1;
+			ls(&d, " desynced: it starts again from the last frame both agree on (ours: ");
+			if (rl->n) {
+				ls(&d, "frames ");
+				lu(&d, rl->from);
+				ls(&d, "-");
+				lu(&d, (uint32_t)last);
+			} else {
+				ls(&d, "no frame");
+			}
+			ls(&d, ")");
+		}
+		emit(s, &d);
+	}
+	if (report) {
+		s->result = res;
+		++s->result_seq;
+	}
 	s->gekko = 0; /* DestroyGekko */
 	s->behind = 0; /* GS:5611 */
 	s->pads_valid = s->after_end; /* PadsClearCurrent, unless our controller plays on */
@@ -1008,7 +1286,7 @@ void bo_session_poll(BoSession *s, uint64_t now)
 	if (s->phase == BO_PH_CONNECTING && now - s->connecting_since > (s->cfg.never_heard_us ? s->cfg.never_heard_us : NEVER_HEARD_US) &&
 	    !p->seen && !p->left) {
 		fail(s, s->cfg.host ? "never heard from P2" : "never heard from P1", 0);
-		send_leave(s, s->error);
+		send_leave(s, s->error, 0);
 	}
 	if (s->peer_left && (s->phase == BO_PH_CONNECTED || s->phase == BO_PH_CONNECTING)) {
 		s->phase = BO_PH_ENDED;
@@ -1023,7 +1301,7 @@ void bo_session_poll(BoSession *s, uint64_t now)
 		if (s->phase == BO_PH_ERROR) {
 			if (!s->leave_sent) {
 				say(s, "bo_session: leaving the session: ", s->error);
-				send_leave(s, s->error);
+				send_leave(s, s->error, 0);
 			}
 			s->disconnected = 1;
 		}
@@ -1172,6 +1450,9 @@ static int barrier_entry(BoSession *s, uint64_t now)
 	s->hold = pad ? bo_sample_hold(pad) : 0;
 	s->holds_valid = 0;
 	s->holds_until = 0;
+	/* a desynced game played again has started: its checksums are no longer needed (GS:12933) */
+	s->recovery_pending = 0;
+	s->peer.recovery.valid = 0;
 	s->at_s = 1;
 	s->applied = (uint8_t)host;
 	s->barrier_host_left = (uint8_t)host;
@@ -1298,7 +1579,7 @@ static int countdown(BoSession *s, uint64_t now)
 	const BoMem *m = &s->env.mem;
 	BoPeer *hp;
 	uint32_t fc;
-	int all_at_start, host, start;
+	int all_at_start, host, start, i;
 	int32_t rtt;
 	if (!bo_scene_melee(m)) {
 		end_running(s, "left the match scene during the countdown");
@@ -1352,6 +1633,12 @@ static int countdown(BoSession *s, uint64_t now)
 		memset(s->wait_hist, 0, sizeof(s->wait_hist));
 		memset(s->spare_hist, 0, sizeof(s->spare_hist));
 		s->counter_base = (int32_t)fc; /* the counter at GekkoNet frame 0's loop top: 119 */
+		/* StartRunning GS:5138-5144, 5182: the match quality's interval and debt, the frame records */
+		s->q_frame = -1;
+		s->q_debt = 0;
+		memset(s->q_cause_debt, 0, sizeof(s->q_cause_debt));
+		for (i = 0; i < BO_REC_RING; ++i)
+			s->rec[i].frame = -1;
 		return running(s, now);
 	}
 	if (s->peer_left) {
@@ -1450,6 +1737,135 @@ static int game_set_check(BoSession *s, int32_t frame)
 	return s->game_set_frame >= 0 && frame >= s->game_set_frame + END_AFTER_GAME_SET;
 }
 
+/* ---- Ranked's match quality: PeerData GS:7619-7714 without floats (bo_session.h) */
+
+/* QualityDebt's tiers in integers. ratio >= 1 + k*m, ratio = wall_us / (frames * 1001e6 / 60000),
+ * is wall_us >= frames * 1001 * K / 24 with K = 400 (1 + k*m): 700, 600, 440 (k = 0.75, 0.5, 0.1),
+ * lenient (m = 1.15) 745, 630, 446. A round trip avg >= T*m is ping_sum >= T' * pings with T' = 300,
+ * 220, 180, lenient 345, 253, 207 (206.99999999999997 as a double: no average of whole milliseconds
+ * over so few samples falls between). The tests check both against PeerData's doubles. */
+static int speed_debt(uint32_t wall_us, uint32_t frames, int lenient)
+{
+	static const uint16_t k[2][3] = {{700, 600, 440}, {745, 630, 446}};
+	static const int8_t debt[3] = {15, 8, 4};
+	int i;
+	if (frames > 5000)
+		frames = 5000;
+	for (i = 0; i < 3; ++i) {
+		const uint32_t t = frames * 1001u * k[lenient != 0][i];
+		if (wall_us >= t / 24 + (t % 24 != 0))
+			return debt[i];
+	}
+	return -1;
+}
+
+static int ping_debt(uint32_t ping_sum, uint32_t pings, int lenient)
+{
+	static const uint16_t ms[2][3] = {{300, 220, 180}, {345, 253, 207}};
+	static const int8_t debt[3] = {15, 8, 4};
+	int i;
+	for (i = 0; pings && i < 3; ++i) {
+		if (ping_sum >= ms[lenient != 0][i] * pings)
+			return debt[i];
+	}
+	return -1;
+}
+
+int bo_quality_debt(uint32_t wall_us, uint32_t frames, uint32_t ping_sum, uint32_t pings, int lenient)
+{
+	const int a = speed_debt(wall_us, frames, lenient), b = ping_debt(ping_sum, pings, lenient);
+	return a > b ? a : b;
+}
+
+int bo_interval_cause(uint32_t wall_us, uint32_t frames, uint32_t ping_sum, uint32_t pings, int lenient,
+		      int own_behind, int peer_behind)
+{
+	if (ping_debt(ping_sum, pings, lenient) >= speed_debt(wall_us, frames, lenient))
+		return BO_CAUSE_LINK;
+	return own_behind ? BO_CAUSE_SELF : peer_behind ? BO_CAUSE_PEER : BO_CAUSE_LINK;
+}
+
+int bo_run_cause(const int32_t debt[3])
+{
+	const int32_t link = debt[BO_CAUSE_LINK], own = debt[BO_CAUSE_SELF], peer = debt[BO_CAUSE_PEER];
+	if (own > link && own > peer)
+		return BO_CAUSE_SELF;
+	if (peer > link && peer > own)
+		return BO_CAUSE_PEER;
+	return BO_CAUSE_LINK;
+}
+
+/* UpdateMatchQuality, at the end of the loop pass that made `frame` */
+static void match_quality(BoSession *s, int32_t frame, uint64_t now)
+{
+	static const char *const causes[3] = {"link", "self", "peer"};
+	uint32_t frames, wall;
+	int debt, cause, lenient;
+	if (!s->past_early && (s->match_index > 0 || frame > QUALITY_EARLY_FRAMES))
+		s->past_early = 1;
+	if (!s->cfg.ranked || frame < QUALITY_FIRST_FRAME || s->quality_aborted || s->peer_left)
+		return;
+	if (s->q_frame < 0) {
+		s->q_frame = frame;
+		s->q_at = now;
+		s->q_ping_sum = s->q_pings = 0;
+		s->q_own_late = s->own_late;
+		return;
+	}
+	if (s->run.rtt_ms > 0) {
+		s->q_ping_sum += (uint32_t)s->run.rtt_ms;
+		++s->q_pings;
+	}
+	frames = (uint32_t)(frame - s->q_frame);
+	if (frames < QUALITY_INTERVAL)
+		return;
+	wall = now - s->q_at > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)(now - s->q_at);
+	lenient = frame > QUALITY_LENIENT_AFTER;
+	/* both chose to play the set at its round trip: only its speed counts */
+	debt = bo_quality_debt(wall, frames, s->quality_ignore_ping ? 0 : s->q_ping_sum, s->q_pings, lenient);
+	cause = bo_interval_cause(wall, frames, s->quality_ignore_ping ? 0 : s->q_ping_sum, s->q_pings, lenient,
+				  (s->own_late - s->q_own_late) * 2 > frames, !s->peer.left && s->peer.behind != 0);
+	s->q_debt = s->q_debt + debt < 0 ? 0 : s->q_debt + debt;
+	if (s->q_debt == 0)
+		memset(s->q_cause_debt, 0, sizeof(s->q_cause_debt));
+	else if (debt > 0)
+		s->q_cause_debt[cause] += debt;
+	if (s->match_index == 0 && frame <= QUALITY_EARLY_FRAMES && debt > 0 && ++s->early_bad == QUALITY_EARLY_BAD) {
+		s->poor_start = 1;
+		say(s, "bo_session: match quality poor from the set's start", 0);
+	}
+	if (debt > 0 || s->q_debt > 0) {
+		Line l = {{0}, 0};
+		ls(&l, "bo_session: match quality at frame ");
+		lu(&l, (uint32_t)frame);
+		ls(&l, ": ");
+		lu(&l, frames);
+		ls(&l, " frames in ");
+		lu(&l, wall / 1000u);
+		ls(&l, " ms, round trip ");
+		lu(&l, s->q_pings ? s->q_ping_sum / s->q_pings : 0);
+		ls(&l, s->quality_ignore_ping ? " ms (not counted): debt " : " ms: debt ");
+		ld(&l, debt);
+		ls(&l, " (");
+		ls(&l, causes[cause]);
+		ls(&l, "), now ");
+		lu(&l, (uint32_t)s->q_debt);
+		emit(s, &l);
+	}
+	s->q_frame = frame;
+	s->q_at = now;
+	s->q_ping_sum = s->q_pings = 0;
+	s->q_own_late = s->own_late;
+	if (s->q_debt < BO_QUALITY_ABORT_DEBT)
+		return;
+	s->quality_cause = (uint8_t)bo_run_cause(s->q_cause_debt);
+	say(s, "bo_session: match quality low: aborting the match; cause ", causes[s->quality_cause]);
+	send_leave(s, QUALITY_ABORT_REASON, 1);
+	s->quality_aborted = 1;
+	s->peer_left = 1;
+	copy_str(s->peer_left_reason, sizeof(s->peer_left_reason), QUALITY_ABORT_REASON);
+}
+
 static int running(BoSession *s, uint64_t now)
 {
 	const BoMem *m = &s->env.mem;
@@ -1504,7 +1920,17 @@ static int running(BoSession *s, uint64_t now)
 			ls(&l, ")");
 			emit(s, &l);
 		}
-		bo_ls_checksum(r, frame - 1, bo_frame_checksum(m, 0));
+		{
+			/* RecordFrame: the checksum, and what a desync restart takes from the frame */
+			BoFrameRec *rec = &s->rec[(uint32_t)(frame - 1) % BO_REC_RING];
+			uint32_t dmg[4], stk[4];
+			rec->frame = frame - 1;
+			rec->checksum = bo_frame_record(m, dmg, stk);
+			rec->frames_left = bo_remaining_frames(m);
+			memcpy(rec->damage, dmg, sizeof(rec->damage));
+			memcpy(rec->stocks, stk, sizeof(rec->stocks));
+			bo_ls_checksum(r, frame - 1, rec->checksum ^ (s->test_bad_crc == (uint32_t)frame ? 1u : 0u));
+		}
 		s->crc_done = frame - 1;
 		if (r->state == BO_LS_DESYNC && !s->desync_told) {
 			Line l = {{0}, 0};
@@ -1589,6 +2015,7 @@ static int running(BoSession *s, uint64_t now)
 	running_pads(s, local, remote, frame);
 	bo_ls_advance(r);
 	++s->run_frames;
+	match_quality(s, frame, now);
 	/* our input for the frame went with this poll's messages already, or goes with the next */
 	return BO_RUN;
 }
@@ -1688,7 +2115,7 @@ void bo_session_end_match(BoSession *s, const char *reason)
  * timeout; a session that gave up says why. */
 void bo_session_stop(BoSession *s)
 {
-	send_leave(s, s->phase == BO_PH_ERROR ? s->error : "");
+	send_leave(s, s->phase == BO_PH_ERROR ? s->error : "", 0);
 	if (in_match_phase(s))
 		end_running(s, "stopped");
 	if (!s->error[0])
@@ -1726,6 +2153,7 @@ int bo_session_init(BoSession *s, const BoSessionConfig *cfg, const BoSessionEnv
 	s->lock.stage = BO_NO_STAGE;
 	s->lock.team = BO_NO_TEAM;
 	s->peer.lock = s->lock;
+	s->peer.behind = BO_ABSENT;
 	s->last_winner = 0xFF;
 	s->last_stage = BO_NO_STAGE;
 	/* Online::PeerSilenceTimeoutMs (Timeouts.h): delay + 7 + 1 + 421 frames of 16683 us, in ms */
@@ -1734,6 +2162,24 @@ int bo_session_init(BoSession *s, const BoSessionConfig *cfg, const BoSessionEnv
 	s->ms_base_us = now;
 	bo_reasm_init(&s->reasm, s->reasm_slots, 2);
 	return 0;
+}
+
+void bo_session_set_extra(BoSession *s, const char *json, uint32_t len)
+{
+	/* SetLocalExtra: an empty object is not sent */
+	s->extra_len = len > 2 && len <= BO_EXTRA_MAX ? len : 0;
+	memcpy(s->extra, json, s->extra_len);
+	s->extra[s->extra_len] = 0;
+}
+
+void bo_session_quality_ignore_ping(BoSession *s, int ignore)
+{
+	s->quality_ignore_ping = (uint8_t)(ignore != 0);
+}
+
+int bo_session_early(const BoSession *s)
+{
+	return !s->past_early || s->poor_start;
 }
 
 void bo_session_set_lock(BoSession *s, const BoLock *lock)

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 RJW34
 //
 // ppo_backend.h: the Dolphin half of Brawl Online's PPOM channel (PPOnline/include/ppom.h), done by
-// our main module on the Wii for the PPOnline plugin PPS1 links at boot (docs/PPONLINE_ON_WII.md).
+// our main module on the Wii for the PPOnline plugin PPS1 links at boot.
 // This file finds the block in the game's memory and keeps the log; the contract itself (the
 // mailbox, the search through mm, P2P and the session, LOCAL and SESSION) is online/ppo_serve.c,
 // portable, and run on the PC by online/tools/ppoprobe.c.

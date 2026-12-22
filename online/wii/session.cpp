@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 RJW34
 //
-// The Brawl Online session on the Wii (docs/S3_DESIGN.md section 4, build step 5): the glue between
+// The Brawl Online session on the Wii: the glue between
 // online/match/bo_session.c (portable, PC-tested) and the game. Part of PPWNET_main.rel; netprobe.cpp
 // reads the config, brings the network up, then calls sessionStart() and, every loop top,
 // sessionLoopTop(). The plugin (PPS1.rel, s1/source/s1.cpp) owns the hooks and calls the rest
@@ -17,12 +17,14 @@
 //     spins;
 //   - sends go through the per-frame asynchronous slots (ppw_fast_send), and synchronously when all
 //     four are busy (the host's barrier message is 5-6 pieces at once);
-//   - every word the session writes to the game goes through wptr(), which journals the old bytes;
-//     after each session call the journal's changed words are logged with old and new values;
 //   - every phase change, the peer's barrier flags, the longest gap between two session polls per
-//     phase and the Network heap's largest free block go to /Project+/pps3_log.txt (written only
-//     outside matches, as PPS1 does) and to OSReport;
-//   - the lobby glue (lobby.cpp, docs/S4_DESIGN.md "The lobby glue"): leaving P+'s Versus CSS for
+//     phase and the Network heap's largest free block go to OSReport;
+//   - debug builds only (PPS3_DEBUG=1 sh build.sh): the same lines also go to /Project+/pps3_log.txt
+//     (64 KB, written only outside matches, as PPS1 does), and every word the session writes to the
+//     game goes through wptr(), which journals the old bytes, so that after each session call the
+//     changed words are logged with old and new values. Release builds leave both out: their 84 KB
+//     of Network heap is room for Ranked and chat;
+//   - the lobby glue (lobby.cpp): leaving P+'s Versus CSS for
 //     its stage select locks our player in for the next game; sqVsMelee's match setup (PPS1's hook)
 //     locks in again with the stage select's pick, holds the game until the host has decided the
 //     game's setup, and writes it and the rules into the game first; back on the CSS the player's
@@ -37,6 +39,7 @@ extern "C" {
 #include <string.h>
 #include "../ppw_net.h"
 #include "../match/bo_session.h"
+#include "../ppo_serve.h"
 void* FAFopen(const char* path, const char* mode);
 int FAFwrite(const void* buf, u32 size, u32 count, void* handle);
 int FAFclose(void* handle);
@@ -60,14 +63,28 @@ const MaxFreeFn HEAP_MAX_FREE = (MaxFreeFn)0x80024A34;  // gfHeapManager::getMax
 const int HEAP_NETWORK = 6;
 const u32 TICKS_PER_MS = 60750;  // 243 MHz bus / 4
 
+#ifdef PPS3_DEBUG
 const u32 LOG_SIZE = 64 * 1024;
 const u32 JOURNAL_MAX = 512;
+#else
+const u32 LOG_SIZE = 0;
+const u32 JOURNAL_MAX = 0;
+#endif
 const u32 SCRATCH_WORDS = BO_START_SCRATCH_WII;  // 64 KB
 
 struct JEntry {
     u32 addr, size;
     u8 old[BO_INIT_BLOCK_SIZE];  // the largest write the session makes (the init block)
 };
+
+#ifdef PPW_MEMTEST
+// Memory test build (PPW_MEMTEST=1 sh build.sh): the module padded
+// to the plugin's 384 KB read limit, MEMTEST_RUNTIME more taken from the Network heap at the session
+// start (Ranked's state, an HTTPS connection, chat's state), and the memory lines in ppw_net_log.txt.
+// Never released.
+extern "C" volatile const u8 memtestPad[PPW_MEMTEST_PAD] = {1};
+const u32 MEMTEST_RUNTIME = 64 * 1024;
+#endif
 
 BoSession* S;
 u32* scratch;
@@ -126,6 +143,11 @@ bool validAddr(u32 a, u32 n)
 void logLine(const char* text)
 {
     OSReport("[PPS3] %s\n", text);
+#ifdef PPW_MEMTEST
+    if (!memcmp(text, "memory", 6) || !memcmp(text, "phase", 5))
+        ppw_log(text);
+#endif
+    logDirty = true;  // also brings ppw_net_log.txt up to date (maybeWriteLog)
     if (!logBuf)
         return;
     char ms[16];
@@ -146,7 +168,6 @@ void logLine(const char* text)
     memcpy(logBuf + logLen, text, n);
     logLen += n;
     logBuf[logLen++] = '\n';
-    logDirty = true;
 }
 
 void writeFile(const char* name, const char* text, u32 len)
@@ -170,6 +191,8 @@ uint8_t* wptr(void*, uint32_t a, uint32_t n)
         ++jRefused;
         return 0;
     }
+    if (!JOURNAL_MAX)
+        return (uint8_t*)a;
     if (n <= BO_INIT_BLOCK_SIZE) {
         u32 i = 0;
         while (i < jCount && !(journal[i].addr == a && journal[i].size == n))
@@ -203,7 +226,7 @@ void hex(char* out, const u8* p, u32 n)
 // Every word the last session call wrote, old -> new (an unchanged word is counted, not listed).
 void flushJournal(const char* where)
 {
-    if (!jCount && !jOver && !jRefused)
+    if (!JOURNAL_MAX || (!jCount && !jOver && !jRefused))
         return;
     char line[320], a[2 * BO_INIT_BLOCK_SIZE + 1], b[2 * BO_INIT_BLOCK_SIZE + 1];
     u32 changed = 0;
@@ -467,7 +490,8 @@ void maybeWriteLog()
     const BoMem* m = &S->env.mem;
     if (bo_scene_melee(m) || bo_next_scene_melee(m) || bo_waiting_room(m))
         return;
-    writeFile("pps3_log.txt", logBuf, logLen);
+    if (LOG_SIZE && logBuf)
+        writeFile("pps3_log.txt", logBuf, logLen);
     u32 len;
     const char* t = ppw_wii_log(&len);
     writeFile("ppw_net_log.txt", t, len);
@@ -510,6 +534,17 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     }
     const u32 need = sizeof(BoSession) + SCRATCH_WORDS * 4 + LOG_SIZE + JOURNAL_MAX * sizeof(JEntry) + 4 * 32;
     const u32 freeBefore = HEAP_MAX_FREE(HEAP_NETWORK);
+#ifdef PPW_MEMTEST
+    static void* extra;
+    char mline[160];
+    if (!extra) {
+        extra = HEAP_ALLOC(HEAP_NETWORK, MEMTEST_RUNTIME);
+        sprintf(mline, "memory test: pad %u bytes (first %u), runtime %u bytes %s; largest free block %u before, %u after",
+                (u32)PPW_MEMTEST_PAD, (u32)memtestPad[0], MEMTEST_RUNTIME, extra ? "taken" : "NOT TAKEN", freeBefore,
+                HEAP_MAX_FREE(HEAP_NETWORK));
+        logLine(mline);
+    }
+#endif
     // One block for the boot: PPOnline's searches start a session each (sessionStop in between).
     static u8* block;
     if (!block)
@@ -531,13 +566,13 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     for (int i = 0; i < 8; ++i)
         maxGap[i] = 0;
     u8* p = (u8*)(((u32)block + 31) & ~31u);
-    logBuf = (char*)p;
+    logBuf = LOG_SIZE ? (char*)p : 0;
     p += LOG_SIZE;
     S = (BoSession*)p;
     p += (sizeof(BoSession) + 31) & ~31u;
     scratch = (u32*)p;
     p += SCRATCH_WORDS * 4;
-    journal = (JEntry*)p;
+    journal = JOURNAL_MAX ? (JEntry*)p : 0;
 
     char line[400];
     sprintf(line, "PPS3 session log. Direct session as %s, local port %u, peer %s, pad %u, input delay %u%s",
@@ -562,7 +597,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     cfg.gekko_magic = (uint16_t)(ppw_random() % 0xFFFF + 1);
     cfg.input_delay = (int)c->delay;
     cfg.local_pad = (uint8_t)(c->pad & 7);
-    cfg.advertise_sp = 0;  // peers send us 1200-byte pieces (docs/S3_CAP_TEST.md)
+    cfg.advertise_sp = 0;  // peers send us 1200-byte pieces
     // Set the screen byte to 16:9 (0xC0) at each match start, as upstream's PinScreenSetting does
     // (GS:1188, no camera call). The planned refusal unless the byte is already 0xC0 could never pass:
     // under P+ 3.2.1 a 16:9 Wii and Dolphin both give 0x40 (pps1 wii_run3, dolphin_run1, 2026-12-20).
@@ -573,6 +608,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     cfg.anyone_picks = c->anyonePicks ? 1 : 0;
     cfg.pick_from_stages = c->pickFromStages ? 1 : 0;
     cfg.alternate_stages = c->alternateStages ? 1 : 0;
+    cfg.ranked = c->ranked ? 1 : 0;
     BoSessionEnv env;
     memset(&env, 0, sizeof(env));
     env.send = sendFn;
@@ -585,6 +621,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     env.mem.w = wptr;
     env.scratch = scratch;
     env.scratch_words = SCRATCH_WORDS;
+    env.decide = c->ranked ? ppo_serve_decide : 0;  // GameSetup (ppo_serve.c, ranked_setup.c)
     if (bo_session_init(S, &cfg, &env, nowUs()) != 0) {
         sprintf(why, "bo_session_init refused the config");
         S = 0;

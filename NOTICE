@@ -45,7 +45,7 @@ ENet 1.3.13 (http://enet.bespin.org/), MIT License, Copyright (c) 2002-2015 Lee 
   Vendored in online/enet/ (license in online/enet/LICENSE). enet.h gains an ENET_PPW include of
   the socket-layer hook (online/enet/ppw.c, ppw.h), which is part of this project; the other files
   are unmodified. Brawl Online uses ENet too; the Wii client speaks its matchmaking and P2P
-  protocol, as described in docs/WII_CLIENT_PROTOCOL.md.
+  protocol.
 
 xxHash 0.8.2 (https://github.com/Cyan4973/xxHash), BSD 2-Clause License, Copyright (C) 2012-2021
   Yann Collet
@@ -59,6 +59,15 @@ Monocypher 4.0.2 (https://monocypher.org/), BSD 2-Clause License or CC0-1.0 (the
   part that checks an Ed25519 signature (with its SHA-512), for the auto-updater's signed manifest.
   Taken from the unmodified copy Brawl Online's Dolphin vendors (dolphin/Externals/monocypher);
   functions nothing calls are removed and the header is ours, as the file's header says.
+  Vendored whole as online/chat/monocypher/ (monocypher.c, monocypher.h, monocypher-ed25519.c,
+  monocypher-ed25519.h and LICENCE.md): the chat core's X25519, Ed25519, BLAKE2b and
+  XChaCha20-Poly1305 (Brawl Online's chat). The same unmodified copy, byte for byte except line
+  endings, that Brawl Online's Dolphin vendors (dolphin/Externals/monocypher, src/ and
+  src/optional/ of the 4.0.2 release tag).
+
+BearSSL v0.6 (https://bearssl.org/), MIT License, Copyright (c) 2016 Thomas Pornin
+  Vendored as online/third_party/bearssl/ (LICENSE.txt, VENDORED.txt): the TLS 1.2 client the Wii
+  uses to report Ranked results, unmodified; ppw_config.h is ours.
 
 liblzma 5.2.4 SHA-256 (https://tukaani.org/xz/), public domain, by Kevin Springle, Wei Dai,
   Igor Pavlov and Lasse Collin

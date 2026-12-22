@@ -54,6 +54,13 @@ int ppw_sock_wait(uint32_t timeout_ms);
 void ppw_sock_flush(void);
 void ppw_sock_close(void);
 
+/* A second socket on a random port of its own, for the online connection to mm (online.c), which
+ * stays up while the first one plays matches. The same rules as the calls above. */
+int ppw_sock2_open(void);
+int ppw_sock2_sendv(uint32_t host, uint16_t port, const PpwSlice *slices, int count);
+int ppw_sock2_recv(uint32_t *host, uint16_t *port, void *buf, uint32_t cap);
+void ppw_sock2_close(void);
+
 /* In a match: one datagram out and the waiting ones in, every frame, without holding the frame.
  * On the Wii the requests go to IOS asynchronously (a reply can take a millisecond or more); a
  * datagram that arrives is returned on a later call, usually the next frame. On the PC these are
@@ -67,5 +74,23 @@ typedef struct {
 	int last_error;
 } PpwFastStats;
 void ppw_fast_stats(PpwFastStats *out);
+
+/* For the Ranked reports (ranked_report.c), whose TLS handshake takes a few tenths of a second of the
+ * Wii's CPU and must never hold a frame:
+ * ppw_worker_start: a thread of low priority that calls step(now_ms) every few milliseconds for the
+ *   rest of the boot (the Wii: the network start's unused 16 KB stack; the PC: a Windows thread).
+ *   now_ms is the thread's own clock (ppw_time_ms is the game thread's and not safe to share). 0 when
+ *   it runs, -1 when it could not start.
+ * ppw_lock / ppw_unlock: the one mutex between that thread and the game's (no-ops before the thread).
+ * ppw_seed: `n` bytes (at most 128) for a TLS key from the platform's entropy (the Wii: a pool of time
+ *   base readings taken at frames, received datagrams and IOS replies; the PC: the OS's generator).
+ * ppw_unix_time: the console's clock as Unix seconds (the Wii's runs in local time, set by the player).
+ * ppw_net_fd: the socket device the TCP calls (wii/update_tcp.h) use; -1 on the PC. */
+int ppw_worker_start(void (*step)(uint32_t now_ms));
+void ppw_lock(void);
+void ppw_unlock(void);
+void ppw_seed(uint8_t *out, uint32_t n);
+uint32_t ppw_unix_time(void);
+int ppw_net_fd(void);
 
 #endif

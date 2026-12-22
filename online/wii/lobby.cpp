@@ -4,7 +4,7 @@
 // lobby.cpp: P+'s offline Versus menus as Brawl Online's lobby (online/match/bo_session.h) needs them:
 // our lock-in read from the character select, and the host's match setup written into the game
 // before sqVsMelee's own setup builds the match from it, as PPOnline writes SESSION's before the
-// same setup (docs/S4_MENUS_RESEARCH.md section 3, docs/S4_DESIGN.md "The lobby glue"). Part of
+// same setup. Part of
 // PPWNET_main.rel; session.cpp calls it.
 //
 // Ported from Brawl Online's PPOnline (upstream game-code/PPOnline, MIT; see NOTICE), cited below
@@ -13,8 +13,7 @@
 // 1208-1224, clientPause's START strip 1694-1699; online_menu.cpp (OME) lockIn 789-847, the Code
 // Menu walk 1188-1252, codeMenuSelect 1261-1270, codeMenuOff 1586-1591, runbackOff 1603-1607,
 // readCodeMenuDefaults 1610-1613, saveRules / restoreRules 1636-1668, applyRules 1740-1807;
-// build.cpp setStageAlternate 761-766 and P+'s alt words 597-599. What is left out, and why, is in
-// docs/S4_DESIGN.md.
+// build.cpp setStageAlternate 761-766 and P+'s alt words 597-599.
 
 typedef unsigned int u32;
 typedef unsigned short u16;

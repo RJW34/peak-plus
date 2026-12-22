@@ -3,7 +3,7 @@
  *
  * update_slots.h: the two small files on the SD card that tie the updater (online/wii/update.cpp,
  * PPWUPD.rel) to the loader that picks what to run (PPS1, s1/source/s1.cpp), and the rule that picks
- * it. docs/AUTO_UPDATE_PLAN.md sections 2.4 and 2.6.
+ * it.
  *
  *   /Project+/pf/ppwnet/PPWNET_main.rel, PPWUPD.rel, PPOnlineMain.rel   the hand-installed files
  *                                                                         ("factory")

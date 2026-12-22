@@ -2,7 +2,7 @@
  * Copyright (C) 2026 RJW34
  *
  * update_tcp.c: the updater's TCP socket (PPWUPD.rel only; update_tcp.h). It was ppw_net_wii.c's
- * until the updater became its own module (docs/AUTO_UPDATE_PLAN.md "As built", W1): the main module
+ * until the updater became its own module: the main module
  * stays resident in the Network heap for the whole session, the updater does not, so the TCP code
  * left with it. It runs on the /dev/net/ip/top descriptor the updater opened for its own network
  * start at boot (update.cpp), passed to ppw_tcp_open.

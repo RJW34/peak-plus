@@ -62,4 +62,10 @@ uint32_t bo_setup_key(const BoGuest *g, uint8_t *key, uint32_t cap);
 /* The hash of key[0 .. len). key must have room for 5 more bytes after len (written there). */
 uint64_t bo_setup_hash(uint8_t *key, uint32_t len, uint32_t start_frame, uint8_t countdown_version);
 
+/* A game's id, the same in every player's record of it (GameplaySession.cpp:11905-11919): XXH3-128
+ * of the match id's bytes, then the session's game, seed and match index (each little-endian), then
+ * the match's setup key (key_len at most BO_SETUP_KEY_MAX); the high half first, big-endian. */
+void bo_game_uid(const char *match_id, uint32_t game, uint32_t seed, uint32_t match_index, const uint8_t *key,
+		 uint32_t key_len, uint8_t out[16]);
+
 #endif

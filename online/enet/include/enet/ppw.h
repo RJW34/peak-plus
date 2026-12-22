@@ -57,4 +57,7 @@ typedef unsigned int ENetSocketSet;
    enet_initialize. */
 ENET_API int enet_ppw_initialize (void);
 
+/* The next enet_host_create (with no address) uses ppw_net's second socket (ppw_sock2_*). */
+ENET_API void enet_ppw_second_socket (void);
+
 #endif

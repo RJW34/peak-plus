@@ -20,13 +20,17 @@
  * compared with theirs. The reader takes picojson's output (numbers are digits: picojson prints a
  * whole number with "%.f") and checks every value as HandleControl does, once, here.
  *
+ * Ranked's, each written only when set, as upstream writes them:
+ *   "x"   in "st": the player's GameSetup extra (ranked_setup.h), an object of at most 1,024 bytes
+ *   "dsr" in "st": after a desync where the game starts again, the checksums of the last confirmed
+ *         frames (RecoveryList), for the host to find the last frame both agree on
+ *   "rs"  in the host's setup: the restored values of a desynced game played again (Restore)
+ *
  * Not carried (the Wii does not send them, and ignores them from a peer): "px" (P+'s special-mode
  * picks: stamina HP and the All-Star roster, which PPOnline fills only on a room's CSS, OME:830-837;
- * a lock-in's is ignored, a setup with it refused), "rs" (a desynced game restarted from the agreed
- * frame, only under SetDesyncRecovery: Ranked and a room's set; a setup with it is refused), "dsr",
- * "sc" (stage select cursor), "x" (strikes), "slow", "sel" (sent as {}), the desync's "p". Upstream
- * writes "px" and "rs" only when they are set, so for every Direct and Unranked lock-in and setup
- * our writers give LockJson's and SetupJson's bytes.
+ * a lock-in's is ignored, a setup with it refused), "sc" (stage select cursor), "slow", "sel" (sent
+ * as {}), the desync's "p". Upstream writes "px", "rs", "x" and "dsr" only when they are set, so for
+ * every Direct and Unranked lock-in, setup and state our writers give upstream's bytes.
  */
 #ifndef BO_CONTROL_H
 #define BO_CONTROL_H
@@ -62,12 +66,32 @@ typedef struct {
 	uint8_t pv[BO_PORT_VALUES_SIZE];
 } BoSetupPlayer;
 
+/* GameplaySession.h Restore: a desynced game started again (SetDesyncRecovery) with each port's
+ * stocks and damage and the timer of the agreed frame. Values in Restore's ranges (RestoreFromJson
+ * refuses others): stocks 0-99, damage a float's bits in 0-999 (-0 too), frames_left at most
+ * BO_RESTORE_FRAMES_MAX. checksum 0 with valid: the restarted game's own start values again. */
+#define BO_RESTORE_STOCKS_MAX 99
+#define BO_RESTORE_DAMAGE_MAX 0x4479C000u /* 999.0f */
+#define BO_RESTORE_FRAMES_MAX (99u * 60 * 60)
+typedef struct {
+	uint8_t valid;
+	uint8_t stocks[4];
+	uint32_t frame;    /* the agreed session (GekkoNet) frame, at most 0x7FFFFFFF */
+	uint32_t checksum;
+	uint32_t damage[4];
+	uint32_t frames_left; /* 0: the match has no time limit */
+} BoRestore;
+
 typedef struct {
 	uint32_t game; /* 0: none */
 	uint16_t stage, asl;
 	uint8_t teams, team_colors, num_players;
 	BoSetupPlayer players[4];
+	BoRestore restore;
 } BoMatchSetup;
+
+#define BO_EXTRA_MAX 1024      /* "x": a peer's larger one is ignored (GS:3977) */
+#define BO_RECOVERY_WINDOW 240 /* "dsr": GS RECOVERY_WINDOW checksums at most */
 
 typedef struct {
 	uint8_t game_frame[BO_GAME_FRAME_SIZE];
@@ -114,6 +138,13 @@ typedef struct {
 	uint8_t holds_valid;
 	uint16_t holds[4];
 	uint32_t holds_until, cd_ahead;   /* (opt) when not 0 */
+	/* (opt) Ranked: our extra ("x", extra_len 0: none), already picojson's text of an object; after
+	 * a desync where the game starts again (dsr 1), our checksums of frames dsr_from.. ("dsr") */
+	const char *extra;
+	uint32_t extra_len;
+	uint8_t dsr;
+	uint32_t dsr_match, dsr_from, dsr_n;
+	const uint32_t *dsr_crcs;
 } BoState;
 
 /* Each writer returns the text's length (no NUL counted; one is written), 0 if cap is too small. */
@@ -147,6 +178,8 @@ enum { BO_CT_OTHER, BO_CT_ST, BO_CT_LEAVE, BO_CT_DESYNC, BO_CT_CD };
 #define BO_HAS_CD_OWN (1u << 18)
 #define BO_HAS_CD_AGREED (1u << 19)
 #define BO_HAS_DESYNC_F (1u << 20)
+#define BO_HAS_X (1u << 21)
+#define BO_HAS_DSR (1u << 22)
 
 typedef struct {
 	int type;
@@ -175,6 +208,10 @@ typedef struct {
 	uint32_t tasks_len, task_lists;
 	uint16_t holds[4];
 	uint32_t holds_until, cd_ahead;
+	const char *x;             /* "x": an object of at most BO_EXTRA_MAX bytes, into the text */
+	uint32_t x_len;
+	uint32_t dsr_m, dsr_from, dsr_n; /* "dsr": its match, first frame and checksums (dsr_n <= */
+	const char *dsr_hex;       /* BO_RECOVERY_WINDOW, 8 hex digits each, into the text) */
 	/* leave */
 	char why[BO_LEAVE_REASON_MAX + 1];
 	uint8_t quality_abort;

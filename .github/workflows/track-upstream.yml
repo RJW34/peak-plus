@@ -6,8 +6,7 @@
 # and released PPS1.rel by itself, which made sense while PPS1 was a stand-alone sync test. Now PPS1
 # is one of three files that must come from one build (PPS1.rel, PPWNET_main.rel, PPOnlineMain.rel;
 # tools/package_release.sh), and PPS1 alone plays every human port by itself. A release is made by a
-# person from tools/package_release.sh; how Wii players get updates is planned in
-# docs/AUTO_UPDATE_PLAN.md. upstream.lock names the Brawl Online commit the shipped files are built
+# person from tools/package_release.sh. upstream.lock names the Brawl Online commit the shipped files are built
 # and tested against, and a manual run moves it after building PPS1 alone: run it only when the
 # three builds and the PC tests (online/match/test) will be run against the new commit too.
 name: Track Brawl Online

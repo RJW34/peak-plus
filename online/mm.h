@@ -42,6 +42,9 @@ typedef struct {
 	const char *app_version;    /* the Brawl Online release whose netcode this speaks */
 	const char *engine_version; /* this client's own version */
 	uint32_t netcode;           /* Brawl Online's NETCODE_VERSION (2 at 9e3d7a6) */
+	/* Ranked, after a set that ended in its ping check (Matchmaking.cpp:953-966): that opponent's
+	 * uid as search.avoid and the set's match id as search.after; 0 or "": none */
+	const char *avoid_uid, *after;
 } MmConfig;
 
 #define MM_MAX_PLAYERS 4
@@ -88,6 +91,11 @@ typedef struct {
 	uint16_t stages[MM_STAGES_MAX];
 	uint32_t num_stages;
 	int anyone_picks, pick_from_stages, alternate_stages;
+	/* Ranked: the starters struck for game 1 (proto.rs:211-213; Matchmaking.cpp:1415-1426 keeps
+	 * at most 16), any kind 1-0xFFFF as mm sent them */
+	uint16_t starters[16];
+	uint32_t num_starters;
+	uint8_t mode;  /* the search's (MM_MODE_*) */
 	MmRules rules;
 	/* The whole get-ticket-resp (stages, rules, ...), for the session. */
 	char response[8192];

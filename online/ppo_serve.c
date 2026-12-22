@@ -20,8 +20,11 @@
  */
 #include <string.h>
 #include "ppo_serve.h"
+#include "online.h"
+#include "ranked_report.h"
 #include "p2p.h"
 #include "ppw_net.h"
+#include "match/ranked_setup.h"
 #ifdef _WIN32
 #include <stdio.h>
 #else
@@ -30,11 +33,12 @@ int sprintf(char *out, const char *fmt, ...); /* the game's (MSL) on the Wii */
 
 enum {
 	CMD_GET_MATCH_STATE = 0xB3, CMD_FIND_OPPONENT = 0xB4, CMD_GET_ONLINE_STATUS = 0xB9,
-	CMD_CLEANUP_CONNECTION = 0xBA, CMD_FETCH_CODE_SUGGESTION = 0xBE, CMD_GP_COMPLETE_STEP = 0xC0
+	CMD_CLEANUP_CONNECTION = 0xBA, CMD_FETCH_CODE_SUGGESTION = 0xBE, CMD_GP_COMPLETE_STEP = 0xC0,
+	CMD_GP_FETCH_STEP = 0xC1, CMD_GET_RANK = 0xE3
 };
 enum { STATUS_OK = 0, STATUS_UNSUPPORTED = 0xFF };
 enum { MS_IDLE = 0, MS_INITIALIZING = 1, MS_MATCHMAKING = 2, MS_CONNECTING = 3, MS_CONNECTED = 4, MS_ERROR = 5 };
-enum { MODE_UNRANKED = 1, MODE_DIRECT = 2 };
+enum { MODE_RANKED = 0, MODE_UNRANKED = 1, MODE_DIRECT = 2 };
 #define NAME_LEN 16
 #define CODE_LEN 9
 #define ERROR_LEN 120
@@ -52,6 +56,7 @@ enum { MODE_UNRANKED = 1, MODE_DIRECT = 2 };
 #define FO_CODE 4
 #define MS_PEER_NAME 4
 #define MS_PEER_CODE 0x24
+#define MS_PERCENT 3
 #define MS_ERROR_TEXT 0x38
 #define OS_NAME 2
 #define OS_CODE 0x22
@@ -73,6 +78,7 @@ enum { MODE_UNRANKED = 1, MODE_DIRECT = 2 };
 #define LK_GAME 0x0B
 #define L_LOCK_TEAM 0x34
 #define L_LOCK_PAD 0x35
+#define L_SCREEN 0x36       /* Local.screen, the game's (ppom.h Screen) */
 #define L_OWN 0x40
 #define L_DESYNCED 0x7D
 #define L_LOCK_ASL_HIGH 0x1A0
@@ -106,6 +112,14 @@ enum { MODE_UNRANKED = 1, MODE_DIRECT = 2 };
 #define S_SPECIAL 0x2C0    /* v9: MatchRules SpecialBytes (8 rows, the stamina type), then BrawlRulesBytes at +0x26 */
 #define SPX_STAMINA_TYPE 8
 #define S_ASL_HIGH 0x2E5   /* v15: Special.aslHigh */
+/* v6: a desynced game played again (GameBridge.h:72-78, PutRestore GB:2279-2294) */
+#define S_RESTORE 0x21F
+#define SP_RESTORE_STOCKS 0x3C
+#define SP_RESTORE_DAMAGE 0x7C
+#define S_RESTORE_FRAMES 0x234
+#define SESSION_V6 0x280
+#define REQUEUE_MS 30000   /* GB TWOS_REQUEUE_WINDOW */
+#define ONLINE_MATCH_FRAMES 6 /* the online connection's poll in a match: every 6th frame */
 #define SESSION_MAX 0x640
 #define NO_TEAM 0xFF
 #define PLAYERS 4
@@ -139,6 +153,22 @@ static struct {
 	uint8_t session_img[SESSION_MAX], session_last[SESSION_MAX];
 	int session_written;
 	uint32_t session_seq;
+	/* Ranked (GameSetup and Ranked.cpp's part of the set) */
+	RankedSetup rs;
+	RsExtra peer_x;
+	int ranked, set_over, quality_noted, gone_noted;
+	uint32_t peer_x_seq, extra_seq, result_seq;
+	const char *end_notice;  /* the CSS's line after a set ended early (Ranked::TakeEndNotice) */
+	uint32_t requeue_at;     /* a set ended in its ping check: the next Ranked search within
+				    REQUEUE_MS avoids that opponent (GB s_ranked_requeue) */
+	int avoid;               /* this search sends avoid_uid and after */
+	char avoid_uid[40], after[96];
+	char step_log[240];      /* GP_FETCH_STEP's last summary (logged on a change) */
+	uint8_t rank_last;       /* GET_RANK's last state (logged on a change) */
+	int online;              /* the online connection: 0 not started, 1 started, -1 could not */
+	OnlineState online_last;
+	uint32_t online_tick;
+	int chat;                /* env.chat on an mm that is not BO's (private_server) */
 } g;
 
 /* ---- big-endian memory, text */
@@ -211,6 +241,308 @@ static int first_time(uint8_t cmd)
 	return 1;
 }
 
+/* The session's players by in-game port: a 1v1's host is P1 (GB 2768-2776). */
+static const MmPlayer *port_player(const MmResult *r, int port)
+{
+	int i;
+	for (i = 0; i < r->player_count; ++i) {
+		const int host = (r->players[i].is_local != 0) == (r->is_host != 0);
+		if (host == (port == 0))
+			return &r->players[i];
+	}
+	return 0;
+}
+
+/* AslWord (GameplaySession.h 366): the low byte, and above it the buttons of the high byte unless
+ * the low byte is a secret stage's (0x80) */
+static uint16_t asl_word(uint8_t low, uint8_t high) { return (low & 0x80) ? low : (uint16_t)((high & 0x1F) << 8 | low); }
+
+/* ---- Ranked: GameSetup (ranked_setup.c) on the session, as GameBridge and
+ * Ranked.cpp drive it. The reports (report-game, report-leave, the result for GET_RANK) are R5's. */
+
+/* The owner's rule: no rated play on Brawl Online's servers. A server
+ * that is not theirs: a private IPv4 address (10/8, 172.16/12, 192.168/16, 127/8) or a host name not
+ * under brawlonline.net. */
+static int host_allowed(const char *h)
+{
+	static const char bo[] = "brawlonline.net";
+	uint32_t len = (uint32_t)strlen(h), i;
+	int name = 0;
+	if (!len)
+		return 0;
+	for (i = 0; i < len && !name; ++i)
+		name = (h[i] < '0' || h[i] > '9') && h[i] != '.';
+	if (!name) {
+		uint32_t q[4] = {0, 0, 0, 0}, k = 0, digits = 0;
+		for (i = 0; i < len; ++i) {
+			if (h[i] == '.') {
+				if (!digits || ++k > 3)
+					return 0;
+				digits = 0;
+			} else if (++digits > 3 || (q[k] = q[k] * 10 + (uint32_t)(h[i] - '0')) > 255) {
+				return 0;
+			}
+		}
+		if (k != 3 || !digits)
+			return 0;
+		return q[0] == 10 || q[0] == 127 || (q[0] == 172 && q[1] >= 16 && q[1] < 32) || (q[0] == 192 && q[1] == 168);
+	}
+	if (h[len - 1] == '.')
+		--len;
+	if (len < 15 || (len > 15 && h[len - 16] != '.'))
+		return 1;
+	for (i = 0; i < 15; ++i) {
+		char c = h[len - 15 + i];
+		if (c >= 'A' && c <= 'Z')
+			c = (char)(c + 32);
+		if (c != bo[i])
+			return 1;
+	}
+	return 0;
+}
+
+/* Ranked only with "ranked": true, an mm that is not Brawl Online's and an accounts server for the
+ * reports that is not theirs either: without reports a Wii's sets could be dodged by its opponents
+ * and by the Wii's player. */
+static int ranked_allowed(void)
+{
+	RrUrl u;
+	return g.a.ranked && host_allowed(g.a.server) && rr_url(g.a.accounts, &u) == 0 && host_allowed(u.host);
+}
+
+/* Chat: no chat on Brawl Online's mm until BO's owners agree. */
+static int private_server(void) { return host_allowed(g.a.server); }
+
+/* The peer's extra ("x"), read once each time it changed (GetPlayerExtra) */
+static void read_peer_extra(const BoSession *s)
+{
+	if (s->peer.x_seq == g.peer_x_seq)
+		return;
+	g.peer_x_seq = s->peer.x_seq;
+	rs_read_extra(s->peer.x, s->peer.x_len, &g.peer_x);
+}
+
+/* What GameSetup reads of the session (GetLobby, GetPlayerLock, GetPlayerExtra, GetLinkRoundTrip) */
+static void ranked_input(const BoSession *s, RsInput *in)
+{
+	BoLobby lb;
+	int port;
+	read_peer_extra(s);
+	bo_session_lobby(s, &lb);
+	memset(in, 0, sizeof(*in));
+	in->lobby.active = s->phase < BO_PH_ENDED;
+	in->lobby.connected = in->lobby.active && s->peer.seen && !s->peer_left;
+	in->lobby.in_match = s->phase >= BO_PH_BARRIER && s->phase <= BO_PH_RUNNING;
+	in->lobby.disconnected = s->disconnected;
+	in->lobby.setup_ready = lb.setup != 0;
+	in->lobby.game = lb.game;
+	for (port = 0; port < 2; ++port) {
+		const int own = port == s->local_slot;
+		const BoLock *l = own ? &s->lock : &s->peer.lock;
+		RsLock *o = &in->locks[port];
+		o->present = (uint8_t)(own || !(s->peer.left || s->peer_left));
+		o->ready = l->ready;
+		o->css = l->css;
+		o->kind = l->kind;
+		o->costume = l->costume;
+		o->game = l->game;
+	}
+	in->peer = g.peer_x_seq ? &g.peer_x : 0;
+	in->link_us = bo_session_link_us(s, &in->link_samples);
+	in->now_ms = ppw_time_ms();
+}
+
+BoStageDecision ppo_serve_decide(void *ctx, uint32_t game)
+{
+	BoStageDecision d = {0, 0, BO_NO_STAGE, 0};
+	RsInput in;
+	RsDecision r;
+	(void)ctx;
+	if (!g.ranked || !g.session)
+		return d;
+	ranked_input(g.session, &in);
+	r = rs_decide(&g.rs, &in, game);
+	d.applies = r.applies;
+	d.wait = r.wait;
+	d.stage = r.stage;
+	d.asl = r.asl;
+	return d;
+}
+
+/* Ranked::OnSessionStart's set part (RK:441-452): GameSetup with mm's starters and stages (the
+ * versus stages of them, as Matchmaking.cpp:1402-1426 reads them), in-game ports host 0, joiner 1. */
+static void ranked_begin(const MmResult *r)
+{
+	uint16_t starters[16], stages[MM_STAGES_MAX];
+	uint32_t ns = 0, n = 0, i;
+	const MmPlayer *p0 = port_player(r, 0), *p1 = port_player(r, 1);
+	char line[200];
+	for (i = 0; i < r->num_starters; ++i) {
+		if (bo_valid_stage_kind(r->starters[i]))
+			starters[ns++] = r->starters[i];
+	}
+	for (i = 0; i < r->num_stages; ++i) {
+		if (bo_valid_stage_kind(r->stages[i]))
+			stages[n++] = r->stages[i];
+	}
+	/* no MK stage clause: mm.c refuses rules with one */
+	rs_begin(&g.rs, r->is_host ? 0 : 1, starters, ns, stages, n, 0, ppw_random());
+	rs_set_names(&g.rs, p0 ? p0->display_name : "", p1 ? p1->display_name : "");
+	g.ranked = 1;
+	g.set_over = g.quality_noted = g.gone_noted = 0;
+	rr_set_start(r->match_id, p0 ? p0->uid : "", p1 ? p1->uid : "", r->is_host ? 0 : 1);
+	g.peer_x_seq = g.result_seq = 0;
+	g.extra_seq = g.rs.extra_seq; /* "{}": none, as a new session's */
+	g.step_log[0] = 0;
+	sprintf(line, "Ranked: set %s started (best of 3) as port %u; %u starters and %u stages from mm", r->match_id,
+		r->is_host ? 1 : 2, ns, n);
+	say(line);
+}
+
+/* A game of the set ended: Ranked::OnGameResult (RK:493-633), its report (ranked_report.c), and the
+ * game's spectate-end on the online connection (Spectate.cpp ReportEnd; no perf yet). */
+static void ranked_result(const BoSession *s, const BoGameResult *r)
+{
+	static const char *const methods[] = {"game", "quit", "runback", "desync"};
+	const MmResult *m = mm_result();
+	const uint32_t set_game = rs_set_game_of(&g.rs, r->game);
+	const int me = s->local_slot;
+	char line[200];
+	if (g.online > 0) {
+		OnlineGameEnd e;
+		int i;
+		memset(&e, 0, sizeof(e));
+		e.match_id = m->match_id;
+		/* the match index the game was played at: the session counted it on at its end */
+		bo_game_uid(m->match_id, r->game, s->session_seed, s->match_index - 1, s->setup_key, s->setup_key_len, e.game_uid);
+		e.end_method = methods[r->end & 3];
+		e.winner_port = (uint8_t)(r->winner < 2 ? r->winner + 1 : 0);
+		e.quitter_port = (uint8_t)(r->quitter < 2 ? r->quitter + 1 : 0);
+		e.set_game = (uint8_t)set_game;
+		e.player_count = 2;
+		for (i = 0; i < 2; ++i) {
+			const MmPlayer *p = port_player(m, i);
+			e.players[i].port = (uint8_t)(i + 1);
+			e.players[i].uid = p ? p->uid : "";
+		}
+		online_report_game_end(&e);
+	}
+	if (g.set_over)
+		return;
+	if (r->end == BO_END_DESYNC && r->cancelled) {
+		g.set_over = 1;
+		g.end_notice = BO_DESYNC_CANCEL_TEXT;
+		rr_desync_cancelled();
+		sprintf(line, "Ranked: set %s cancelled at game %u: its desync %u", m->match_id, r->game, BO_DESYNC_LIMIT);
+	} else if (r->end == BO_END_DESYNC) {
+		rs_on_game_restarting(&g.rs, r->game, r->stage, r->asl);
+		sprintf(line, "Ranked: game %u (set game %u) desynced: it starts again on stage %02x", r->game, set_game, r->stage);
+	} else {
+		rs_on_game_result(&g.rs, r->winner, r->stage);
+		g.set_over = rs_set_done(&g.rs);
+		rr_game(r, set_game, g.set_over);
+		sprintf(line, "Ranked: game %u (set game %u) on stage %02x %s (%u-%u)%s", r->game, set_game, r->stage,
+			r->winner == 0xFE ? "drawn" : r->winner == me ? "won" : "lost", g.rs.wins[me], g.rs.wins[me ^ 1],
+			!g.set_over ? "" : g.rs.wins[me] > g.rs.wins[me ^ 1] ? "; set over, won" : "; set over, lost");
+	}
+	say(line);
+}
+
+/* Every step of a Ranked session: the peer's extra, the games' results, a quality abort's notice
+ * (Ranked::OnQualityAbort, GB:2796-2808), and our extra into our state messages when it changed. */
+static void ranked_step(void)
+{
+	BoSession *s = g.session;
+	if (!g.ranked || !s)
+		return;
+	read_peer_extra(s);
+	if (s->result_seq != g.result_seq) {
+		g.result_seq = s->result_seq;
+		ranked_result(s, &s->result);
+	}
+	/* GB SyncSession (GB:2796-2814): the opponent gone, for a quality abort or otherwise (in the ping
+	 * check the set ends as declined instead: GET_MATCH_STATE) */
+	if (s->disconnected && !g.gone_noted) {
+		g.gone_noted = 1;
+		if (s->quality_aborted)
+			rr_quality_abort(s->quality_cause, bo_session_early(s));
+		else if (!rs_ping_check_pending(&g.rs))
+			rr_peer_gone(bo_session_early(s));
+	}
+	if (s->quality_aborted && !g.quality_noted) {
+		static const char *const causes[] = {"link", "self", "peer"};
+		char line[160];
+		g.quality_noted = 1;
+		if (!g.set_over) {
+			g.end_notice = BO_QUALITY_ABORT_TEXT;
+			sprintf(line, "Ranked: the set is aborted, its match quality is low (seen here: %s%s)", causes[s->quality_cause % 3],
+				bo_session_early(s) ? ", in its first seconds" : "");
+			say(line);
+		}
+	}
+	if (g.rs.extra_seq != g.extra_seq) {
+		g.extra_seq = g.rs.extra_seq;
+		bo_session_set_extra(s, g.rs.extra, g.rs.extra_len);
+	}
+}
+
+/* The online connection (online.c, R4): started once the network is up, under Ranked's rule or for
+ * chat; polled every frame on the menus and every ONLINE_MATCH_FRAMES in a match (its socket calls are
+ * synchronous on the Wii); a beat every frame (the game runs). */
+static void online_step(void)
+{
+	static const char *const names[] = {"off", "down, trying again", "connecting", "hello sent", "up", "refused for good"};
+	const BoSession *s = g.session;
+	const int in_match = s && s->phase >= BO_PH_BARRIER && s->phase <= BO_PH_RUNNING;
+	char line[240];
+	OnlineState st;
+	if (!g.online && g.net == 2 && g.account && (ranked_allowed() || g.chat)) {
+		OnlineConfig c;
+		memset(&c, 0, sizeof(c));
+		g.online = ppw_resolve(g.a.server, &c.server_host) == 0 ? 1 : -1;
+		if (g.online > 0) {
+			c.server_port = g.a.port ? g.a.port : 43113;
+			c.uid = g.a.uid;
+			c.play_key = g.a.play_key;
+			c.app_version = g.a.app_version[0] ? g.a.app_version : "0.1.0";
+			c.engine_version = "0.1.0";
+			c.netcode = g.a.netcode ? g.a.netcode : 2;
+			c.chat_key = g.chat ? g.env.chat->key_hex() : 0;
+			if (g.chat)
+				online_set_handler(g.env.chat->on_message); /* chat-* before anything else */
+			online_start(&c); /* a failed first try is tried again by itself */
+		}
+		sprintf(line, "online connection to mm at %s: %s", g.a.server, g.online > 0 ? "started" : "the server was not found");
+		say(line);
+	}
+	if (g.online <= 0)
+		return;
+	online_beat();
+	if (in_match && ++g.online_tick % ONLINE_MATCH_FRAMES)
+		return;
+	st = online_poll(g.ranked && !g.set_over && s && s->phase < BO_PH_ENDED);
+	if (st != g.online_last) {
+		if (g.chat && g.online_last == ONLINE_UP)
+			g.env.chat->connection_lost();
+		g.online_last = st;
+		sprintf(line, "online connection: %s%s%.120s", names[st], online_error()[0] && st != ONLINE_UP ? ": " : "",
+			st != ONLINE_UP ? online_error() : "");
+		say(line);
+	}
+}
+
+/* Chat's frame, every loop top: its deferred work while the connection is up,
+ * none of it public-key in a match; drawn on the online CSS (LOCAL.screen 2, or 4 in a set). */
+static void chat_frame(void)
+{
+	const BoSession *s = g.session;
+	const uint8_t screen = g.b.local && g.b.local_size > L_SCREEN ? g.b.local[L_SCREEN] : 0;
+	if (g.chat && g.online > 0)
+		g.env.chat->frame(online_state() == ONLINE_UP,
+				  screen == 5 || (s && s->phase >= BO_PH_BARRIER && s->phase <= BO_PH_RUNNING),
+				  screen == 2 || screen == 4);
+}
+
 /* ---- the search */
 
 static void enter(int sr, const char *why)
@@ -240,7 +572,7 @@ static int contains(const char *s, const char *part)
 	return 0;
 }
 
-/* mm refused the search (docs/AUTO_UPDATE_PLAN.md 2.8). An outdated build ("Close Dolphin and update to
+/* mm refused the search. An outdated build ("Close Dolphin and update to
  * 0.2.N", BO mm messages.rs update_to; mm says the same to every engine without its own feed) or a
  * netcode BO's side does not play ("<code> plays a newer version"): the line from the update check at
  * boot when it has one (a manual install, or a restart to check again), else ours. The player never
@@ -279,10 +611,16 @@ static void cleanup(const char *why)
 		mm_stop();
 	if (g.sr == SR_P2P || g.sr == SR_RELEASE)
 		p2p_stop(1); /* "LEFT": we gave the match up (MM's gave-up note on the other side) */
+	/* Ranked::OnCleanup: a set not over is left; a Ranked match found but not started, left before
+	 * its stage select */
+	rr_cleanup(g.have_match && mm_result()->mode == MODE_RANKED ? mm_result()->match_id : 0);
 	if (g.session && g.env.stop)
 		g.env.stop(g.env.ctx, g.session);
 	g.session = 0;
 	g.have_match = 0;
+	if (g.ranked)
+		rs_end(&g.rs); /* (the end notice stays: the CSS shows it next, GB:1581-1590) */
+	g.ranked = 0;
 	g.error[0] = 0;
 	g.sr = SR_IDLE;
 }
@@ -306,13 +644,18 @@ static void start_mm(void)
 	u.play_key = g.a.play_key;
 	u.connect_code = g.a.connect_code;
 	u.display_name = g.a.display_name;
+	if (g.avoid) {
+		c.avoid_uid = g.avoid_uid;
+		c.after = g.after;
+	}
 	g.last_mm = MM_IDLE;
 	if (mm_start(&c, &u, g.mode, g.mode == MODE_DIRECT ? g.target : "") != 0) {
 		fail(mm_error()[0] ? mm_error() : "The search did not start.");
 		return;
 	}
-	sprintf(line, "%s for %s, from port %u", g.mode == MODE_DIRECT ? "Direct" : "Unranked",
-		g.mode == MODE_DIRECT ? g.target : "anyone", mm_result()->local_port);
+	sprintf(line, "%s for %s%s, from port %u", g.mode == MODE_DIRECT ? "Direct" : g.mode == MODE_RANKED ? "Ranked" : "Unranked",
+		g.mode == MODE_DIRECT ? g.target : "anyone", g.avoid ? " (not the last opponent: its ping check ended the set)" : "",
+		mm_result()->local_port);
 	enter(SR_MM, line);
 }
 
@@ -394,8 +737,15 @@ static void search_step(void)
 			break;
 		}
 		why[0] = 0;
+		if (g.mode == MODE_RANKED)
+			ranked_begin(mm_result()); /* before the session: its game 1 needs it (RK:384-386) */
 		g.session = g.env.start ? g.env.start(g.env.ctx, mm_result(), host, port, why) : 0;
 		if (!g.session) {
+			if (g.ranked) {
+				rs_end(&g.rs);
+				rr_set_start_failed();
+			}
+			g.ranked = 0;
 			/* GB MatchStateResponse: connected, but the session did not start */
 			sprintf(line, "Could not start the game: %s", why[0] ? why : "no session");
 			fail(line);
@@ -492,8 +842,17 @@ static void find_opponent(const uint8_t *in)
 		g.suggestions, g.unsupported);
 	say(line);
 	g.last_ms = -1;
-	if (g.mode != MODE_DIRECT && g.mode != MODE_UNRANKED)
+	/* Ranked::OnSearch; GB FindOpponent 968-974: the search the game starts itself after a set
+	 * ended in its ping check keeps away from that opponent */
+	g.end_notice = 0;
+	rr_search();
+	g.avoid = g.mode == MODE_RANKED && g.requeue_at && ppw_time_ms() - g.requeue_at < REQUEUE_MS;
+	g.requeue_at = 0;
+	if (g.mode > MODE_DIRECT || (g.mode == MODE_RANKED && !ranked_allowed()))
 		fail("Peak+ on the Wii plays Direct and Unranked only, for now.");
+	else if (g.mode == MODE_RANKED && g.b.local_size > L_LOCK_PAD && g.b.local[L_LOCK_PAD] >= 4 && g.b.local[L_LOCK_PAD] < 8)
+		/* a Wii Remote's match does not sync with Brawl Online's (README "Wii Remotes") */
+		fail("Ranked from a Wii is played with a GameCube controller only.");
 	else if (!g.account)
 		fail("No account in /Project+/ppw_net.json (server, uid, playKey).");
 	else if (g.mode == MODE_DIRECT && !g.target[0])
@@ -572,25 +931,122 @@ static void service(void)
 			log_match_state(seq, "FIND_OPPONENT", match_state(p));
 			respond(seq, CMD_GET_MATCH_STATE, STATUS_OK, p); /* answered with a match state */
 			break;
-		case CMD_GET_MATCH_STATE:
+		case CMD_GET_MATCH_STATE: {
+			int ms;
+			if (g.ranked && g.sr == SR_SESSION && g.session) {
+				/* GB:1525-1548: the set ended in its ping check (declined, or the peer left before it
+				 * was decided): the connection closes, IDLE with the line and percent 1 (PPOnline
+				 * searches again by itself), and that search keeps away from this opponent */
+				const char *end = rs_take_ping_check_end(&g.rs, g.session->disconnected, ppw_time_ms());
+				if (end) {
+					const MmPlayer *peer = port_player(mm_result(), g.session->local_slot ^ 1);
+					char text[RS_TEXT_MAX];
+					copy(text, sizeof(text), end);
+					sprintf(line, "Ranked: the set ended in its ping check: %s; searching again", text);
+					say(line);
+					copy(g.avoid_uid, sizeof(g.avoid_uid), peer ? peer->uid : "");
+					copy(g.after, sizeof(g.after), mm_result()->match_id);
+					g.requeue_at = ppw_time_ms() | 1;
+					rr_ping_declined();
+					cleanup("the ping check ended the set");
+					match_state(p);
+					p[0] = MS_IDLE;
+					p[MS_PERCENT] = 1;
+					put_text(p + MS_ERROR_TEXT, text, ERROR_LEN);
+					log_match_state(seq, "GET_MATCH_STATE", MS_IDLE);
+					respond(seq, cmd, STATUS_OK, p);
+					break;
+				}
+				/* GB:1558-1564: the set decided (or cancelled), the game back on the CSS: close */
+				if (g.set_over) {
+					say("Ranked: the set is over; closing the connection");
+					cleanup("the ranked set is over");
+				}
+			}
 			/* GB: the session over (the peer left or went silent): clean up, read as IDLE */
 			if (g.sr == SR_SESSION && g.session && g.session->phase >= BO_PH_ENDED) {
 				sprintf(line, "the session is over (%s): cleaning up", g.session->error[0] ? g.session->error : "-");
 				say(line);
 				cleanup("the session ended");
 			}
-			log_match_state(seq, "GET_MATCH_STATE", match_state(p));
+			ms = match_state(p);
+			if (ms == MS_IDLE && g.end_notice) {
+				/* GB:1581-1590: a quality abort's or a cancelled set's line, once, as an error */
+				ms = p[0] = MS_ERROR;
+				put_text(p + MS_ERROR_TEXT, g.end_notice, ERROR_LEN);
+				copy(g.error, sizeof(g.error), g.end_notice);
+				g.end_notice = 0;
+			}
+			log_match_state(seq, "GET_MATCH_STATE", ms);
 			respond(seq, cmd, STATUS_OK, p);
 			break;
+		}
 		case CMD_CLEANUP_CONNECTION:
 			sprintf(line, "request %u CLEANUP_CONNECTION (no answer)", seq);
+			if (g.chat)
+				g.env.chat->leave_match(); /* the match's chat ends with the online CSS (GB 1594-1597) */
 			say(line);
 			cleanup("CLEANUP_CONNECTION");
 			g.last_ms = -1;
 			break;
-		case CMD_GP_COMPLETE_STEP:
-			if (first_time(cmd)) {
-				sprintf(line, "request %u GP_COMPLETE_STEP (no answer, as GameBridge; logged once)", seq);
+		case CMD_GP_COMPLETE_STEP: {
+			/* GB:1746-1760: {kind, asl, aslHigh}; no answer */
+			const uint16_t asl = asl_word(in[1], in[2]);
+			int ok = 0;
+			if (g.ranked && g.session) {
+				RsInput ri;
+				ranked_input(g.session, &ri);
+				ok = rs_act(&g.rs, &ri, in[0], asl);
+			}
+			sprintf(line, "request %u GP_COMPLETE_STEP stage 0x%02x asl %04x%s", seq, in[0], asl, ok ? "" : " (refused)");
+			say(line);
+			break;
+		}
+		case CMD_GP_FETCH_STEP: {
+			/* GB GameStepResponse (1053-1130); no set: all zero (inactive) */
+			if (g.ranked && g.session) {
+				RsInput ri;
+				RsView v;
+				char key[120];
+				ranked_input(g.session, &ri);
+				rs_current(&g.rs, &ri, &v);
+				/* GB:1058-1061: the opponent's name or the stage select is shown: leaving is rated */
+				if (v.active && (v.to_sss || v.type == RS_STEP_CHAR))
+					rr_stage_select();
+				if (v.play_at_ping) {
+					bo_session_quality_ignore_ping(g.session, 1);
+					say("Ranked: both play at a high round trip: the match quality no longer counts it");
+				}
+				rs_write_step(&g.rs, &v, ri.locks, p);
+				/* logged when the step changes (its line counts the seconds down) */
+				sprintf(key, "active=%u type=%u turn=%u count=%u sss=%u lock=%u time_up=%u stages=%u ping=%u/%u/%u", v.active,
+					v.type, v.my_turn, v.count, v.to_sss, v.may_lock, v.time_up, v.n_selectable, v.ping_ms, v.my_answer,
+					v.peer_answer);
+				if (strcmp(key, g.step_log)) {
+					copy(g.step_log, sizeof(g.step_log), key);
+					sprintf(line, "request %u GP_FETCH_STEP %s text '%.100s'", seq, key, v.text);
+					say(line);
+				}
+			}
+			respond(seq, cmd, STATUS_OK, p);
+			/* GB:1607-1615: an opponent whose step ran out long ago without their game completing it
+			 * is gone: the connection closes, the set ends as if they had left */
+			if (g.ranked && rs_opponent_stalled(&g.rs)) {
+				say("Ranked: the opponent stopped answering the game setup; cleaning up");
+				rr_peer_gone(bo_session_early(g.session));
+				cleanup("the opponent stalled");
+			}
+			break;
+		}
+		case CMD_GET_RANK:
+			/* RankInfo (GB RankResponse): state 0 (PPOnline shows no rating) until a set's result
+			 * gave the rating (ranked_report.c) */
+			rr_rank(p);
+			respond(seq, cmd, STATUS_OK, p);
+			if (first_time(cmd) || p[0] != g.rank_last) {
+				g.rank_last = p[0];
+				sprintf(line, "request %u GET_RANK -> state %u, hasChange %u, rating bits %08x, sets %u, change bits %08x", seq,
+					p[0], p[1], rd32(p + 4), rd32(p + 8), rd32(p + 12));
 				say(line);
 			}
 			break;
@@ -614,22 +1070,6 @@ static void service(void)
 }
 
 /* ---- LOCAL and SESSION (GB SyncSession) */
-
-/* The session's players by in-game port: a 1v1's host is P1 (GB 2768-2776). */
-static const MmPlayer *port_player(const MmResult *r, int port)
-{
-	int i;
-	for (i = 0; i < r->player_count; ++i) {
-		const int host = (r->players[i].is_local != 0) == (r->is_host != 0);
-		if (host == (port == 0))
-			return &r->players[i];
-	}
-	return 0;
-}
-
-/* AslWord (GameplaySession.h 366): the low byte, and above it the buttons of the high byte unless
- * the low byte is a secret stage's (0x80) */
-static uint16_t asl_word(uint8_t low, uint8_t high) { return (low & 0x80) ? low : (uint16_t)((high & 0x1F) << 8 | low); }
 
 /* GB SyncSession's lock-in (2621-2671): what the game's CSS wrote into LOCAL (only the character
  * select writes it), into the session every step; the session plays our player from the
@@ -776,6 +1216,19 @@ static void sync(void)
 			if (g.b.version >= 9 && size > S_SPECIAL + SPX_STAMINA_TYPE)
 				o[S_SPECIAL + SPX_STAMINA_TYPE] = 1;
 		}
+		/* PutRestore (GB:2279-2294): the next game plays a desynced one again from the frame both
+		 * agreed on (values in Restore's ranges, checked as they came, bo_control.c) */
+		if (st && st->restore.valid && size >= SESSION_V6) {
+			o[S_RESTORE] = 1;
+			for (i = 0; i < PLAYERS; ++i) {
+				uint8_t *pl = o + S_PLAYERS + i * SP_SIZE;
+				if (!pl[SP_PRESENT])
+					continue;
+				pl[SP_RESTORE_STOCKS] = st->restore.stocks[i];
+				wr32(pl + SP_RESTORE_DAMAGE, st->restore.damage[i]);
+			}
+			wr32(o + S_RESTORE_FRAMES, st->restore.frames_left);
+		}
 		/* v10: anyone picks (Direct): the flag, and the match's stages as the starters */
 		if (s->cfg.anyone_picks && g.b.version >= 10 && size >= S_STAGES + 0x20) {
 			uint32_t k;
@@ -810,6 +1263,7 @@ void ppo_serve_init(const PpoBlock *block, const PpoAccount *account, const PpoE
 	g.env = *env;
 	g.last_ms = -1;
 	g.account = g.a.server[0] && g.a.uid[0] && g.a.play_key[0];
+	g.chat = g.env.chat && g.account && private_server();
 	if (g.account)
 		g.net = ppw_net_init() == 0 ? 1 : -1;
 	sprintf(line, "PPOM v%u: LOCAL %u bytes, SESSION %u bytes. Online as \"%s\" (code \"%s\"); %s", g.b.version,
@@ -819,10 +1273,28 @@ void ppo_serve_init(const PpoBlock *block, const PpoAccount *account, const PpoE
 			     : "the network did not start");
 	say(line);
 	if (g.account) {
-		sprintf(line, "mm at %s:%u, app version %s, netcode %u", g.a.server, g.a.port ? g.a.port : 43113,
-			g.a.app_version[0] ? g.a.app_version : "0.1.0", g.a.netcode ? g.a.netcode : 2);
+		sprintf(line, "mm at %s:%u, app version %s, netcode %u; Ranked %s", g.a.server, g.a.port ? g.a.port : 43113,
+			g.a.app_version[0] ? g.a.app_version : "0.1.0", g.a.netcode ? g.a.netcode : 2,
+			ranked_allowed() ? "on (with the online connection to mm and reports to the accounts server)"
+			: !g.a.ranked ? "off (\"ranked\": true not set)"
+			: !g.a.accounts[0] ? "off (no \"accounts\" server for the reports)"
+					   : "off: never on Brawl Online's servers (mm and accounts)");
 		say(line);
+		sprintf(line, "chat %s", g.chat ? "on (match groups through the online connection to mm)"
+			: g.env.chat ? "off: never on Brawl Online's servers" : "off");
+		say(line);
+		if (ranked_allowed()) {
+			RrUrl u;
+			rr_url(g.a.accounts, &u);
+			rr_start(&u, g.a.uid, g.a.play_key);
+		}
 	}
+}
+
+static void rr_log(void *ctx, const char *line)
+{
+	(void)ctx;
+	say(line);
 }
 
 void ppo_serve_step(void)
@@ -830,7 +1302,12 @@ void ppo_serve_step(void)
 	if (!g.b.mailbox)
 		return;
 	search_step();
+	online_step();
+	chat_frame();
+	rr_frame(rr_log, 0);
+	ranked_step();
 	service();
+	ranked_step(); /* our extra after a step or an act, in this frame's state */
 	sync();
 }
 

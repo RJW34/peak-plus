@@ -21,7 +21,7 @@ CFLAGS="-target powerpc-gekko-ibm-kuribo-eabi -nostdlib -nodefaultlibs -fno-addr
 for f in rel s1; do
   "$LLVM/clang" $CFLAGS "source/$f.cpp" -o "build/$f.o"
 done
-# The updater's slot files and SHA-256 (docs/AUTO_UPDATE_PLAN.md 2.6): plain C with no libc, shared with
+# The updater's slot files and SHA-256: plain C with no libc, shared with
 # the main module and the PC tests.
 "$LLVM/clang" $CFLAGS -x c -std=c99 ../online/update_slots.c -o build/update_slots.o
 "$LLVM/clang" $CFLAGS -x c -std=c99 ../online/crypto/sha256.c -o build/sha256.o

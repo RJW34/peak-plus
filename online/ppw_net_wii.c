@@ -67,6 +67,9 @@ typedef struct OSThread OSThread;
 int OSCreateThread(OSThread *thread, void *(*func)(void *), void *arg, void *stack_top, uint32_t stack_size,
                    int32_t priority, uint16_t attr);
 int32_t OSResumeThread(OSThread *thread);
+void OSInitMutex(void *mutex);
+void OSLockMutex(void *mutex);
+void OSUnlockMutex(void *mutex);
 uint32_t OSGetTick(void);
 void OSReport(const char *fmt, ...);
 
@@ -83,7 +86,7 @@ static uint8_t *arena; /* from the game's Network heap (setup()), as PPS1 takes 
 static int arena_ready;
 
 static volatile int net_state; /* 0 starting / not started, 1 up, -1 failed */
-static int sock = -1;
+static int sock = -1, sock2 = -1;
 static uint16_t sock_port;
 static uint32_t rng = 0x9E3779B9u;
 static uint32_t last_tick, ms_now, tick_rem;
@@ -165,9 +168,47 @@ void ppw_log(const char *text)
 	OSReport("[ppw] %s\n", text);
 }
 
+/* The entropy pool (ppw_seed): time base readings, each rotated into the word it lands on, so earlier
+ * readings stay in. Fed at every ppw_time_ms (the game thread asks it at many points of every frame,
+ * whose times jitter with the game's work and IOS's replies), every datagram received and every
+ * asynchronous IOS reply. The low bits of a 60.75 MHz counter at those moments are not visible to
+ * anyone on the network. Written without a lock (also from IOS's reply callbacks): a lost or torn
+ * update only loses that reading. */
+static uint32_t pool[32], pool_n;
+
+static void stir(uint32_t v)
+{
+	uint32_t i = pool_n++ & 31;
+	pool[i] = (pool[i] << 7 | pool[i] >> 25) ^ v ^ OSGetTick();
+}
+
+void ppw_seed(uint8_t *out, uint32_t n)
+{
+	uint32_t i;
+	stir(n);
+	for (i = 0; i < n; ++i)
+		out[i] = (uint8_t)(pool[(i >> 2) & 31] >> ((i & 3) * 8)); /* past 128 bytes the pool repeats */
+}
+
+/* The time base: ticks since 2000-01-01 in the console's local time (set at boot from the RTC).
+ * Seconds = ticks / 60,750,000, done as (ticks >> 25) * 2^25 / 60,750,000 with a 32x32 multiply's high
+ * word (no 64-bit division on the Wii's libc): to the second for a century. */
+uint32_t ppw_unix_time(void)
+{
+	uint32_t hi, lo, hi2;
+	do {
+		__asm__ volatile("mftbu %0" : "=r"(hi));
+		__asm__ volatile("mftb %0" : "=r"(lo));
+		__asm__ volatile("mftbu %0" : "=r"(hi2));
+	} while (hi != hi2);
+	/* 2^57 / 60,750,000 = 2,372,227,905.6 */
+	return (uint32_t)(((uint64_t)(hi << 7 | lo >> 25) * 2372227906u) >> 32) + 946684800u;
+}
+
 uint32_t ppw_time_ms(void)
 {
 	uint32_t t = OSGetTick(), d;
+	stir(t);
 	if (!last_tick)
 		last_tick = t;
 	d = t - last_tick + tick_rem;
@@ -236,7 +277,56 @@ void ppw_free(void *p)
 	}
 }
 
-static uint8_t start_thread[0x400] __attribute__((aligned(32))); /* OSThread is 0x318 bytes */
+/* The Ranked reports' worker (ppw_net.h), on the network start's 16 KB stack, which no thread used
+ * since the start became a step per frame: priority 30 (0 is the highest, 31 the lowest), so it runs
+ * only while every thread of the game waits (a frame's idle time) and never holds a frame. Its clock is
+ * its own: ppw_time_ms keeps the game thread's. */
+static uint8_t worker_thread[0x400] __attribute__((aligned(32))); /* OSThread is 0x318 bytes */
+static uint32_t worker_mutex[8] __attribute__((aligned(32)));    /* OSMutex is 0x18 bytes */
+static volatile int worker_up;
+static void (*worker_step)(uint32_t now_ms);
+
+static void *worker_main(void *arg)
+{
+	uint32_t last = OSGetTick(), ms = 0, rem = 0;
+	(void)arg;
+	for (;;) {
+		uint32_t t = OSGetTick(), d = t - last + rem;
+		last = t;
+		ms += d / TICKS_PER_MS;
+		rem = d % TICKS_PER_MS;
+		worker_step(ms);
+		OSSleepTicks((int64_t)(4 * TICKS_PER_MS));
+	}
+	return 0;
+}
+
+int ppw_worker_start(void (*step)(uint32_t now_ms))
+{
+	if (worker_up || !setup())
+		return -1;
+	OSInitMutex(worker_mutex);
+	worker_step = step;
+	if (!OSCreateThread((OSThread *)worker_thread, worker_main, 0, start_stack + STACK_SIZE, STACK_SIZE, 30, 1))
+		return -1;
+	worker_up = 1;
+	OSResumeThread((OSThread *)worker_thread);
+	return 0;
+}
+
+void ppw_lock(void)
+{
+	if (worker_up)
+		OSLockMutex(worker_mutex);
+}
+
+void ppw_unlock(void)
+{
+	if (worker_up)
+		OSUnlockMutex(worker_mutex);
+}
+
+int ppw_net_fd(void) { return net_state == 1 ? top_fd : -1; }
 
 /* What the start-up returned, for the SD log (OSReport shows nowhere on a real Wii). */
 static volatile int so_init_rc, so_start_rc, so_waited_ms;
@@ -545,12 +635,10 @@ static void so_close(int s)
 	IOS_Ioctl(top_fd, IOCTL_SO_CLOSE, p, 4, 0, 0);
 }
 
-int ppw_sock_open(uint16_t port)
+static int open_on(uint16_t port, uint16_t *bound)
 {
 	int tries;
 
-	if (sock >= 0)
-		return (port == 0 || port == sock_port) ? 0 : -1;
 	if (net_state != 1 || top_fd < 0)
 		return -1;
 	for (tries = 0; tries < 15; ++tries) {
@@ -559,9 +647,8 @@ int ppw_sock_open(uint16_t port)
 		if (s < 0)
 			return -1;
 		if (so_bind(s, p) >= 0) {
-			sock = s;
-			sock_port = p;
-			return 0;
+			*bound = p;
+			return s;
 		}
 		so_close(s);
 		if (port)
@@ -570,10 +657,33 @@ int ppw_sock_open(uint16_t port)
 	return -1;
 }
 
+int ppw_sock_open(uint16_t port)
+{
+	if (sock >= 0)
+		return (port == 0 || port == sock_port) ? 0 : -1;
+	sock = open_on(port, &sock_port);
+	return sock < 0 ? -1 : 0;
+}
+
+int ppw_sock2_open(void)
+{
+	uint16_t unused;
+	if (sock2 < 0)
+		sock2 = open_on(0, &unused);
+	return sock2 < 0 ? -1 : 0;
+}
+
+void ppw_sock2_close(void)
+{
+	if (sock2 >= 0)
+		so_close(sock2);
+	sock2 = -1;
+}
+
 int ppw_sock_is_open(void) { return sock >= 0; }
 uint16_t ppw_sock_port(void) { return sock_port; }
 
-int ppw_sock_sendv(uint32_t host, uint16_t port, const PpwSlice *slices, int count)
+static int sendv_on(int sock, uint32_t host, uint16_t port, const PpwSlice *slices, int count)
 {
 	static uint8_t buf[1504] __attribute__((aligned(32)));
 	static uint32_t p[16] __attribute__((aligned(32))); /* {socket, flags, has_destaddr, addr[28]} */
@@ -618,7 +728,7 @@ int ppw_sock_sendv(uint32_t host, uint16_t port, const PpwSlice *slices, int cou
 	return r;
 }
 
-int ppw_sock_recv(uint32_t *host, uint16_t *port, void *buf, uint32_t cap)
+static int recv_on(int sock, uint32_t *host, uint16_t *port, void *buf, uint32_t cap)
 {
 	static uint8_t data[1504] __attribute__((aligned(32)));
 	static uint32_t p[8] __attribute__((aligned(32)));    /* {socket, flags} */
@@ -656,11 +766,17 @@ int ppw_sock_recv(uint32_t *host, uint16_t *port, void *buf, uint32_t cap)
 		return 0; /* nothing waiting (or an error: ENet's timeouts deal with a dead socket) */
 	cache_drop(data, (uint32_t)r);
 	cache_drop(from, sizeof(from));
+	stir(from[0].addr ^ (uint32_t)from[0].port << 16 ^ (uint32_t)r);
 	memcpy(buf, data, (uint32_t)r);
 	*host = from[0].addr;
 	*port = from[0].port;
 	return r;
 }
+
+int ppw_sock_sendv(uint32_t host, uint16_t port, const PpwSlice *slices, int count) { return sendv_on(sock, host, port, slices, count); }
+int ppw_sock_recv(uint32_t *host, uint16_t *port, void *buf, uint32_t cap) { return recv_on(sock, host, port, buf, cap); }
+int ppw_sock2_sendv(uint32_t host, uint16_t port, const PpwSlice *slices, int count) { return sendv_on(sock2, host, port, slices, count); }
+int ppw_sock2_recv(uint32_t *host, uint16_t *port, void *buf, uint32_t cap) { return recv_on(sock2, host, port, buf, cap); }
 
 int ppw_sock_wait(uint32_t timeout_ms)
 {
@@ -688,7 +804,7 @@ void ppw_sock_close(void)
 }
 
 /* In a match: the same requests, sent to IOS asynchronously so a slow reply never holds a frame
- * (stage S1, docs/MATCH_PLAN.md). Each slot is one request with its own buffers, every one in
+ * (stage S1). Each slot is one request with its own buffers, every one in
  * 32-byte cache lines of its own; the flags the IPC callback sets are kept apart from them, since
  * dropping a buffer from the cache would drop a flag sharing its line. recvfrom stays non-blocking:
  * a blocking request left waiting in IOS might stall the sends queued behind it. IOS_IoctlvAsync
@@ -711,6 +827,7 @@ static int fast_cb(int res, void *arg)
 {
 	fast_res[(int)(intptr_t)arg] = res;
 	fast_busy[(int)(intptr_t)arg] = 0;
+	stir((uint32_t)res);
 	return 0;
 }
 

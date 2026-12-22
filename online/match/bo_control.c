@@ -132,7 +132,7 @@ static void lock_json(JsonOut *o, const BoLock *l)
 	ch(o, '}');
 }
 
-/* SetupJson (without "px" and "rs") */
+/* SetupJson (without "px") */
 static void setup_json(JsonOut *o, const BoMatchSetup *st)
 {
 	int first = 1, short_form = 1, port, any = 0;
@@ -169,6 +169,30 @@ static void setup_json(JsonOut *o, const BoMatchSetup *st)
 		ch(o, ']');
 	}
 	ch(o, ']');
+	if (st->restore.valid) {
+		/* the agreed frame, its checksum, per port the stocks and the damage (the float's bits),
+		 * and the timer */
+		const BoRestore *r = &st->restore;
+		uint8_t d[16];
+		uint32_t s4[4];
+		int f2 = 1;
+		for (port = 0; port < 4; ++port) {
+			s4[port] = r->stocks[port];
+			d[4 * port] = (uint8_t)(r->damage[port] >> 24);
+			d[4 * port + 1] = (uint8_t)(r->damage[port] >> 16);
+			d[4 * port + 2] = (uint8_t)(r->damage[port] >> 8);
+			d[4 * port + 3] = (uint8_t)r->damage[port];
+		}
+		key(o, "rs", &first);
+		ch(o, '{');
+		knum(o, "c", r->checksum, &f2);
+		khex(o, "d", d, 16, &f2);
+		knum(o, "f", r->frame, &f2);
+		key(o, "s", &f2);
+		nums(o, s4, 4);
+		knum(o, "t", r->frames_left, &f2);
+		ch(o, '}');
+	}
 	knum(o, "stage", st->stage, &first);
 	if (st->teams && st->team_colors)
 		kbool(o, "teamColors", 1, &first);
@@ -210,6 +234,24 @@ uint32_t bo_write_state(const BoState *st, char *out, uint32_t cap)
 		knum(&o, "cd_ahead", st->cd_ahead, &first);
 	if (st->at_s && st->cdl)
 		knum(&o, "cdl", 1, &first);
+	if (st->dsr) {
+		int f2 = 1;
+		uint32_t i;
+		key(&o, "dsr", &first);
+		ch(&o, '{');
+		key(&o, "crc", &f2);
+		ch(&o, '"');
+		for (i = 0; i < st->dsr_n; ++i) {
+			static const char hex[] = "0123456789abcdef";
+			int sh;
+			for (sh = 28; sh >= 0; sh -= 4)
+				ch(&o, hex[(st->dsr_crcs[i] >> sh) & 15]);
+		}
+		ch(&o, '"');
+		knum(&o, "from", st->dsr_from, &f2);
+		knum(&o, "m", st->dsr_match, &f2);
+		ch(&o, '}');
+	}
 	kstr(&o, "game", st->game_id, &first);
 	knum(&o, "gb", 1, &first);
 	kbool(&o, "go", st->go, &first);
@@ -290,6 +332,10 @@ uint32_t bo_write_state(const BoState *st, char *out, uint32_t cap)
 	}
 	knum(&o, "v", 1, &first);
 	knum(&o, "winner", st->winner, &first);
+	if (st->extra_len) {
+		key(&o, "x", &first);
+		jo_raw(&o, st->extra);
+	}
 	ch(&o, '}');
 	return done(&o);
 }
@@ -605,8 +651,35 @@ static void read_lock(JsonSpan o, BoLock *l)
 	}
 }
 
-/* SetupFromJson; a setup with "rs" (a restarted desynced game) or "px" (special-mode picks) is
- * refused: the Wii plays neither, and neither comes in Direct or Unranked (see bo_control.h). */
+/* RestoreFromJson: every value in the range the game can play, else -1 (the setup is refused) */
+static int read_restore(JsonSpan o, BoRestore *r)
+{
+	JsonSpan v, item;
+	const char *it, *end;
+	uint8_t d[16];
+	uint32_t n, port;
+	if (*o.p != '{' || uint_max(o, "f", 0x7FFFFFFF, &r->frame) || uint_max(o, "c", 0xFFFFFFFF, &r->checksum) ||
+	    uint_max(o, "t", BO_RESTORE_FRAMES_MAX, &r->frames_left) || get(o, "s", &v) || array_start(v, &it, &end) ||
+	    hex_field(o, "d", 16, d))
+		return -1;
+	for (port = 0; port < 4; ++port) {
+		const uint32_t bits = (uint32_t)d[4 * port] << 24 | (uint32_t)d[4 * port + 1] << 16 |
+				      (uint32_t)d[4 * port + 2] << 8 | d[4 * port + 3];
+		/* d >= 0.0f && d <= 999.0f: -0 too, no NaN */
+		if (next_item(&it, end, &item) || json_u32(item, &n) || n > BO_RESTORE_STOCKS_MAX ||
+		    (bits > BO_RESTORE_DAMAGE_MAX && bits != 0x80000000u))
+			return -1;
+		r->stocks[port] = (uint8_t)n;
+		r->damage[port] = bits;
+	}
+	if (next_item(&it, end, &item) != 1)
+		return -1;
+	r->valid = 1;
+	return 0;
+}
+
+/* SetupFromJson; a setup with "px" (special-mode picks) is refused: the Wii plays none, and none
+ * comes in Direct, Unranked or Ranked (see bo_control.h). */
 static int read_setup(JsonSpan o, BoMatchSetup *st)
 {
 	JsonSpan players, p, v;
@@ -620,7 +693,8 @@ static int read_setup(JsonSpan o, BoMatchSetup *st)
 	st->stage = (uint16_t)num_def(o, "stage", 0xFFFF, BO_NO_STAGE);
 	st->asl = asl_word((uint8_t)num_def(o, "asl", 0xFF, 0), (uint8_t)num_def(o, "aslh", 0xFF, 0));
 	if (st->game == 0 || !valid_stage_kind(st->stage) || get(o, "players", &players) ||
-	    array_start(players, &it, &end) || !get(o, "rs", &v) || !get(o, "px", &v))
+	    array_start(players, &it, &end) || !get(o, "px", &v) ||
+	    (!get(o, "rs", &v) && read_restore(v, &st->restore)))
 		return -1;
 	st->teams = !get(o, "teams", &v) && !json_bool(v, &b) && b;
 	st->team_colors = st->teams && !get(o, "teamColors", &v) && !json_bool(v, &b) && b;
@@ -899,6 +973,28 @@ int bo_read_control(const char *text, uint32_t len, BoControlIn *in)
 		in->has |= BO_HAS_PORTS;
 	if (!get(o, "sync", &v) && v.p[0] == '{' && !read_sync(v, &in->sync))
 		in->has |= BO_HAS_SYNC;
+	/* another module's state (GameSetup's strikes): only a small object is kept (its text: what
+	 * picojson writes is what it serializes back to, the size upstream caps) */
+	if (!get(o, "x", &v) && v.p[0] == '{' && v.n <= BO_EXTRA_MAX) {
+		in->x = v.p;
+		in->x_len = v.n;
+		in->has |= BO_HAS_X;
+	}
+	/* the checksums after a desync: at most BO_RECOVERY_WINDOW, 8 hex digits each */
+	if (!get(o, "dsr", &v) && v.p[0] == '{') {
+		JsonSpan c = {0, 0};
+		uint32_t i;
+		int ok = !uint_max(v, "m", 0xFFFFFFFF, &in->dsr_m) && !uint_max(v, "from", 0x7FFFFFFF, &in->dsr_from) &&
+			 !get(v, "crc", &c) && c.n >= 2 && c.p[0] == '"' && c.p[c.n - 1] == '"' && (c.n - 2) % 8 == 0 &&
+			 (c.n - 2) / 8 <= BO_RECOVERY_WINDOW;
+		for (i = 1; ok && i + 1 < c.n; ++i)
+			ok = hexval(c.p[i]) >= 0;
+		if (ok) {
+			in->dsr_hex = c.p + 1;
+			in->dsr_n = (c.n - 2) / 8;
+			in->has |= BO_HAS_DSR;
+		}
+	}
 	if (!get(o, "tasks", &v)) {
 		int lists = check_tasks(v);
 		if (lists >= 0) {

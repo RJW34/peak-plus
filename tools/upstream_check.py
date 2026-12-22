@@ -35,7 +35,7 @@ FOLLOWED = [
     "dolphin/Source/Core/Core/HLE/HLE_Misc.cpp",
 ]
 HLE = "dolphin/Source/Core/Core/HLE/HLE.cpp"
-# Conflicts already known and documented (docs/S1_TEST.md): PPS1 can't run in Brawl Online's Dolphin.
+# Conflicts already known and documented: PPS1 can't run in Brawl Online's Dolphin.
 KNOWN = {0x800171B4}
 
 

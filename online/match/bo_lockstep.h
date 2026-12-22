@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 RJW34
  *
- * bo_lockstep.h: the Wii's side of GekkoNet in a running 1v1 (docs/S4_DESIGN.md): it speaks the
+ * bo_lockstep.h: the Wii's side of GekkoNet in a running 1v1: it speaks the
  * messages of Brawl Online's GekkoLib (dolphin/Source/Core/Core/Brawlback/include/gekkonet,
  * backend.cpp and game_session.cpp, written BK and GSN below) to one remote, but never predicts and
  * never rolls back: a frame runs only once the remote's input for it is here, as GekkoNet runs

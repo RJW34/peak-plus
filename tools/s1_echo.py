@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RJW34
-"""The PC side of the S1 test (docs/MATCH_PLAN.md): sends every datagram straight back.
+"""The PC side of the S1 test: sends every datagram straight back.
 
 The Wii's PPWNET module, with "echo": "<this PC's address>:<port>" in ppw_net.json, sends one small
 datagram each frame (menus and matches) and times the echoes; its numbers go to

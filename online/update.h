@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 RJW34
  *
- * update.h: the updater's portable half (docs/AUTO_UPDATE_PLAN.md section 2): the signed manifest
+ * update.h: the updater's portable half: the signed manifest
  * and the rule for taking it, the URLs and the HTTP/1.0 pieces. The Wii's half (the socket, the SD
  * card, the state machine stepped each frame) is online/wii/update.cpp; both are linked into the
  * updater's own module, PPWUPD.rel, which is in memory only at boot. The PC tests run this one

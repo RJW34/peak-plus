@@ -1,134 +1,42 @@
 # Peak+
 
-Peak+ lets a real Wii play **Project+ online**, through [Brawl Online](https://brawlonline.net)'s
-own online menus, against people playing on Brawl Online's Dolphin. It's the same idea as
-[SlippWii](https://github.com/2gifts/SlippWii), which brought Slippi's online play to real Wiis:
-the game-side code is Brawl Online's, unchanged, and Peak+ does on the Wii the job Brawl Online's
-Dolphin does on a PC.
+Play **Project+ online on a real Wii**, against people on [Brawl Online](https://brawlonline.net).
+
+Peak+ runs Brawl Online's own online menus on the Wii and does the job Brawl Online's Dolphin does
+on a PC: it signs in with your Brawl Online account, finds your opponent through Brawl Online's
+matchmaking, connects straight to them and keeps the match in sync. The other player doesn't need
+anything special. To them you're just another Brawl Online player.
+
+- Direct 1v1 against anyone on Brawl Online, by connect code
+- Your own Brawl Online account, name and connect code
+- Updates itself at boot: no reinstalling for new releases
+- Disc or USB loading, GameCube controller
+
+Ranked and in-game chat are being worked on.
 
 > [!TIP]
-> **New to all this? Follow [SETUP.md](SETUP.md)**: the whole setup from a plain Wii to your first
-> online match, one small step at a time, for playing from the disc or from a USB drive.
+> **Setting up for the first time? Follow [SETUP.md](SETUP.md).** It goes from a plain Wii to your
+> first online match one step at a time, for both disc and USB players.
 
 > [!NOTE]
-> This is an unofficial fan project. It isn't affiliated with or endorsed by Brawl Online, SlippWii,
-> Project Slippi, the Project+ Development Team or Nintendo, so please don't ask them for help with
-> it. Open an issue here instead.
-
-## Where things stand
-
-Last updated 2026-12-22.
-
-**What works**
-
-- **A real Wii against Brawl Online players, on Brawl Online's own servers, over the internet.**
-  The Wii logs in with the player's Brawl Online account, finds the other player through Brawl
-  Online's matchmaking (Direct: both players type each other's connect code), connects to them
-  through both home routers, and plays: game set, a salty runback and a quit, with every checksum
-  identical on both sides.
-- **The Wii against Brawl Online's real Dolphin client** on a home network: a full game with no
-  desyncs over 3,700 compared checksums.
-- **Automatic updates.** Every time Project+ starts, Peak+ checks
-  `http://peakplus.walterfam.xyz` for a newer release, downloads and checks it, and the game runs it
-  in the same boot.
-
-**What isn't done yet**
-
-- **Ranked.** Not supported yet.
-- **Unranked search from the Wii.** Direct is the way to play.
-- **Wii Remotes.** Only GameCube controllers work. With a Wii Remote the match won't stay in sync.
-- **Other setups.** Playing from a USB drive and a Wii U's vWii haven't been tried.
-
-The detailed record, with every test and where its logs are, is
-[docs/PPONLINE_ON_WII.md](docs/PPONLINE_ON_WII.md). [docs/README.md](docs/README.md) lists which
-documents are current.
+> Peak+ is an unofficial fan project, not affiliated with or endorsed by Brawl Online, the Project+
+> Development Team or Nintendo. Please don't ask them for help with it; open an issue here instead.
 
 ## How it works
 
-A Wii can't run Brawl Online's Dolphin, so Peak+ splits the work the way SlippWii does:
+A Wii can't run Brawl Online's Dolphin, so the work is split, the same way
+[SlippWii](https://github.com/2gifts/SlippWii) brought Slippi to real Wiis:
 
-- **Brawl Online's PPOnline plugin** draws the online menus and runs the match flow. Peak+ builds it
-  from Brawl Online's source without changing it, for Project+ only, as `PPOnlineMain.rel`.
-- **`PPS1.rel`** is a small Project+ plugin. At boot it loads PPOnline into the memory the game keeps
-  for its network, and 20 seconds later loads Peak+'s client.
-- **`PPWNET_main.rel`** is Peak+'s client. It answers PPOnline the way Brawl Online's Dolphin would:
-  it logs in to matchmaking, connects to the other player, and runs the match with Brawl Online's
-  network protocol.
-- **`PPWUPD.rel`** is the updater. `PPS1.rel` runs it at boot, before the game starts, and removes
-  it from memory as soon as its check is done, so it never takes memory in a match.
+- **`PPOnlineMain.rel`** is Brawl Online's online plugin, built from their source without changes.
+  It draws the online menus and runs the match flow, exactly as on Dolphin.
+- **`PPS1.rel`** is a small Project+ plugin that loads everything else at boot.
+- **`PPWNET_main.rel`** is the Peak+ client. It answers the plugin the way Brawl Online's Dolphin
+  would and speaks Brawl Online's network protocol to the server and the other player.
+- **`PPWUPD.rel`** checks for updates at boot and unloads itself before the game starts.
 
-Brawl Online's Dolphin hides lag with rollback: it guesses the other player's input and re-runs
-frames when the guess was wrong. A Wii doesn't have the memory or speed for that, so Peak+ waits
-for the other player's input instead (lockstep, with 2 frames of input delay). The Dolphin on the
-other end still uses rollback, and the two stay in sync.
-
-## Setting up Project+ on your Wii
-
-Peak+ runs on top of a normal Project+ install, so that comes first. How you set it up depends on
-whether you'll play from the **Brawl disc** or from a **copy of the game on a USB drive**. Both
-start the same way.
-
-### Everyone: the basics
-
-1. **Homebrew Channel.** Follow [wii.hacks.guide](https://wii.hacks.guide/) to install it if your
-   Wii doesn't have it yet.
-2. **A copy of Brawl that Project+ accepts.** P+ is made for the North American (NTSC-U) version,
-   game ID `RSBE01`. On a North American Wii you can use the disc. Other regions should use the
-   USB route below, which the P+ team says works on any Wii.
-3. **Project+ v3.2.1 on the SD card.** Download the Wii build from
-   [projectplusgame.com](https://projectplusgame.com/download) (the "Wii Lite" build is for SD cards
-   of 2 GB or less) and copy its contents to the root of the SD card. You should end up with
-   `SD:/Project+/` and `SD:/apps/project+/`. The P+ FAQ asks for an SD card under 128 GB.
-4. **Internet on the Wii.** Set up a connection in *Wii Settings > Internet* and run the connection
-   test. Our tests used both a wired USB network adapter and Wi-Fi.
-5. **Widescreen.** Set *Wii Settings > Screen > Widescreen* to 16:9. Brawl Online plays every online
-   match in 16:9, and a different setting can make the two sides disagree. Don't change Brawl's own
-   Options > Screen.
-
-### If you play from the disc
-
-1. Open `SD:/Project+/launcher/loader.cfg` on your computer, keep a copy of it, and change
-   `cios = 249` to `cios = 56`.
-   [Why the IOS setting matters](#why-the-ios-setting-matters) explains why.
-2. Put the Brawl disc in, start **Project+** from the Homebrew Channel, and choose **Play**. The
-   disc has to be in the drive; without it the launcher sends you back to the Homebrew Channel.
-
-### If you play from a USB drive (a game image instead of the disc)
-
-The P+ launcher can load Brawl from a USB drive by itself, so you don't need to start the game
-through USB Loader GX. You do need the same groundwork USB Loader GX needs:
-
-1. **Install the d2x cIOS.** Loading a game from USB needs a custom IOS. Follow
-   [wii.hacks.guide/cios](https://wii.hacks.guide/cios), which installs d2x-v11-beta3 into slots
-   248 to 251. Slot 249 is the one that matters here: it's built on IOS 56.
-2. **Make a backup of your disc.** Use CleanRip on the Wii (also covered by wii.hacks.guide). Use
-   an untouched copy: the P+ FAQ lists the checksums (MD5) of copies that work, and copies built
-   with BrawlBuilder or similar tools don't.
-3. **Prepare the USB drive.** Format it as FAT32 with an MBR partition table and 32 KB clusters
-   ([wii.hacks.guide/loaders](https://wii.hacks.guide/loaders)). A hard drive or SSD is more
-   reliable than a flash drive. Brawl is larger than 4 GB, so on FAT32 it has to be split; the
-   guide's recommended tool, TinyWiiBackupManager, splits it and makes the folders for you. The
-   game ends up as `USB:/wbfs/Super Smash Bros. Brawl [RSBE01]/RSBE01.wbfs` (plus `RSBE01.wbf1`).
-4. **Plug it into the right port.** Use the bottom USB port with the Wii lying flat, or the port
-   nearest the edge with it standing. A USB network adapter goes in the other port.
-5. **Keep `cios = 249`** in `SD:/Project+/launcher/loader.cfg`. Once the d2x cIOS is installed,
-   249 is the IOS 56-based one, which is what the launcher should use.
-6. Start **Project+** from the Homebrew Channel and choose **Play** with no disc in the drive. The
-   launcher's settings let you pick disc, USB, or automatic.
-
-Peak+ has only been tested on a Wii playing from the disc (real IOS 56). If you try it from USB on
-the d2x cIOS, please tell us how it goes.
-
-### Why the IOS setting matters
-
-The P+ launcher runs Brawl on the system software (IOS) named by `cios` in `loader.cfg`. The
-default, 249, is the d2x cIOS slot. On a Wii without the d2x cIOS that slot is empty, and the
-launcher quietly leaves the game on IOS 58. On IOS 58, starting the Wii's network crashes the
-game. It crashes the same way, at the same spot, as Brawl's own "Play Online" does under P+, so
-that's very likely the same problem. On our test Wii, real IOS 56 fixed it, and P+ ran normally
-otherwise. Don't try IOS 36 or 38 (Brawl's own): P+ crashes at boot on them. To see which IOS the
-launcher really used, set `<debugToFile>true</debugToFile>` in `SD:/Project+/launcher/config.xml`
-and read `SD:/debug.txt` after a boot.
+Brawl Online's Dolphin hides lag with rollback. A Wii doesn't have the memory or speed for that, so
+Peak+ waits for the other player's input instead (2 frames of input delay). The Dolphin on the
+other end keeps using rollback, and the two stay in sync.
 
 <!-- release:start -->
 ## Installing Peak+
@@ -138,8 +46,8 @@ way to get one is Brawl Online's own launcher: install it from [brawlonline.net]
 make an account, sign in and start the game once. Your Wii then uses that same account (step 3
 below copies it onto the SD card), so you show up to other players under your own connect code.
 
-You also need Project+ v3.2.1 already working on the Wii, on IOS 56 (see "Setting up Project+ on
-your Wii" in the full README). Peak+ is four files. They come from one build and only work
+You also need Project+ v3.2.1 already working on the Wii, on IOS 56 ([SETUP.md](SETUP.md) walks
+through it). Peak+ is four files. They come from one build and only work
 together, so always copy all four from the same release:
 
 | File | Goes in |
@@ -218,7 +126,7 @@ Peak+ can update itself on the Wii, every time you start Project+, before you re
 
 1. Right after Project+ starts, the screen stays black while Peak+ starts the Wii's network and asks
    the update server whether there's a newer release. With nothing new that takes about as long as
-   the network start: about 6 seconds in our test on a Wii.
+   the network start, usually around 6 seconds.
 2. If there is one, it downloads it into `SD:/Project+/pf/ppwnet/slot1/` or `slot2/` and checks
    every byte against a signed list, still on the black screen.
 3. Then the game starts as usual, already running the new release. There's nothing to restart.
@@ -288,7 +196,7 @@ logging never slows a game down. After a problem, power off and copy these off t
 | `ppo_loader.txt` | The boot: whether PPOnline and Peak+'s client loaded, and if not, why |
 | `ppo_log.txt` | The online menus' requests: login, search, the match found, leaving |
 | `ppw_net_log.txt` | The network: starting it, the connection to the other player |
-| `pps3_log.txt` | The match itself: the start, every game's checksums and timing |
+| `pps3_log.txt` | Debug builds only: the match itself, the start, every game's checksums and timing |
 | `ppw_update.txt` | Updates: what was checked at boot, how long each step took, what was downloaded |
 | `ppwupd_loader.txt` | How long the update check held the boot, and which release this boot runs |
 | `last_<name>.txt` | The same logs from the boot before this one |
@@ -302,8 +210,9 @@ They contain your connect code, display name and network addresses, but never yo
   is in `SD:/Project+/pf/ppwnet/`, then read `ppo_loader.txt`.
 - **It searches forever, or says it can't connect.** Check the Wii's connection test, then
   `ppw_net.json` (the server address and the four account values), then `ppo_log.txt`.
-- **The game crashes as the network starts.** The game is probably on IOS 58: see "Why the IOS
-  setting matters" in the full README.
+- **The game crashes as the network starts.** The game is on the wrong IOS (usually 58, which
+  happens when `loader.cfg` says `cios = 249` but the d2x cIOS isn't installed). Disc players: set
+  `cios = 56`. USB players: install the d2x cIOS. Don't use IOS 36 or 38; P+ won't boot on them.
 - **You land back at the Homebrew Channel after choosing Play.** The Brawl disc isn't in the drive.
 - **A long black screen right after starting Project+.** That's the update check (see Updates). It
   ends by itself after at most 90 seconds; `ppw_update.txt` says what it waited for. Set `"update":
@@ -327,16 +236,10 @@ They contain your connect code, display name and network addresses, but never yo
 
 ## Building from source
 
-Peak+ is built with the same toolchain Brawl Online uses for its game code (kuribo-llvm and
-elf2rel, not devkitPPC), against Brawl Online's symbol maps. You need:
-
-- **Git**, a POSIX shell (Git Bash on Windows), **GNU make** and **Python 3.9** or newer.
-- An internet connection the first time: `tools/fetch_upstream.sh` fetches Brawl Online's public
-  source from GitHub at the commit in `upstream.lock`, and Brawl Online's
-  `tools/gamecode/setup_toolchain.py` downloads the pinned kuribo-llvm and elf2rel (checked by
-  SHA-256) into `upstream/brawlonline.net/toolchains/`. Nothing contacts Brawl Online's own
-  servers. Development is on Windows; the GitHub workflow builds `PPS1.rel` on Linux.
-- For the PC tests only: Windows and Visual Studio 2022 or newer with the C++ workload (MSVC, C++20).
+Peak+ uses the same toolchain as Brawl Online's game code (kuribo-llvm and elf2rel), against Brawl
+Online's symbol maps. You need Git, a POSIX shell (Git Bash on Windows), GNU make and Python 3.9 or
+newer. The first build downloads Brawl Online's public source at the commit in `upstream.lock` and
+its pinned toolchain.
 
 ```sh
 sh tools/fetch_upstream.sh       # Brawl Online's source at upstream.lock, and its toolchain
@@ -346,50 +249,34 @@ sh online/ppo/build.sh           # -> .build/ppo/PPOnlineMain.rel
 sh tools/package_release.sh      # all four files, packed as .build/release/peak-plus-<commit>.zip
 ```
 
-The PC tests check Peak+'s match code against Brawl Online's own (their GekkoNet library and session
-code, compiled from `upstream/`). From a Windows command prompt:
+The tests check Peak+'s match code against Brawl Online's own, compiled from `upstream/`. They need
+Windows and Visual Studio 2022 or newer:
 
 ```
 online\match\test\build_tests.cmd
 ```
 
-Its output goes to `C:\t\s2` (set `S2OUT` to change it), and it ends with a count like
-`1966206 checks, 0 failed`. One check, `test_lockstep.cpp:493` ("Dolphin saw our Disconnect"), runs
-on real time with simulated packet loss and fails now and then; a rerun passes.
-
-`upstream.lock` is the Brawl Online commit the current build was made and tested against. Brawl
-Online changes often; moving the lock forward means running the three builds and the PC tests
-against the new commit (see [.github/workflows/track-upstream.yml](.github/workflows/track-upstream.yml)).
-
-Developers who want to run Brawl Online's servers locally need the full Brawl Online repository
-(the fetch above leaves out `server/`), Rust and PostgreSQL; see its `server/README.md`.
-`online/build_pc.cmd` builds two PC test clients, `mmprobe` and `ppoprobe`.
-
-### What's in this repository
-
-| Path | What it is |
+| Path | What's there |
 |---|---|
-| `s1/` | `PPS1.rel`, the plugin P+ loads. It loads PPOnline and Peak+'s client and keeps a match in step (pacing, the stage clock). It started as a Wii-versus-Dolphin sync test, which is still in it. |
-| `online/` | Peak+'s client: the network (ENet, matchmaking, the direct connection), `ppo_serve.c`, the PPOnline backend, and the updater's portable half (`update.c`, `update_slots.c`, `crypto/`) |
-| `online/match/` | The match session in portable C: Brawl Online's protocol, the start barrier, lockstep. `test/` checks it against Brawl Online's code. |
-| `online/wii/` | The Wii side of the client, the updater's own module (`update.cpp`, `update_tcp.c`: `PPWUPD.rel`), and its `build.sh` |
-| `online/ppo/` | `build.sh` for `PPOnlineMain.rel` from Brawl Online's source |
-| `tools/` | Fetching upstream, packaging, signing updates (`sign_manifest.py`), and the test helpers |
-| `docs/` | Design notes and test records; [docs/README.md](docs/README.md) says which are current |
+| `s1/` | `PPS1.rel`, the plugin Project+ loads |
+| `online/` | The client: network, matchmaking, the PPOnline backend, the updater |
+| `online/match/` | The match session: Brawl Online's protocol, the start, lockstep, and its tests |
+| `online/chat/` | Brawl Online's chat, in C |
+| `online/wii/` | The Wii side and its build script |
+| `online/ppo/` | The build for `PPOnlineMain.rel` |
+| `tools/` | Fetching upstream, packaging, signing updates, the account installer |
 
 ## License and credits
 
-Peak+ is GPL-2.0-or-later (see [LICENSE](LICENSE)). It builds on the work of others, none of whom
-is affiliated with it or endorses it:
+Peak+ is GPL-2.0-or-later (see [LICENSE](LICENSE)). It builds on:
 
-- [Brawl Online](https://github.com/sarahkittyy/brawlonline.net): the PPOnline plugin Peak+ builds
-  and ships unchanged (MIT), and the protocol, match start and game addresses Peak+'s own code
-  follows (GPL-2.0-or-later).
+- [Brawl Online](https://github.com/sarahkittyy/brawlonline.net): the PPOnline plugin, shipped
+  unchanged (MIT), and the protocol Peak+ follows (GPL-2.0-or-later).
 - [Syriinge](https://github.com/Sammi-Husky/Syriinge) (MIT): the plugin interface.
-- [ENet](http://enet.bespin.org/) (MIT) and [xxHash](https://github.com/Cyan4973/xxHash)
-  (BSD-2-Clause), vendored.
-- [SlippWii](https://github.com/2gifts/SlippWii): the idea, and the shape of the matchmaking client.
+- [ENet](http://enet.bespin.org/) (MIT), [xxHash](https://github.com/Cyan4973/xxHash)
+  (BSD-2-Clause), [Monocypher](https://monocypher.org/) and [BearSSL](https://bearssl.org/), vendored.
+- [SlippWii](https://github.com/2gifts/SlippWii): the idea.
 
-Details, and what each licence covers, are in [NOTICE](NOTICE); the release zip carries every
-licence text. Peak+ includes no game data, code or assets of Nintendo's or the Project+ team's:
+None of them are affiliated with Peak+. [NOTICE](NOTICE) has the details, and the release zip
+carries every licence text. Peak+ contains no game data or code from Nintendo or the Project+ team:
 you need your own copy of Brawl and of Project+.

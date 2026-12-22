@@ -810,9 +810,9 @@ static void fighter_fields(const BoMem *m, uint32_t ft[4][6])
 	}
 }
 
-uint32_t bo_frame_checksum(const BoMem *m, uint32_t parts[5])
+static uint32_t checksum(const BoMem *m, uint32_t parts[5], uint32_t ft[4][6])
 {
-	uint32_t ft[4][6], p, i, fighters = ~0u, crc, frame, rng[3];
+	uint32_t p, i, fighters = ~0u, crc, frame, rng[3];
 	fighter_fields(m, ft);
 	for (p = 0; p < 4; ++p) {
 		for (i = 0; i < 6; ++i)
@@ -837,19 +837,40 @@ uint32_t bo_frame_checksum(const BoMem *m, uint32_t parts[5])
 	return crc;
 }
 
+uint32_t bo_frame_checksum(const BoMem *m, uint32_t parts[5])
+{
+	uint32_t ft[4][6];
+	return checksum(m, parts, ft);
+}
+
+uint32_t bo_frame_record(const BoMem *m, uint32_t damage[4], uint32_t stocks[4])
+{
+	uint32_t ft[4][6], p;
+	const uint32_t crc = checksum(m, 0, ft);
+	for (p = 0; p < 4; ++p) {
+		damage[p] = ft[p][1];
+		stocks[p] = ft[p][2];
+	}
+	return crc;
+}
+
 /* A float's bits as a number that orders as the float does (-0 and +0 equal; no NaN in a damage) */
 static int32_t float_order(uint32_t b)
 {
 	return (b & 0x80000000u) ? -(int32_t)(b & 0x7FFFFFFFu) : (int32_t)b;
 }
 
-uint8_t bo_game_winner(const BoMem *m, uint32_t ports)
+uint8_t bo_game_winner(const BoMem *m, uint32_t ports, uint32_t damage[4], uint32_t stocks[4])
 {
 	uint32_t ft[4][6], gg, mm, info, a, b, p;
 	uint8_t place[4] = {0, 0, 0, 0};
 	const uint8_t *mmp, *res;
 	int32_t sa, sb, da, db;
 	fighter_fields(m, ft);
+	for (p = 0; damage && p < 4; ++p) {
+		damage[p] = ft[p][1];
+		stocks[p] = ft[p][2];
+	}
 	/* ReadScorePlaces (GS:5316-5345): on the clock (not stock, gmGlobalModeMelee +0x09's top 3
 	 * bits), each port's place by the game's score (gmResultInfo, GameGlobal +0x18) */
 	if (ptr32(m, GAME_GLOBAL_PTR, &gg) && ptr32(m, gg + GG_MODE_MELEE, &mm) &&

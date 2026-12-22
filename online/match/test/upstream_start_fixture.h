@@ -6,13 +6,14 @@
 // Phase and the lobby's types (extracted verbatim).
 //
 // The lobby's functions (MaybeDecideSetup, DrawRandomStage, NoteGameStage, StagePickers,
-// ReadGameResult, ...) read the peers (PeerView: what they use of it), the connect options
-// (NetOptions) and the lobby's members. Ranked's stage decider and desync restarts are not here
-// (DecideStage, DecideRestart below).
+// DecideRestart, RestoreOf, ReadGameResult, ...) read the peers (PeerView: what they use of it),
+// the connect options (NetOptions) and the lobby's members. Ranked's stage decider is not here
+// (DecideStage below).
 struct PeerView
 {
   bool expected = false, seen = false, left = false;
   LockIn lock;
+  std::optional<RecoveryList> recovery;
 };
 struct TestNetOptions
 {
@@ -36,11 +37,11 @@ struct TestSessionState
   struct
   {
     bool pending = false;
-    struct
-    {
-      u32 match = 0;
-    } list;
+    RecoveryList list;
+    MatchSetup setup;
   } recovery;
+  // the frame records (CHECKSUM_HISTORY of them upstream): empty unless a test gives it them
+  std::vector<FrameRecord> history;
   // ReadGameResult
   u32 quit_addr = 0, session_addr = 0, end_game_frame = 0;
   bool gone_enabled = false;
@@ -91,12 +92,8 @@ inline int LocalPad()
 {
   return g_test_local_pad;
 }
-// No Ranked stage decider (SetStageDecider) and no desync restart (s.recovery.pending stays false).
+// No Ranked stage decider (SetStageDecider).
 inline StageDecision DecideStage(u32)
 {
   return {};
-}
-inline bool DecideRestart(u32, const std::array<const LockIn*, MAX_LOBBY_PLAYERS>&)
-{
-  return false;
 }

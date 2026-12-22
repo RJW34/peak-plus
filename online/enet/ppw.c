@@ -3,7 +3,9 @@
  *
  * ENet's platform functions on ppw_net.h (replaces upstream's unix.c / win32.c). Modelled on
  * SlippWii's IOS layer: one socket, never blocking; enet_socket_destroy keeps it open for the next
- * host on the same port and only drops what that host left unread.
+ * host on the same port and only drops what that host left unread. A host created right after
+ * enet_ppw_second_socket() gets ppw_net's second socket instead (the online connection, online.c),
+ * on its own port, closed with its host.
  */
 #define ENET_BUILDING_LIB 1
 #include <string.h>
@@ -11,9 +13,16 @@
 #include "../../ppw_net.h"
 
 #define PPW_SOCKET 0
+#define PPW_SOCKET2 1
 
 static enet_uint32 timeBase;
-static int socketCreated;
+static int socketCreated, socket2Created, socket2Next;
+
+void
+enet_ppw_second_socket (void)
+{
+    socket2Next = 1;
+}
 
 static void
 ppw_no_memory (void)
@@ -109,6 +118,15 @@ enet_address_get_host (const ENetAddress * address, char * name, size_t nameLeng
 ENetSocket
 enet_socket_create (ENetSocketType type)
 {
+    if (socket2Next)
+    {
+        socket2Next = 0;
+        if (type != ENET_SOCKET_TYPE_DATAGRAM || socket2Created || ppw_sock2_open () != 0)
+          return ENET_SOCKET_NULL;
+        socket2Created = 1;
+        return PPW_SOCKET2;
+    }
+
     if (type != ENET_SOCKET_TYPE_DATAGRAM || socketCreated)
       return ENET_SOCKET_NULL;
 
@@ -146,7 +164,7 @@ int
 enet_socket_set_option (ENetSocket socket, ENetSocketOption option, int value)
 {
     /* Always non-blocking; the backend keeps its own buffer sizes. */
-    return socket == PPW_SOCKET ? 0 : -1;
+    return socket == PPW_SOCKET || socket == PPW_SOCKET2 ? 0 : -1;
 }
 
 int
@@ -180,6 +198,13 @@ enet_socket_shutdown (ENetSocket socket, ENetSocketShutdown how)
 void
 enet_socket_destroy (ENetSocket socket)
 {
+    if (socket == PPW_SOCKET2 && socket2Created)
+    {
+        ppw_sock2_close ();
+        socket2Created = 0;
+        return;
+    }
+
     if (socket != PPW_SOCKET || ! socketCreated)
       return;
 
@@ -197,10 +222,10 @@ enet_socket_send (ENetSocket socket,
     PpwSlice slices [ENET_BUFFER_MAXIMUM];
     size_t i;
 
-    if (socket != PPW_SOCKET || address == NULL || bufferCount > ENET_BUFFER_MAXIMUM)
+    if ((socket != PPW_SOCKET && socket != PPW_SOCKET2) || address == NULL || bufferCount > ENET_BUFFER_MAXIMUM)
       return -1;
 
-    if (! ppw_sock_is_open () && ppw_sock_open (0) != 0)
+    if (socket == PPW_SOCKET && ! ppw_sock_is_open () && ppw_sock_open (0) != 0)
       return -1;
 
     for (i = 0; i < bufferCount; ++ i)
@@ -208,6 +233,9 @@ enet_socket_send (ENetSocket socket,
         slices [i].data = buffers [i].data;
         slices [i].len = (uint32_t) buffers [i].dataLength;
     }
+
+    if (socket == PPW_SOCKET2)
+      return ppw_sock2_sendv (address -> host, address -> port, slices, (int) bufferCount);
 
     return ppw_sock_sendv (address -> host, address -> port, slices, (int) bufferCount);
 }
@@ -223,10 +251,10 @@ enet_socket_receive (ENetSocket socket,
     int length;
 
     /* ENet receives into one buffer of ENET_PROTOCOL_MAXIMUM_MTU bytes. */
-    if (socket != PPW_SOCKET || bufferCount != 1)
+    if ((socket != PPW_SOCKET && socket != PPW_SOCKET2) || bufferCount != 1)
       return -1;
 
-    length = ppw_sock_recv (& host, & port, buffers [0].data, (uint32_t) buffers [0].dataLength);
+    length = (socket == PPW_SOCKET2 ? ppw_sock2_recv : ppw_sock_recv) (& host, & port, buffers [0].data, (uint32_t) buffers [0].dataLength);
 
     if (length > 0 && address != NULL)
     {
@@ -261,13 +289,15 @@ enet_socket_wait (ENetSocket socket, enet_uint32 * condition, enet_uint32 timeou
 {
     enet_uint32 wanted = * condition;
 
-    if (socket != PPW_SOCKET)
+    if (socket != PPW_SOCKET && socket != PPW_SOCKET2)
       return -1;
 
     * condition = ENET_SOCKET_WAIT_NONE;
 
     if (wanted & ENET_SOCKET_WAIT_SEND)
       * condition |= ENET_SOCKET_WAIT_SEND;
+    else if (socket == PPW_SOCKET2)
+      ; /* polled with a timeout of 0 only (online.c) */
     else if ((wanted & ENET_SOCKET_WAIT_RECEIVE) && ppw_sock_wait (timeout))
       * condition |= ENET_SOCKET_WAIT_RECEIVE;
 

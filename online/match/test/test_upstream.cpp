@@ -19,6 +19,7 @@
 extern "C" {
 #include "bo_control.h"
 #include "bo_frame.h"
+#include "bo_session.h"
 #include "bo_setup_hash.h"
 }
 #include "test_util.h"
@@ -65,6 +66,8 @@ struct StateCase
   std::vector<std::string> names;
   std::vector<const char*> name_ptrs;
   std::vector<uint16_t> counts;
+  std::string extra;
+  std::vector<u32> crcs;
   picojson::object o;  // what SendState builds for the same values
 };
 
@@ -123,6 +126,29 @@ MatchSetup RandomSetup(Rng& r, BoMatchSetup* b)
     ++placed;
   }
   st.num_players = placed;
+  if (r.below(4) == 0)
+  {
+    // a desynced game restarted (R1): values in Restore's ranges, the edges too
+    static const u32 damages[] = {0x00000000u, 0x80000000u, 0x4479C000u, 0x3F800000u, 0x42C80000u};
+    Restore& x = st.restore;
+    x.valid = true;
+    x.frame = r.below(3) ? r.below(10000) : r.next() & 0x7FFFFFFF;
+    x.checksum = r.below(8) ? r.next() : 0;
+    x.frames_left = r.below(3) ? r.below(30000) : r.below(MAX_RESTORE_FRAMES + 1);
+    for (int port = 0; port < 4; ++port)
+    {
+      x.stocks[port] = static_cast<u8>(r.below(4) ? r.below(5) : r.below(MAX_RESTORE_STOCKS + 1));
+      const u32 bits = r.below(3) ? std::bit_cast<u32>(static_cast<float>(r.below(99901)) / 100.0f)
+                                  : damages[r.below(5)];
+      x.damage[port] = std::bit_cast<float>(bits);
+      b->restore.stocks[port] = x.stocks[port];
+      b->restore.damage[port] = bits;
+    }
+    b->restore.valid = 1;
+    b->restore.frame = static_cast<uint32_t>(x.frame);
+    b->restore.checksum = x.checksum;
+    b->restore.frames_left = x.frames_left;
+  }
   b->game = st.game;
   b->stage = st.stage;
   b->asl = st.asl;
@@ -141,6 +167,8 @@ MatchSetup RandomSetup(Rng& r, BoMatchSetup* b)
   }
   return st;
 }
+
+picojson::value RandomValue(Rng& r, int depth = 0);
 
 void MakeState(Rng& r, StateCase& c)
 {
@@ -230,9 +258,37 @@ void MakeState(Rng& r, StateCase& c)
     st.holds_until = r.below(2) ? 0 : r.below(200);
     st.cd_ahead = r.below(2) ? 0 : 3 + r.below(40);  // cd_on only with a non-zero ahead
   }
+  // R1 (Ranked): the GameSetup extra, and the checksums after a desync
+  picojson::object extra;
+  if (r.below(3) == 0)
+  {
+    const int keys = 1 + (int)r.below(6);
+    for (int k = 0; k < keys; ++k)
+      extra[r.below(3) ? std::string(1, static_cast<char>('a' + r.below(26))) : RandomText(r, 8)] =
+          r.below(2) ? picojson::value(static_cast<double>(r.below(1000))) : RandomValue(r, 1);
+    c.extra = picojson::value(extra).serialize();
+    if (c.extra.size() > BO_EXTRA_MAX)
+    {
+      extra.clear();
+      c.extra.clear();
+    }
+    st.extra = c.extra.c_str();
+    st.extra_len = (uint32_t)c.extra.size();
+  }
+  if (r.below(4) == 0)
+  {
+    st.dsr = 1;
+    st.dsr_match = r.below(2) ? r.below(20) : r.next();
+    st.dsr_from = r.below(2) ? r.below(5000) : r.next() & 0x7FFFFFFF;
+    c.crcs.resize(r.below(BO_RECOVERY_WINDOW + 1));
+    for (auto& x : c.crcs)
+      x = r.below(10) ? r.next() : 0;
+    st.dsr_n = (uint32_t)c.crcs.size();
+    st.dsr_crcs = c.crcs.data();
+  }
 
   // SendState's object, line for line (GameplaySession.cpp), for these values. Fields the Wii
-  // never sends are left out: "sel" ({}, its selections), "slow", "x", "sc", "dsr".
+  // never sends are left out: "sel" ({}, its selections), "slow", "sc".
   picojson::object& o = c.o;
   const bool host = st.host;
   o["t"] = picojson::value("st");
@@ -270,6 +326,19 @@ void MakeState(Rng& r, StateCase& c)
   if (host && st.match_setup && setup.game != 0)
     o["match_setup"] = SetupJson(setup);
   o["winner"] = picojson::value(static_cast<double>(st.winner));
+  if (!extra.empty())
+    o["x"] = picojson::value(extra);
+  if (st.dsr)
+  {
+    std::string crcs;
+    for (const u32 x : c.crcs)
+      crcs += fmt::format("{:08x}", x);
+    picojson::object dsr;
+    dsr["m"] = picojson::value(static_cast<double>(st.dsr_match));
+    dsr["from"] = picojson::value(static_cast<double>(st.dsr_from));
+    dsr["crc"] = picojson::value(crcs);
+    o["dsr"] = picojson::value(dsr);
+  }
   o["behind"] = picojson::value(static_cast<bool>(st.behind));
   if (host && !c.init.empty())
   {
@@ -304,6 +373,58 @@ void MakeState(Rng& r, StateCase& c)
   }
 }
 
+// ---------------------------------------------------------------- R1: match quality
+
+// PeerData's QualityDebt, IntervalCause and RunCause (doubles) against bo_session's integers, on
+// intervals and round trips crowded around every tier's edge.
+void Quality()
+{
+  const double frame_us = 1e6 * 1001.0 / 60000.0;  // GameplaySession.cpp FRAME_US
+  const double ratios[] = {1.1, 1.5, 1.75, 1.115, 1.575, 1.8625, 1.0, 2.5};
+  const double pings[] = {180, 220, 300, 207, 253, 345, 0, 100};
+  int n = 0, tiers[4] = {}, causes[3] = {};
+  for (uint32_t seed = 1; seed <= 400000; ++seed)
+  {
+    Rng r(seed);
+    const uint32_t frames = r.below(8) ? 150 : 1 + r.below(r.below(2) ? 400 : 5000);
+    const double target = ratios[r.below(8)] * frames * frame_us;
+    const int64_t w = r.below(4) ? (int64_t)target + (int64_t)r.below(7) - 3 : (int64_t)r.below((uint32_t)(3 * target) + 1);
+    const uint32_t wall = (uint32_t)std::max<int64_t>(0, w);
+    const uint32_t pings_n = r.below(6) == 0 ? 0 : 1 + r.below(r.below(2) ? 150 : 10);
+    const double ptarget = pings[r.below(8)] * pings_n;
+    const uint32_t ping_sum =
+        r.below(4) ? (uint32_t)std::max<int64_t>(0, (int64_t)ptarget + (int64_t)r.below(5) - 2) : r.below(400 * pings_n + 1);
+    const bool lenient = r.below(2), own = r.below(2), peer = r.below(2);
+    const double ratio = wall / (static_cast<double>(frames) * frame_us);
+    const double avg = pings_n ? static_cast<double>(ping_sum) / pings_n : 0.0;
+    const int want = PD::QualityDebt(ratio, avg, lenient);
+    const int got = bo_quality_debt(wall, frames, ping_sum, pings_n, lenient);
+    CHECKF(want == got, "seed %u: QualityDebt(%.9f, %.6f, %d) %d vs ours %d (wall %u frames %u)", seed, ratio, avg,
+           (int)lenient, want, got, wall, frames);
+    const int wc = static_cast<int>(PD::IntervalCause(ratio, avg, lenient, own, peer));
+    const int gc = bo_interval_cause(wall, frames, ping_sum, pings_n, lenient, own, peer);
+    CHECKF(wc == gc, "seed %u: IntervalCause %d vs ours %d", seed, wc, gc);
+    ++tiers[want < 0 ? 0 : want == 4 ? 1 : want == 8 ? 2 : 3];
+    ++causes[gc];
+    ++n;
+  }
+  int run_n = 0;
+  for (uint32_t seed = 1; seed <= 100000; ++seed)
+  {
+    Rng r(seed);
+    std::array<int, PD::QUALITY_CAUSES> d{};
+    int32_t ours[3];
+    for (int i = 0; i < 3; ++i)
+      ours[i] = d[i] = r.below(3) ? (int)r.below(40) : (int)r.below(3) * 4;
+    CHECK(static_cast<int>(PD::RunCause(d)) == bo_run_cause(ours));
+    ++run_n;
+  }
+  std::printf("   match quality: %d intervals (debt -1 %d, 4 %d, 8 %d, 15 %d; causes link %d, self %d, peer %d) and "
+              "%d runs, identical to PeerData's QualityDebt / IntervalCause / RunCause\n",
+              n, tiers[0], tiers[1], tiers[2], tiers[3], causes[0], causes[1], causes[2], run_n);
+  CHECK(tiers[0] > n / 20 && tiers[1] > n / 20 && tiers[2] > n / 20 && tiers[3] > n / 20 && causes[1] > 0 && causes[2] > 0);
+}
+
 // ---------------------------------------------------------------- control: reading
 
 const picojson::value* Field(const picojson::object& o, const char* k)
@@ -333,6 +454,18 @@ bool SameSetup(const MatchSetup& s, const BoMatchSetup& b)
     if (p.present && (p.char_kind != q.kind || p.costume != q.costume || p.team != q.team ||
                       std::memcmp(p.port_values.data(), q.pv, BO_PORT_VALUES_SIZE) != 0))
       return false;
+  }
+  const Restore& x = s.restore;
+  const BoRestore& y = b.restore;
+  if (x.valid != (y.valid != 0))
+    return false;
+  if (x.valid)
+  {
+    if (x.frame != static_cast<s64>(y.frame) || x.checksum != y.checksum || x.frames_left != y.frames_left)
+      return false;
+    for (int port = 0; port < 4; ++port)
+      if (x.stocks[port] != y.stocks[port] || std::bit_cast<u32>(x.damage[port]) != y.damage[port])
+        return false;
   }
   return true;
 }
@@ -506,12 +639,11 @@ void CompareRead(const std::string& text, const char* what)
     if (const auto* x = Field(o, "match_setup"); x && x->is<picojson::object>())
     {
       st = SetupFromJson(x->get<picojson::object>());
-      rs = x->get<picojson::object>().count("rs") != 0 || x->get<picojson::object>().count("px") != 0;
+      rs = x->get<picojson::object>().count("px") != 0;
     }
     if (rs && st)
     {
-      // We refuse a restarted desynced game's setup, and one with special-mode picks (rooms only;
-      // documented): Dolphin takes them.
+      // We refuse a setup with special-mode picks (rooms only; documented): Dolphin takes it.
       CHECK(!(in.has & BO_HAS_MATCH_SETUP));
       ++g_read_deviations;
     }
@@ -526,6 +658,36 @@ void CompareRead(const std::string& text, const char* what)
   {
     const auto n = PD::JsonUInt(Field(o, "winner"), 0xFF);
     CHECK(n.has_value() == ((in.has & BO_HAS_WINNER) != 0) && (!n || *n == in.winner));
+  }
+  {
+    // "x" (GS:3977): an object whose serialization is at most 1,024 bytes; ours is its text
+    const auto* x = Field(o, "x");
+    const bool want = x && x->is<picojson::object>() && x->serialize().size() <= 1024;
+    CHECKF(want == ((in.has & BO_HAS_X) != 0), "%s: x", what);
+    if (want && (in.has & BO_HAS_X))
+      CHECKF(std::string(in.x, in.x_len) == x->serialize(), "%s: x text", what);
+  }
+  {
+    // "dsr" (GS:3981-4007; the match test is the session's, not the reader's)
+    std::optional<std::vector<u8>> bytes;
+    std::optional<u64> m, from;
+    if (const auto* x = Field(o, "dsr"); x && x->is<picojson::object>())
+    {
+      const auto& d = x->get<picojson::object>();
+      m = PD::JsonUInt(Field(d, "m"), 0xFFFFFFFF);
+      from = PD::JsonUInt(Field(d, "from"), 0x7FFFFFFF);
+      const auto* crc = Field(d, "crc");
+      if (m && from && crc && crc->is<std::string>() && crc->get<std::string>().size() % 8 == 0 &&
+          crc->get<std::string>().size() <= 8 * BO_RECOVERY_WINDOW)
+        bytes = PD::ParseHex(crc->get<std::string>(), crc->get<std::string>().size() / 2);
+    }
+    CHECKF(bytes.has_value() == ((in.has & BO_HAS_DSR) != 0), "%s: dsr", what);
+    if (bytes && (in.has & BO_HAS_DSR))
+    {
+      std::vector<u8> mine(in.dsr_n * 4);
+      CHECK(in.dsr_m == *m && in.dsr_from == *from && in.dsr_n * 4 == bytes->size() &&
+            bo_hex(in.dsr_hex, in.dsr_n * 4, mine.data()) == 0 && mine == *bytes);
+    }
   }
   {
     const auto n = PD::JsonUInt(Field(o, "ports"), 0xF);
@@ -590,7 +752,7 @@ void CompareRead(const std::string& text, const char* what)
 }
 
 // A random JSON value of any type, sometimes a number out of every range.
-picojson::value RandomValue(Rng& r, int depth = 0)
+picojson::value RandomValue(Rng& r, int depth)
 {
   switch (r.below(depth > 1 ? 6 : 8))
   {
@@ -814,6 +976,23 @@ void Control()
       R"({"t":"st","holds":[1,2,3,4],"holds_until":70000,"cd_ahead":12})",
       R"({"t":"st","lock":{"kind":45,"costume":3,"ready":true,"stage":38,"asl":1,"aslh":3}})",
       R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":1,"c":2,"s":[1,1,1,1],"d":"00000000000000000000000000000000","t":0}}})",
+      // "rs" at and past each of Restore's limits (RestoreFromJson): the setup refused past them
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":2147483647,"c":4294967295,"s":[99,0,0,0],"d":"4479c00080000000000000003f800000","t":356400}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":2147483648,"c":2,"s":[1,1,1,1],"d":"00000000000000000000000000000000","t":0}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":1,"c":2,"s":[100,1,1,1],"d":"00000000000000000000000000000000","t":0}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":1,"c":2,"s":[1,1,1],"d":"00000000000000000000000000000000","t":0}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":1,"c":2,"s":[1,1,1,1,1],"d":"00000000000000000000000000000000","t":0}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":1,"c":2,"s":[1,1,1,1],"d":"4479c001000000000000000000000000","t":0}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":1,"c":2,"s":[1,1,1,1],"d":"7fc00000000000000000000000000000","t":0}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":1,"c":2,"s":[1,1,1,1],"d":"80000001000000000000000000000000","t":0}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":1,"c":2,"s":[1,1,1,1],"d":"0000000000000000000000000000000","t":0}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":{"f":1,"c":2,"s":[1,1,1,1],"d":"00000000000000000000000000000000","t":356401}}})",
+      R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"rs":[1]}})",
+      R"({"t":"st","x":{"a":[1,2],"b":"c"},"dsr":{"m":3,"from":0,"crc":"0123abcdDEADBEEF"}})",
+      R"({"t":"st","x":[1],"dsr":{"m":3,"from":0,"crc":"0123abcdDEADBEE"}})",
+      R"({"t":"st","x":"y","dsr":{"m":3,"from":2147483648,"crc":""}})",
+      R"({"t":"st","dsr":{"m":4294967296,"from":0,"crc":""}})",
+      R"({"t":"st","dsr":{"m":1,"from":0,"crc":"0123abcg"}})",
       R"({"t":"st","match_setup":{"game":1,"stage":1,"players":[[0,0,"00"],[1,0,"00"]],"px":{"1":"0100"}}})",
       R"({"t":"st","match_setup":{"game":1,"stage":1,"teams":true,"players":[[0,0,"00",0,0],[1,0,"00",1,1],[2,0,"00",1,2]]}})",
       R"({"t":"st","match_setup":{"game":1,"stage":1,"teams":true,"players":[[0,0,"00",0,0],[1,0,"00",0,1],[2,0,"00",0,2]]}})",
@@ -823,6 +1002,11 @@ void Control()
   };
   for (const auto& h : hand)
     CompareRead(h, "by hand");
+  // "x" at 1,024 bytes and one past; "dsr" with RECOVERY_WINDOW checksums and one more
+  for (const size_t len : {size_t{1024}, size_t{1025}})
+    CompareRead(R"({"t":"st","x":{"a":")" + std::string(len - 8, 'z') + R"("}})", "x at the cap");
+  for (const uint32_t k : {uint32_t{BO_RECOVERY_WINDOW}, uint32_t{BO_RECOVERY_WINDOW + 1}})
+    CompareRead(R"({"t":"st","dsr":{"m":0,"from":5,"crc":")" + std::string(8 * k, 'a') + R"("}})", "dsr at the cap");
   std::printf("   %d leave/desync/cd messages byte-identical; %d messages read by both (%d known deviations)\n",
               others, g_read_cases, g_read_deviations);
 }
@@ -984,6 +1168,46 @@ void SetupKeys()
   CHECK(bo_setup_hash(nullptr, 0, 120, 2) == 0);
 }
 
+// The game's uid (spectate-end's gameUid, R3): bo_game_uid against GameplaySession.cpp 11905-11919,
+// copied verbatim (a match's game: not a room's).
+void GameUids()
+{
+  int n = 0;
+  for (uint32_t seed = 1; seed <= 300; ++seed)
+  {
+    Rng r(seed);
+    std::string match_id = "mode.ranked-2026-12-22T16:00:10.931Z-" + std::to_string(r.next() % 1000);
+    if (seed % 7 == 0)
+      match_id.assign(128, 'm');
+    std::vector<u8> setup_key(r.next() % (BO_SETUP_KEY_MAX + 1));
+    for (auto& b : setup_key)
+      b = static_cast<u8>(r.next());
+    const u32 game = r.next() % 9 + 1, session_seed = r.next(), match_index = r.next() % 12;
+    u8 uid[16];
+    {
+      std::vector<u8> id(match_id.begin(), match_id.end());
+      const u32 id_game = game;
+      for (u32 v : {id_game, session_seed, match_index})
+      {
+        for (int shift = 0; shift < 32; shift += 8)
+          id.push_back(static_cast<u8>(v >> shift));
+      }
+      id.insert(id.end(), setup_key.begin(), setup_key.end());
+      const XXH128_hash_t h = XXH3_128bits(id.data(), id.size());
+      for (int k = 0; k < 8; ++k)
+      {
+        uid[k] = static_cast<u8>(h.high64 >> (56 - 8 * k));
+        uid[8 + k] = static_cast<u8>(h.low64 >> (56 - 8 * k));
+      }
+    }
+    uint8_t ours[16];
+    bo_game_uid(match_id.c_str(), game, session_seed, match_index, setup_key.data(), (uint32_t)setup_key.size(), ours);
+    CHECKF(std::memcmp(uid, ours, 16) == 0, "seed %u: game uid differs", seed);
+    ++n;
+  }
+  std::printf("   %d game uids identical to GameplaySession's (match id, game, seed, match index, setup key)\n", n);
+}
+
 void Suggestions()
 {
   int n = 0;
@@ -1030,6 +1254,7 @@ void Suggestions()
 
 void test_control()
 {
+  Quality();
   Control();
   Suggestions();
 }
@@ -1037,4 +1262,5 @@ void test_control()
 void test_setup_hash()
 {
   SetupKeys();
+  GameUids();
 }

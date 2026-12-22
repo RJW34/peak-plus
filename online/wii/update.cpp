@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 RJW34
 //
-// update.cpp: the Wii's auto-updater, its own module PPWUPD.rel (docs/AUTO_UPDATE_PLAN.md section 2
-// and "As built"). It runs at boot, before the player reaches the game's menus: PPS1 links it inside
+// update.cpp: the Wii's auto-updater, its own module PPWUPD.rel.
+// It runs at boot, before the player reaches the game's menus: PPS1 links it inside
 // its plugin load, before it links PPOnline and long before the main module (s1/source/s1.cpp
 // ppo::runUpdater), calls step() in a loop until the check is over, and unlinks it and frees its
 // block. A release it installs is then the one PPS1 chooses and links in that same boot: no restart.
@@ -65,7 +65,7 @@ const CreateDirFn CREATE_DIR = (CreateDirFn)0x8001BE00;  // gfFileIO::gfFACreate
 const int HEAP_NETWORK = 6;
 const u32 TICKS_PER_MS = 60750;
 
-// The limits (docs/AUTO_UPDATE_PLAN.md "As built"). On the real Wii the network's start took 4.4 to
+// The limits. On the real Wii the network's start took 4.4 to
 // 10.5 s in four boots (ppw_net_log.txt: the WiiConnect24 start 4.1 s, the SO start 15 ms, then 0.2 to
 // 6.3 s for an address), so 15 s from the first step; a server that does not accept within 5 s or
 // sends nothing for 8 s is taken as down.
@@ -217,7 +217,7 @@ void readSlots()
     }
 }
 
-// The update mirror (docs/AUTO_UPDATE_PLAN.md 3.1: GitHub Pages on this subdomain, plain HTTP).
+// The update mirror (GitHub Pages on this subdomain, plain HTTP).
 const char* const UPDATE_DEFAULT_URL = "http://peakplus.walterfam.xyz";
 
 // /Project+/ppw_net.json's "update" (on unless false), "updateUrl" (default UPDATE_DEFAULT_URL; an

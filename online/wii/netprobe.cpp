@@ -10,14 +10,13 @@
 //   2. with "mode": "record" (or no usable config) does nothing more: PPS1 records as v5 does, no
 //      network is started and nothing else is taken from the Network heap;
 //   3. otherwise brings the network up (the game's IOS sockets, one step per frame) and runs one of:
-//      - a Direct Brawl Online session ("role": "host" or "joiner", "peer", "localPort"; session.cpp,
-//        docs/S3_DESIGN.md step 5): the match start, barrier, countdown and start barrier of
+//      - a Direct Brawl Online session ("role": "host" or "joiner", "peer", "localPort"; session.cpp): the match start, barrier, countdown and start barrier of
 //        online/match/bo_session.c, driven from the loop top and the stage constructor;
 //      - a search through mm (mm.c) and a P2P link held 60 s (p2p.c) (server, uid, playKey);
 //      - with "echo": "a.b.c.d:port", the S1 test (MATCH_PLAN.md): one small datagram to that address
 //        every frame through the per-frame calls (ppw_fast_*), counting what comes back
 //        (tools/s1_echo.py), the round trip, and any frame that took too long; a line every 30 s;
-//      - with "cap": "a.b.c.d:port", the S3 link capacity test (docs/S3_CAP_TEST.md, tools/s3_cap.py);
+//      - with "cap": "a.b.c.d:port", the S3 link capacity test (tools/s3_cap.py);
 //   4. writes its steps to /Project+/ppw_net_log.txt (and the session's to /Project+/pps3_log.txt),
 //      only outside matches, so the SD writes don't slow a match down.
 // It runs in the heap P+ also loads costumes into for a match.
@@ -49,6 +48,7 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "session.h"
 #include "lobby.h"
 #include "ppo_backend.h"
+#include "chat_load.h"
 
 namespace {
 
@@ -68,6 +68,9 @@ struct Config {
     bool record;   // "mode": "record"
     bool session;  // "role": "host" / "joiner", or "play" through mm
     bool play;     // "play": true: play the match mm finds (the session on the P2P port), not a link test
+    bool ranked;   // "ranked": true: PPOnline may search Ranked (ppo_serve.c: only on an mm that is not BO's)
+    bool chat;     // "chat": true: the chat module (PPWCHAT.rel, chat_load.cpp; ppo_serve.c: only on an mm that is not BO's)
+    char accounts[96];  // "accounts": the accounts server for Ranked's reports (http:// or https://, not BO's)
     SessionConfig sc;
 } cfg;
 const PpwHost* plugHost;
@@ -130,6 +133,7 @@ bool readConfig()
     str(obj, "server", cfg.server, sizeof(cfg.server));
     str(obj, "uid", cfg.uid, sizeof(cfg.uid));
     str(obj, "playKey", cfg.playKey, sizeof(cfg.playKey));
+    str(obj, "accounts", cfg.accounts, sizeof(cfg.accounts));
     str(obj, "connectCode", cfg.connectCode, sizeof(cfg.connectCode));
     str(obj, "displayName", cfg.displayName, sizeof(cfg.displayName));
     str(obj, "target", cfg.target, sizeof(cfg.target));
@@ -188,11 +192,55 @@ bool readConfig()
     cfg.netcode = 2;
     if (json_get(obj, "netcode", &v) == 0)
         json_u32(v, &cfg.netcode);
+    // The Brawl Online release a slot's build was made and tested against (its signed manifest's
+    // brawlOnline) is the version this game claims, so a release made for BO's next version moves it
+    // with no reinstall. The hand-installed files (boot 0 0) keep ppw_net.json's, the installer's
+    // copy of BO's launcher version.
+    {
+        static char man[1536];
+        char boot[64];
+        u32 slot = 0;
+        sprintf(path, "%spf/ppwnet/boot.txt", MOD_PATCH_DIR);
+        void* bf = FAFopen(path, "r");
+        int bn = bf ? FAFread(boot, 1, sizeof(boot) - 1, bf) : 0;
+        if (bf)
+            FAFclose(bf);
+        // "boot <serial> <slot>"
+        if (bn > 7 && !memcmp(boot, "boot ", 5)) {
+            int i = 5;
+            while (i < bn && boot[i] != ' ')
+                ++i;
+            if (i + 1 < bn && (boot[i + 1] == '1' || boot[i + 1] == '2'))
+                slot = (u32)(boot[i + 1] - '0');
+        }
+        if (slot) {
+            sprintf(path, "%spf/ppwnet/slot%u/manifest.json", MOD_PATCH_DIR, slot);
+            void* mf = FAFopen(path, "r");
+            int mn = mf ? FAFread(man, 1, sizeof(man) - 1, mf) : 0;
+            if (mf)
+                FAFclose(mf);
+            if (mn > 0) {
+                char bo[16];
+                JsonSpan m = {man, (uint32_t)mn};
+                str(m, "brawlOnline", bo, sizeof(bo));
+                if (bo[0])
+                    memcpy(cfg.appVersion, bo, sizeof(bo));
+            }
+        }
+    }
     if (!cfg.appVersion[0])
         sprintf(cfg.appVersion, "0.1.0");
     int play = 0;
     if (json_get(obj, "play", &v) == 0)
         json_bool(v, &play);
+    int ranked = 0;
+    if (json_get(obj, "ranked", &v) == 0)
+        json_bool(v, &ranked);
+    cfg.ranked = ranked != 0;
+    int chat = 0;
+    if (json_get(obj, "chat", &v) == 0)
+        json_bool(v, &chat);
+    cfg.chat = chat != 0;
     cfg.play = play && cfg.server[0] && cfg.uid[0] && cfg.playKey[0];
     // "update", "updateUrl" and "channel" are the updater's (PPWUPD.rel reads them itself, at boot).
     if (cfg.play)
@@ -254,6 +302,7 @@ bool matchSession(const MmResult* r, uint32_t host, uint16_t port, bool lobby, c
     cfg.sc.pickFromStages = r->pick_from_stages != 0;
     cfg.sc.alternateStages = r->alternate_stages != 0;
     cfg.sc.rules = r->rules.present ? &r->rules : 0;
+    cfg.sc.ranked = r->mode == MM_MODE_RANKED;
     return sessionStart(&cfg.sc, plugHost, why);
 }
 
@@ -269,7 +318,6 @@ void ppoSessionStop(void*, BoSession*) { sessionStop(); }
 // fail_refused), from what the update check at boot came to (PPS1 keeps it: PpwHost::update): the
 // newest release needs a manual install, or the check could not finish (a restart checks again).
 // 0 otherwise: ppo_serve.c's own line (Brawl Online changed and Peak+ is not updated yet).
-// docs/AUTO_UPDATE_PLAN.md 2.8.
 const char* ppoUpdateLine(void*, int)
 {
     static char line[120];
@@ -412,7 +460,7 @@ void echoStep()
 
 // S3 build step 4: the link capacity test. A piece: 'K' 'C', the piece's index and the message's
 // piece count, the message number (u32), then data up to the piece's size. A message is 6144 bytes
-// of data, about what the host's barrier message is (docs/S3_DESIGN.md 1.4 T4).
+// of data, about what the host's barrier message is.
 const u32 CAP_DATA = 6144, CAP_HDR = 8;
 struct CapStats {
     u32 frames, slow, worstFrame, worstCost;
@@ -564,7 +612,7 @@ void begin()
     const bool configured = readConfig();
     // PPOnline loaded (PPS1 linked /Project+/pf/ppwnet/PPOnlineMain.rel at boot): its menus replace
     // our session's glue, and PPS1 left it the hooks the glue needs, so no session, test or search
-    // starts from the config. Its backend (docs/PPONLINE_ON_WII.md stage 2) takes the config's
+    // starts from the config. Its backend takes the config's
     // account (readConfig fills it in record mode too), starts the network when it is complete, and
     // searches when PPOnline's CSS asks (FIND_OPPONENT); the session on the released port is ours.
     if (ppoFind()) {
@@ -579,7 +627,12 @@ void begin()
         memcpy(a.display_name, cfg.displayName, sizeof(cfg.displayName));
         memcpy(a.app_version, cfg.appVersion, sizeof(cfg.appVersion));
         a.netcode = cfg.netcode;
-        PpoEnv ops = {ppoSessionStart, ppoSessionStop, 0, 0, ppoUpdateLine};
+        a.ranked = cfg.ranked ? 1 : 0;
+        memcpy(a.accounts, cfg.accounts, sizeof(cfg.accounts));
+        PpoEnv ops = {ppoSessionStart, ppoSessionStop, 0, 0, ppoUpdateLine, 0};
+        // Chat: its module only when asked for and with an account.
+        if (cfg.chat && cfg.server[0] && cfg.uid[0] && cfg.playKey[0])
+            ops.chat = chatLoad(cfg.uid);
         ppoStart(&a, &ops);
         phase = PPO;
         return;
@@ -707,7 +760,7 @@ void step()
             if (cfg.session && !cfg.play) {
                 char why[200];
                 if (sessionStart(&cfg.sc, plugHost, why))
-                    enter(SESSION, "Direct session started (its log: /Project+/pps3_log.txt)");
+                    enter(SESSION, "Direct session started");
                 else
                     enter(FAILED, why);
             } else if (cfg.cap[0])
@@ -822,7 +875,7 @@ void step()
                 port);
         logLine(line);
         if (matchSession(r, host, port, cfg.sc.lobby, why))
-            enter(SESSION, "session started (its log: /Project+/pps3_log.txt)");
+            enter(SESSION, "session started");
         else
             enter(FAILED, why);
         break;

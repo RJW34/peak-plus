@@ -27,9 +27,9 @@
 //      full row every SNAP_EVERY frames;
 //   6. writes it all to /Project+/pps1_mNN.bin when the match scene ends (NN = matches since boot),
 //      and /Project+/pps1_boot.txt after the first match.
-// tools/s1_compare.py compares two of those files (Wii and Dolphin). docs/S1_TEST.md: how to run it.
+// tools/s1_compare.py compares two of those files (Wii and Dolphin).
 //
-// Since 0.3 (S3, docs/S3_DESIGN.md section 4) this plugin also carries the network loader: 20 s
+// Since 0.3 (S3) this plugin also carries the network loader: 20 s
 // after boot it links /Project+/pf/ppwnet/PPWNET_main.rel (online/wii) into the Network heap and
 // calls it from these hooks through the table in online/wii/ppw_api.h, so PPS1 and the network
 // module are one install with one loop-top hook. What the module does depends on
@@ -50,7 +50,7 @@
 //     give two files tools/s1_compare.py can compare (design 6.x, test mode). The load waits from frame
 //     119 keep the network going and start again at the next loop top after 600 retraces.
 //
-// Since PPOnline stage 1 (docs/PPONLINE_ON_WII.md) PPS1 also links Brawl Online's PPOnline plugin at
+// Since PPOnline stage 1 PPS1 also links Brawl Online's PPOnline plugin at
 // boot when /Project+/pf/ppwnet/PPOnlineMain.rel is there (ppo::load, near the end), and then leaves
 // PPOnline the hooks it owns (OSGetTime, the pad config setter, the snapshot) and does not install the
 // offline Versus CSS's lobby glue hooks (sqVsMelee's setup, the one-player CSS check). The main
@@ -64,7 +64,7 @@
 // upstream.lock). Every pointer read from game memory is range checked: a bad read on a real Wii is
 // a crash.
 //
-// Not done here, unlike Brawl Online's session (docs/S1_TEST.md "Known gaps"): what needs a peer
+// Not done here, unlike Brawl Online's session: what needs a peer
 // (the host's init block and sync block, the joiner's task relink); the substage pin at the stage
 // file's load (P+'s own hook branches from that instruction); the
 // countdown's held buttons (PPS1 drives every frame); the controller layouts and Code Menu are
@@ -122,7 +122,7 @@ namespace ppo {
 extern char note[2048];  // the PPOnline loader's result (below), written out at the first loop top
 void crumb(const char* step);  // a boot breadcrumb on the card (ppo_loader.txt)
 extern bool loaded;     // PPOnline linked at boot: its matches are the session's or its own
-// The release this boot runs (ppo::chooseSlot, docs/AUTO_UPDATE_PLAN.md 2.6): its folder under
+// The release this boot runs (ppo::chooseSlot): its folder under
 // /Project+/ ("pf/ppwnet/" for the hand-installed files, "pf/ppwnet/slotN/" for an update), and for a
 // slot the main module's and the updater's sizes and SHA-256s that loadMain and tryUpdater check
 // the buffers they read against. boot: boot.txt as chooseSlot wrote it (confirmStep marks it).
@@ -1517,7 +1517,7 @@ int heapWalk(char* o)
     return (int)(o - start);
 }
 
-// ---- the updater (PPWUPD.rel, online/wii/update.cpp; docs/AUTO_UPDATE_PLAN.md "As built")
+// ---- the updater (PPWUPD.rel, online/wii/update.cpp)
 //
 // It runs at boot, inside this plugin's load (ppo::load: sy_core links plugins from a gfTask's process
 // in the game's first loop passes, before the title screen), before PPOnline and the main module are
@@ -1793,7 +1793,7 @@ void confirmStep()
     updSay(text);
 }
 
-// ---- the lobby glue's hooks (API 3, online/wii/lobby.cpp; docs/S4_DESIGN.md "The lobby glue")
+// ---- the lobby glue's hooks (API 3, online/wii/lobby.cpp)
 
 // sqVsMelee's setup: in session mode the main module writes the session's setup into the CSS
 // records and the rules first (holding the game until the host has decided it), and the match is
@@ -1841,7 +1841,7 @@ __attribute__((naked)) void hookPadConfigSet()
 // can start only on Time). In a session's menus our player alone may start on any rule: the lobby
 // glue writes both players at sqVsMelee's setup. Hooked on the bge after it (text+0xAB60 =
 // 0x8068D424; P+'s C2 code owns 0x8068D420 and branches back here with its cr0). r12, cr1 and ctr
-// are dead there; r3 and r0 are live (docs/CSS_ONE_PLAYER.md, option B).
+// are dead there; r3 and r0 are live.
 extern "C" {
 u8 pps1_cssOneEntry = 0;
 }
@@ -1866,7 +1866,7 @@ __attribute__((naked)) void hookCssEntries()
                  "bctr\n\t");
 }
 
-// The character select run without its start (docs/PPONLINE_ON_WII.md, "Real-Wii crash 3").
+// The character select run without its start.
 // PPOnline's CSS tick runs from the pad update and goes by the scene manager's current scene's
 // name alone; when the CSS comes back with the game's setup already in SESSION (Direct, after the
 // picker's stage select) it leaves at once (leaveCss: gfSceneManager +0x288 = 2) before the scene
@@ -1928,7 +1928,7 @@ __attribute__((naked)) void hookSnapshot()
                  "bctr\n\t");
 }
 
-// ---- costume scratch (docs/COSTUME_MEMORY.md)
+// ---- costume scratch
 // P+ decompresses every costume through a block of the Network heap (CompressPAC.asm, li r9,6 @
 // 0x8084FE2C); our main module lives there too, so a costume bigger than its largest free block
 // (default Sheik 975 KB) hung the load. The one alloc of that block (0x80015CBC in fn_800158D8,
@@ -1983,7 +1983,7 @@ void patchScratchAlloc()
     ((CacheFn)0x801D77CC)((void*)SCRATCH_SITE, 4);  // ICInvalidateRange
 }
 
-// ---- PPOnline: Brawl Online's online menus, linked by us (docs/PPONLINE_ON_WII.md stage 1)
+// ---- PPOnline: Brawl Online's online menus, linked by us
 //
 // /Project+/pf/ppwnet/PPOnlineMain.rel (online/ppo/build.sh: BO's PPOnline game code, unchanged,
 // Project+ only) is linked here, at boot from PPS1's _prolog, at the moment BO's own loader links it
@@ -1997,7 +1997,7 @@ void patchScratchAlloc()
 // and menu hooks. And the thunks must be in MEM1 (below), which PPS1 is.
 //
 // Where: one gfModule::create (one block of fixSize + .bss + 0xCC) from the Sound heap's free space
-// (docs/PPONLINE_ON_WII.md 3.3: 727 KB free in every logged scene, outside BO's rollback set), else
+// (727 KB free in every logged scene, outside BO's rollback set), else
 // the Network heap; never IOS memory. The file is read into MenuInstance, where sy_core reads
 // plugins (Syriinge plugin.cpp loadPlugin), and freed once linked.
 //
@@ -2025,8 +2025,8 @@ const u32 MAX_FILE = 512 * 1024;   // the read buffer (Project+ only 365 KB, BO'
 const u32 SOUND_KEEP = 0x100000;
 const u32 POOL_SLACK = 0x40;       // the pool's own block header
 
-// The objects Brawl's Wi-Fi login makes and BO's faked login never does (docs/PPONLINE_ON_WII.md,
-// "Real-Wii crashes"). muWifiInterfaceTask::connect (0x800C9B44) calls Network::create (0x801462C0),
+// The objects Brawl's Wi-Fi login makes and BO's faked login never does.
+// muWifiInterfaceTask::connect (0x800C9B44) calls Network::create (0x801462C0),
 // which makes g_Network's four objects (0x8049EBE0 +0x30..+0x3C) in the Network heap; three are
 // also in r13 globals. BO's login skips connect, so all stay 0, and the Wi-Fi CSS's task code reads
 // and writes through them: at each CSS entry 0x801491E8 (stw to the DWC manager +0x3498, the
@@ -2262,8 +2262,7 @@ void ThunkApi::syInlineHook(const u32 address, const void* replacement)
     OS_RESTORE_INTERRUPTS(level);
 }
 // A module's hooks are patched by sy_core when the module loads (doPatchesOnModule), unflushed as
-// above; they go live when the module text's line is evicted (docs/PPONLINE_ON_WII.md, "Real-Wii
-// crashes").
+// above; they go live when the module text's line is evicted.
 void ThunkApi::syInlineHookRel(const u32 offset, const void* replacement, int moduleId)
 {
     coreApi->syInlineHookRel(offset, thunk(replacement, true), moduleId);
@@ -2375,7 +2374,7 @@ u32 countLastBoot(char*& o)
     return skip;
 }
 
-// This boot's release (docs/AUTO_UPDATE_PLAN.md 2.6, online/update_slots.h): the newest update slot that
+// This boot's release (online/update_slots.h): the newest update slot that
 // is valid, not bad, not `skip` (the one that just failed), needs no newer PPS1 than this one and whose
 // three files hash as its installed.txt says; else the hand-installed files. boot.txt records the
 // choice before anything is linked, so a release that crashes now or at the main module's link is left
@@ -2476,7 +2475,7 @@ bool load(CoreApi* api)
     const u32 skip = countLastBoot(o);
     int n = chooseSlot(buf, MAX_FILE, o, skip);
     // The update check, before PPOnline and the main module are linked: a release it installs is the
-    // one this boot runs (docs/AUTO_UPDATE_PLAN.md "As built"). Its lines: ppwupd_loader.txt.
+    // one this boot runs. Its lines: ppwupd_loader.txt.
     crumb("the update check (PPWUPD.rel)");
     runUpdater(true);
     if (updKind == PPW_UPD_INSTALLED) {

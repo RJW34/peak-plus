@@ -22,9 +22,14 @@
 #     after Brawl Online's launcher updates itself;
 #   - writes SD:/Project+/ppw_net.json: the account, the server, the version and "nwc24": true, keeping any other
 #     settings an older ppw_net.json had (an old file is kept as ppw_net.json.bak-<date>);
-#   - checks the card has Peak+'s three files and not Brawl Online's PPOnline.rel.
+#   - writes SD:/Project+/chat-identity.key once (kept on later runs): this card's own chat identity, a
+#     random Ed25519 seed (64 hex digits) from Windows' cryptographic random generator, used only when
+#     ppw_net.json says "chat": true;
+#   - checks the card has Peak+'s three files and not Brawl Online's PPOnline.rel (and PPWCHAT.rel when
+#     ppw_net.json says "chat": true).
 #
-# It never prints your playKey. Treat ppw_net.json like a password: anyone with it can play as you.
+# It never prints your playKey or the chat identity. Treat ppw_net.json and chat-identity.key like
+# passwords: anyone with them can play, or chat, as you.
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -174,10 +179,29 @@ $text = "{`n" + ($lines -join ",`n") + "`n}`n"
 [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))  # no BOM
 Write-Host "Wrote     $path"
 
-# 5. The rest of the install.
+# 5. The chat identity: made once for this card, never copied from the PC (mm keeps up to 20 keys per
+# account, and a lost card then gives away only its own). Only used with "chat": true.
+$keyPath = "$pp\chat-identity.key"
+if (Test-Path -LiteralPath $keyPath) {
+    Write-Host "Kept      $keyPath"
+} else {
+    $seed = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($seed)
+    $rng.Dispose()
+    $hex = -join ($seed | ForEach-Object { $_.ToString("x2") })
+    [System.IO.File]::WriteAllText($keyPath, "$hex`n", (New-Object System.Text.UTF8Encoding($false)))
+    [Array]::Clear($seed, 0, $seed.Length)
+    Write-Host "Wrote     $keyPath (this card's chat identity)"
+}
+
+# 6. The rest of the install.
 $problems = @()
 foreach ($f in "pf\plugins\PPS1.rel", "pf\ppwnet\PPWNET_main.rel", "pf\ppwnet\PPWUPD.rel", "pf\ppwnet\PPOnlineMain.rel") {
     if (!(Test-Path -LiteralPath "$pp\$f")) { $problems += "Missing $pp\$f (copy all four Peak+ files from the release zip)." }
+}
+if ($ours["chat"] -eq "true" -and !(Test-Path -LiteralPath "$pp\pf\ppwnet\PPWCHAT.rel")) {
+    $problems += "ppw_net.json says ""chat"": true but $pp\pf\ppwnet\PPWCHAT.rel is missing (chat stays off)."
 }
 if (Test-Path -LiteralPath "$pp\pf\plugins\PPOnline.rel") {
     $problems += "Brawl Online's own $pp\pf\plugins\PPOnline.rel is on the card: take it out (it is for Dolphin only)."
@@ -188,4 +212,4 @@ if ($problems.Count) {
 } else {
     Write-Host "Done. Peak+'s files are on the card and your account is installed." -ForegroundColor Green
 }
-Write-Host "Keep ppw_net.json private: it holds your play key."
+Write-Host "Keep ppw_net.json and chat-identity.key private: they hold your play key and chat identity."

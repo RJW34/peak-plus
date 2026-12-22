@@ -632,7 +632,7 @@ void OvertimeLogged()
   p.DumpOnFail(before);
 }
 
-// The running match's timing lines (docs/PPONLINE_ON_WII.md "The Wii's waits"): the peer's frame
+// The running match's timing lines: the peer's frame
 // advantage printed signed (it was printed + 128), how many frames the players saw twice (loop passes
 // over 1.5 frames), the waits by length and the peer's input in hand when each frame ran. The joiner
 // stops for 300 ms in the middle (an emulator's stall, or a Wii's long frame): the host waits for it
@@ -740,6 +740,177 @@ void SaysBehind()
                 p.j.behind_sent);
     p.DumpOnFail(before);
   }
+}
+
+// R1, Ranked: three desyncs in a set (the test switch sends one of the host's checksums wrong, at
+// frame 200 of each match). The first two: both end the game "desync", the joiner sends its
+// checksums ("dsr"), the host sets the same game up again from the last frame both agree on ("rs"),
+// the joiner finds it the same as its own record, and the game is played again. The third cancels
+// the game (desync_cancelled, the result says so). The game's own exit to the character select is
+// the test's (DESYNC DETECTED, then the CSS, where both lock in again for the next game).
+bool InLog(const Side& sd, const std::string& text)
+{
+  for (const auto& l : sd.log)
+    if (l.find(text) != std::string::npos)
+      return true;
+  return false;
+}
+
+void LockFor(Side& sd, uint32_t game, uint8_t kind)
+{
+  BoLock l{};
+  l.ready = 1;
+  l.css = l.kind = kind;
+  l.costume = 1;
+  l.stage = BO_NO_STAGE;
+  l.game = game;
+  l.team = BO_NO_TEAM;
+  bo_session_set_lock(sd.s.get(), &l);
+}
+
+void RankedDesyncs()
+{
+  const int before = g_failures;
+  Pair p;
+  p.hc.ranked = p.jc.ranked = 1;
+  p.h.run_frames = p.j.run_frames = 1000000;
+  uint32_t results[2][5] = {};  // per side: the result_seq seen, desyncs, cancelled, restore setups, exits
+  p.Start();
+  p.h.on_running = [](Side& sd) { sd.s->test_bad_crc = 1 + 200; };
+  for (int i = 0; i < 2; ++i)
+  {
+    Side& sd = *p.sides[i];
+    sd.on_frame = [&results, i](Side& x) {
+      BoSession& s = *x.s;
+      if (s.result_seq != results[i][0])
+      {
+        results[i][0] = s.result_seq;
+        results[i][1] += s.result.end == BO_END_DESYNC;
+        results[i][2] += s.result.cancelled;
+      }
+      // DESYNC DETECTED, then the CSS
+      if (x.g.scene == Game::MELEE && s.phase == BO_PH_CONNECTED && !std::strcmp(s.end_reason, "desync") &&
+          results[i][4] != s.match_index)
+      {
+        results[i][4] = s.match_index;
+        x.g.SetScene(Game::MENU);
+        x.g.fc = 0;
+        x.g.Counters();
+        x.menu_left = x.menu_frames;
+        x.ran = 0;
+        x.countdown_pads.clear();
+      }
+      BoLobby v;
+      bo_session_lobby(&s, &v);
+      if (x.g.scene == Game::MENU && s.phase == BO_PH_CONNECTED && s.lock.game != v.game)
+        LockFor(x, v.game, i ? 0x15 : 0x09);
+      if (s.phase == BO_PH_RUNNING && s.run.frame == 1 && v.setup && v.setup->restore.valid &&
+          results[i][3] < (uint32_t)x.runs)
+        results[i][3] = (uint32_t)x.runs;
+    };
+  }
+  LockFor(p.h, 1, 0x09);
+  LockFor(p.j, 1, 0x15);
+  p.Run(T0 + 300 * S, [&] { return p.h.s->desync_cancelled && p.j.s->desync_cancelled; });
+  for (int i = 0; i < 2; ++i)
+  {
+    const Side& sd = *p.sides[i];
+    const BoSession& s = *sd.s;
+    CHECKF(s.desync_cancelled && s.session_desyncs == 3 && results[i][1] == 3 && results[i][2] == 1 &&
+               s.result.end == BO_END_DESYNC && s.result.cancelled && s.result.game == 3 && s.match_index == 3 &&
+               sd.runs == 3 && s.phase == BO_PH_CONNECTED && !s.recovery_pending && sd.leaves == 0,
+           "%s: cancelled %d, desyncs %u, results %u desync %u cancelled, game %u, match %u, runs %d, phase %d",
+           sd.who, s.desync_cancelled, s.session_desyncs, results[i][1], results[i][2], s.result.game,
+           s.match_index, sd.runs, s.phase);
+    // games 2 and 3 were game 1 again, from an agreed frame (with its values)
+    CHECKF(results[i][3] == 3, "%s: the last run with a restore %u", sd.who, results[i][3]);
+    CHECKF(InLog(sd, "bo_session: game 1 desynced: it starts again") &&
+               InLog(sd, "bo_session: game 2 desynced: it starts again") &&
+               InLog(sd, "bo_session: game 3 desynced, the session's desync 3: cancelled"),
+           "%s: the desyncs' log lines", sd.who);
+  }
+  CHECK(InLog(p.h, "bo_session: game 2 setup: the desynced game again from frame ") &&
+        InLog(p.h, "bo_session: game 3 setup: the desynced game again from frame "));
+  CHECK(InLog(p.j, " (the same here)") && !InLog(p.j, "which our record of it does not match"));
+  const BoMatchSetup& last = p.j.s->setup;
+  CHECKF(last.game == 3 && last.restore.valid && last.restore.checksum != 0 && last.restore.frame > 150,
+         "the joiner's last setup: game %u, restore %d frame %u", last.game, last.restore.valid, last.restore.frame);
+  if (g_failures == before)
+    std::printf("   Ranked: desyncs 1 and 2 restarted game 1 from frame %u (both records the same), the third "
+                "cancelled it; results %u/%u\n",
+                last.restore.frame, p.h.s->result_seq, p.j.s->result_seq);
+  p.DumpOnFail(before);
+}
+
+// R1, Ranked's match quality. (1) A peer's leave with "abort":"quality" in a match ends ours as a
+// disconnect for the match's quality (Unranked: an ordinary leave). (2) A host at 30 frames a second:
+// some machine finds the debt at 30 and aborts; both end as a disconnect with quality_aborted.
+void RankedQuality()
+{
+  const int before = g_failures;
+  for (const bool ranked : {true, false})
+  {
+    Pair p;
+    p.hc.ranked = p.jc.ranked = ranked;
+    p.h.run_frames = p.j.run_frames = 1000000;
+    p.Start();
+    p.Run(T0 + 60 * S, [&] { return p.j.s->phase == BO_PH_RUNNING && p.j.ran >= 20; });
+    char buf[256];
+    const uint32_t n = bo_write_leave(0, "match quality low", 1, buf, sizeof(buf));
+    p.Inject(p.j, std::string(buf, n));
+    p.Run(p.t + S, [&] { return p.j.s->phase != BO_PH_RUNNING; });
+    const BoSession& s = *p.j.s;
+    CHECKF(s.phase == BO_PH_ENDED && s.disconnected && (s.quality_aborted != 0) == ranked &&
+               !std::strcmp(s.error, ranked ? "match quality low" : "peer gave up: match quality low"),
+           "%s: phase %d aborted %d error '%s'", ranked ? "Ranked" : "Unranked", s.phase, s.quality_aborted, s.error);
+  }
+  Pair p;
+  p.hc.ranked = p.jc.ranked = 1;
+  p.h.run_frames = p.j.run_frames = 1000000;
+  p.h.pass_us = 2 * FRAME_US;  // the host at 30 frames a second
+  p.Start();
+  p.Run(T0 + 120 * S, [&] { return p.h.s->phase == BO_PH_ENDED && p.j.s->phase == BO_PH_ENDED; });
+  int aborted_here = 0, frame = 0;
+  for (Side* sd : p.sides)
+  {
+    const BoSession& s = *sd->s;
+    CHECKF(s.phase == BO_PH_ENDED && s.disconnected && s.quality_aborted && !std::strcmp(s.error, "match quality low") &&
+               s.quality_cause <= BO_CAUSE_PEER,
+           "%s: phase %d disconnected %d aborted %d cause %u error '%s'", sd->who, s.phase, s.disconnected,
+           s.quality_aborted, s.quality_cause, s.error);
+    for (const auto& l : sd->leave_texts)
+      aborted_here += l.find("\"abort\":\"quality\"") != std::string::npos;
+    frame = std::max(frame, (int)s.run.frame);
+  }
+  CHECKF(aborted_here >= 3 && frame < 120 + 3 * 150 + 10, "abort leaves %d, frame %d", aborted_here, frame);
+  CHECK(bo_session_early(p.h.s.get()) && bo_session_early(p.j.s.get()));  // the set's first match, before frame 900
+  if (g_failures == before)
+    std::printf("   Ranked quality: a peer's abort ends the match as a disconnect (Unranked: a leave); a host at "
+                "30 fps aborted by frame %d (causes: host %u, joiner %u), reported early\n",
+                frame, p.h.s->quality_cause, p.j.s->quality_cause);
+  p.DumpOnFail(before);
+}
+
+// R1: the GameSetup extra ("x") goes in our state and is kept from the peer's, changes counted.
+void ExtraCarried()
+{
+  const int before = g_failures;
+  Pair p;
+  p.Start();
+  const std::string x1 = R"({"a":1,"strikes":[3,5]})", x2 = R"({"a":2})";
+  bo_session_set_extra(p.h.s.get(), x1.data(), (uint32_t)x1.size());
+  p.Run(T0 + S);
+  CHECKF(std::string(p.j.s->peer.x, p.j.s->peer.x_len) == x1 && p.j.s->peer.x_seq == 1 && p.h.s->peer.x_len == 0,
+         "x: '%s' seq %u", p.j.s->peer.x, p.j.s->peer.x_seq);
+  bo_session_set_extra(p.h.s.get(), x2.data(), (uint32_t)x2.size());
+  p.Run(p.t + S);
+  CHECK(std::string(p.j.s->peer.x, p.j.s->peer.x_len) == x2 && p.j.s->peer.x_seq == 2);
+  bo_session_set_extra(p.h.s.get(), "{}", 2);  // an empty one is not sent: the last stays
+  p.Run(p.t + S);
+  CHECK(std::string(p.j.s->peer.x, p.j.s->peer.x_len) == x2 && p.j.s->peer.x_seq == 2);
+  if (g_failures == before)
+    std::printf("   the extra (\"x\"): carried, changes counted (seq %u), an empty one not sent\n", p.j.s->peer.x_seq);
+  p.DumpOnFail(before);
 }
 
 // P+'s salty runback (docs/game-code.md "The quit per mode, and P+'s salty runback"; EndRunning
@@ -1152,6 +1323,9 @@ void test_bo_session()
   StartBarrierTimeout();
   LeftSceneInCountdown();
   DesyncEndsGame();
+  RankedDesyncs();
+  RankedQuality();
+  ExtraCarried();
   OvertimeLogged();
   TimingLogged();
   SaysBehind();

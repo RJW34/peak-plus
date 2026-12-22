@@ -120,7 +120,16 @@ int mm_build_ticket(char *out, uint32_t cap, const MmConfig *c, const MmUser *u,
 		jo_u32(&o, (unsigned char)*t);
 		first = 0;
 	}
-	jo_raw(&o, "]}");
+	jo_raw(&o, "]");
+	if (mode == MM_MODE_RANKED && c->avoid_uid && c->avoid_uid[0]) {
+		jo_key(&o, "avoid", 0);
+		jo_raw(&o, "[");
+		jo_str(&o, c->avoid_uid);
+		jo_raw(&o, "]");
+		jo_key(&o, "after", 0);
+		jo_str(&o, c->after ? c->after : "");
+	}
+	jo_raw(&o, "}");
 	jo_key(&o, "appVersion", 0);
 	jo_str(&o, c->app_version);
 	jo_key(&o, "platform", 0);
@@ -342,6 +351,14 @@ int mm_parse_ticket_resp(const char *text, uint32_t len, MmResult *r, char *erro
 				r->stages[r->num_stages++] = (uint16_t)k;
 		}
 	}
+	r->num_starters = 0;
+	if (json_get(msg, "starters", &v) == 0) {
+		uint32_t k;
+		for (i = 0; r->num_starters < 16 && json_item(v, i, &p) == 0; ++i) {
+			if (json_u32(p, &k) == 0 && k >= 1 && k <= 0xFFFF)
+				r->starters[r->num_starters++] = (uint16_t)k;
+		}
+	}
 	r->anyone_picks = r->pick_from_stages = r->alternate_stages = 0;
 	if (json_get(msg, "anyonePicks", &v) == 0)
 		json_bool(v, &r->anyone_picks);
@@ -370,6 +387,7 @@ int mm_start(const MmConfig *c, const MmUser *u, uint8_t mode, const char *targe
 	}
 	mm_stop();
 	memset(&mm.result, 0, sizeof(mm.result));
+	mm.result.mode = mode;
 	mm.error[0] = '\0';
 
 	if (ppw_sock_open(c->local_port) != 0) {

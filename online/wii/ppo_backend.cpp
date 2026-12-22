@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 RJW34
 //
-// ppo_backend.cpp: docs/PPONLINE_ON_WII.md stages 1-2 on the Wii. The PPOnline plugin (Brawl Online's
+// ppo_backend.cpp: the PPOnline backend on the Wii. The PPOnline plugin (Brawl Online's
 // game code, linked at boot by PPS1 from /Project+/pf/ppwnet/PPOnlineMain.rel) talks to "Dolphin"
 // through the PPOM block in its .data (upstream game-code/PPOnline/include/ppom.h). On Brawl Online's
 // Dolphin the other end is core/src/Online/GameBridge.cpp; here it is online/ppo_serve.c, called

@@ -2,8 +2,8 @@
 # Copyright (C) 2026 RJW34
 #
 # bo_real_dolphin.ps1: Brawl Online's own netplay Dolphin (the installed launcher's copy) against OUR
-# local mm and accounts, for the first test against BO's real client (docs/PPONLINE_ON_WII.md,
-# "Against Brawl Online's real client"). Never touches the owner's real BO profile: it copies what
+# local mm and accounts, for the first test against BO's real client.
+# Never touches the owner's real BO profile: it copies what
 # the game needs into a separate folder, puts a LOCAL test account in it (pctest by default), and
 # starts Dolphin with -C overrides that point every online setting at this PC. The launcher itself
 # is not used (a fresh launcher profile fetches P+ builds, catalogs and badges from brawlonline.net).

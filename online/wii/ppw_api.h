@@ -9,8 +9,7 @@
 // Brawl Online session (online/match/bo_session.h); the updater owns nothing that outlives it. The
 // plugin calls the updater's _prolog(host) at boot, runs its check to the end and unlinks it, then
 // calls the main module's _prolog(host) once and keeps the table it returns. All three are built with
-// the same compiler, so the structs below are shared as they are. docs/S3_DESIGN.md section 4,
-// docs/AUTO_UPDATE_PLAN.md "As built".
+// the same compiler, so the structs below are shared as they are.
 
 #ifndef PPW_API_H
 #define PPW_API_H
@@ -27,7 +26,7 @@
 // PPOnline and the main module are linked, so a release it installs runs in the same boot
 // (PpwHost::update, PpwMain::netState, PpwUpd 2), and PPS1 confirms the boot in boot.txt.
 //
-// From 6 on PPS1 is not auto-updated (docs/AUTO_UPDATE_PLAN.md 2.7 A), while the main module is: a
+// From 6 on PPS1 is not auto-updated, while the main module is: a
 // newer main module must keep working with this PPS1. So the two tables only grow, at their ends; PPS1
 // accepts a main table of its own version or newer, and the main module reads PpwHost::version before
 // using a field added after 6. A release whose main module needs a newer PPS1 says so in its manifest
@@ -118,8 +117,7 @@ struct PpwMain {
     int (*netState)();
 };
 
-// The updater's entry points (PPWUPD.rel, online/wii/update.cpp; docs/AUTO_UPDATE_PLAN.md "As
-// built"). Its _prolog(const PpwHost*) returns this table, or 0 when the host is older than 6. It
+// The updater's entry points (PPWUPD.rel, online/wii/update.cpp). Its _prolog(const PpwHost*) returns this table, or 0 when the host is older than 6. It
 // installs no hooks and keeps nothing outside its own module, and starts the network itself (IOS's
 // /dev/net/ip/top, as the main module does), so unlinking it and freeing the block it was linked into
 // gives back everything it took; the network it started stays up in IOS for the main module.

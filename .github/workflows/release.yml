@@ -1,4 +1,4 @@
-# Build a release, sign it for the Wii's auto-updater and publish it (docs/AUTO_UPDATE_PLAN.md, phase 2a).
+# Build a release, sign it for the Wii's auto-updater and publish it.
 #
 # Manual only: it never runs on a push or a schedule. It builds the four files at the commit it is
 # started on, against the Brawl Online commit in upstream.lock (tools/package_release.sh), after the
@@ -29,8 +29,8 @@ on:
         description: "Manifest serial: above every serial ever published, on any channel"
         required: true
       brawl_online:
-        description: "The Brawl Online release it follows (like 0.2.64), shown in the manifest"
-        required: false
+        description: "The Brawl Online release it was built and tested against (like 0.2.64): the appVersion Wiis running it claim to mm"
+        required: true
 
 permissions:
   contents: read
@@ -69,6 +69,7 @@ jobs:
           SERIAL: ${{ inputs.serial }}
           BRAWL_ONLINE: ${{ inputs.brawl_online }}
         run: |
+          echo "$BRAWL_ONLINE" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "brawl_online must be a version like 0.2.64"; exit 1; }
           [ -n "$UPDATE_SIGNING_KEY" ] || { echo "no UPDATE_SIGNING_KEY in the $CHANNEL environment"; exit 1; }
           python3 -m pip install --quiet cryptography
           sh tools/package_release.sh "$VERSION"

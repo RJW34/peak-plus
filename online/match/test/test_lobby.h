@@ -7,7 +7,7 @@
 // lock-ins (the peer's through LockJson and our reader, as on the wire), stage picks, losers and
 // seeds; after each game the setup (or none), the last stage and the random stage pool must be the
 // same, and our state message's "match_setup" and "lock" must be SetupJson's and LockJson's text.
-// Also bo_game_winner against ReadGameResult (test_running.h's images). Included by test_start.cpp.
+// Also bo_game_winner (its winner, stocks and damage) against ReadGameResult (test_running.h's images). Included by test_start.cpp.
 #pragma once
 #include "test_game.h"
 
@@ -275,8 +275,12 @@ inline void Winners()
     s = TestSessionState{};
     s.match_ports = 0x3;
     const GameResult res = ReadGameResult(up.sys);
-    const uint8_t ours = bo_game_winner(&m, 0x3);
+    uint32_t dmg[4], stk[4];
+    const uint8_t ours = bo_game_winner(&m, 0x3, dmg, stk);
     CHECKF(res.winner == ours, "seed %u: winner %u vs ours %u", seed, res.winner, ours);
+    for (int port = 0; port < 2; ++port)
+      CHECKF(res.stocks[port] == (int32_t)stk[port] && std::memcmp(&res.damage[port], &dmg[port], 4) == 0,
+             "seed %u: P%d's stocks / damage in the result", seed, port + 1);
     const u8 pickers = res.winner == 0xFE ? 0x3 : static_cast<u8>(0x3 & ~(1u << res.winner));
     CHECK(res.pickers == pickers);
     if (res.winner < 2)
@@ -291,10 +295,305 @@ inline void Winners()
               n, wins[0], wins[1], draws, by_score);
   CHECK(wins[0] > n / 10 && wins[1] > n / 10 && draws > n / 20 && by_score > 0);
 }
+// R1: a frame record's damage as the game has it: any float, sometimes one out of Restore's range
+inline u32 RandomDamage(Rng& r)
+{
+  static const u32 edges[] = {0x00000000u, 0x80000000u, 0x4479C000u, 0x4479C001u, 0x7F800000u, 0xFF800000u,
+                              0x7FC00000u, 0xFFC00000u, 0x00000001u, 0x80000001u, 0xBF800000u, 0x7F800001u};
+  if (r.below(4) == 0)
+    return edges[r.below(sizeof(edges) / sizeof(edges[0]))];
+  const float d = static_cast<float>(static_cast<int>(r.below(120000)) - 5000) / 100.0f;
+  return std::bit_cast<u32>(d);
+}
+
+inline u32 RandomStocks(Rng& r)
+{
+  static const u32 edges[] = {0, 99, 100, 0xFFFFFFFFu, 0x80000000u, 0x7FFFFFFFu, 255, 256};
+  return r.below(4) == 0 ? edges[r.below(8)] : r.below(6);
+}
+
+inline FrameRecord RandomRecord(Rng& r, s64 frame, BoFrameRec* ours)
+{
+  FrameRecord rec;
+  rec.frame = frame;
+  rec.checksum = r.next();
+  for (int port = 0; port < 2; ++port)
+  {
+    rec.stocks[port] = RandomStocks(r);
+    rec.damage[port] = RandomDamage(r);
+    ours->stocks[port] = rec.stocks[port];
+    ours->damage[port] = rec.damage[port];
+  }
+  rec.frames_left = r.below(5) == 0 ? (r.below(2) ? 0xFFFFFFFFu : MAX_RESTORE_FRAMES + r.below(3) - 1) : r.below(30000);
+  ours->frame = static_cast<int32_t>(frame);
+  ours->checksum = rec.checksum;
+  ours->frames_left = rec.frames_left;
+  return rec;
+}
+
+inline bool SameRestore(const Restore& u, const BoRestore& o)
+{
+  if (u.valid != (o.valid != 0))
+    return false;
+  if (!u.valid)
+    return true;
+  if (u.frame != static_cast<s64>(o.frame) || u.checksum != o.checksum || u.frames_left != o.frames_left)
+    return false;
+  for (int port = 0; port < 4; ++port)
+    if (u.stocks[port] != o.stocks[port] || std::bit_cast<u32>(u.damage[port]) != o.damage[port])
+      return false;
+  return true;
+}
+
+// RestoreOf against bo_restore_of: the values a restarted game takes from a frame record
+inline void Restores()
+{
+  int n = 0, clamped = 0;
+  for (uint32_t seed = 1; seed <= 200000; ++seed)
+  {
+    Rng r(seed);
+    BoFrameRec ours{};
+    const FrameRecord rec = RandomRecord(r, r.below(1000000), &ours);
+    MatchSetup st;
+    BoMatchSetup ost{};
+    for (int port = 0; port < 2; ++port)
+      st.players[port].present = ost.players[port].present = r.below(5) != 0;
+    const Restore u = RestoreOf(rec, st);
+    BoRestore o;
+    bo_restore_of(&ours, &ost, &o);
+    CHECKF(SameRestore(u, o), "seed %u: RestoreOf differs", seed);
+    for (int port = 0; port < 2; ++port)
+      clamped += st.players[port].present &&
+                 (rec.stocks[port] != u.stocks[port] || rec.damage[port] != std::bit_cast<u32>(u.damage[port]));
+    ++n;
+  }
+  std::printf("   restore values: %d frame records (%d ports' values clamped), identical to RestoreOf\n", n, clamped);
+  CHECK(clamped > n / 10);
+}
+
+// DecideRestart against our host's restart: after a desync the same game again, from the last
+// frame both lists of checksums agree on (ours as the session keeps it, the peer's "dsr" through the
+// wire), with that frame's record. Then our state's "match_setup" (with its "rs") is SetupJson's.
+inline void Restarts()
+{
+  int cases = 0, from_frame = 0, from_start = 0, waited = 0, changed = 0, normal = 0, json_same = 0;
+  std::vector<FrameRecord> hist(CHECKSUM_HISTORY);
+  TestImage img;
+  img.GameLayout();
+  for (uint32_t seed = 1; seed <= 4000; ++seed)
+  {
+    Rng r(seed);
+    s = TestSessionState{};
+    s.history.swap(hist);
+    s.mode = Mode::Network;
+    s.phase = Phase::Connected;
+    s.host = true;
+    s.local_slot = 0;
+    s.peers[1].expected = true;
+    s.peers[1].seen = true;
+    s.session_seed = r.next();
+
+    auto ours = std::make_unique<BoSession>();
+    Sent sent;
+    BoSessionConfig c{};
+    c.host = 1;
+    c.peer_ip = 0x0A000022;
+    c.peer_port = 2727;
+    c.name = "Wii";
+    c.game_id = "RSBE01";
+    c.session_seed = s.session_seed;
+    c.gekko_magic = 0x2B2B;
+    c.input_delay = 2;
+    c.ranked = 1;
+    BoSessionEnv env{};
+    env.send = Sent::Send;
+    env.ctx = &sent;
+    env.mem = MemOf(img);
+    uint64_t now = 1000000;
+    CHECK(bo_session_init(ours.get(), &c, &env, now) == 0);
+    ++cases;
+
+    // the desynced game: match m, its setup (sometimes itself a restarted game's, or one of three)
+    const u32 m = r.below(4);
+    s.match_index = ours->match_index = m + (r.below(10) ? 1 : 2);
+    MatchSetup prev;
+    BoMatchSetup oprev{};
+    prev.game = oprev.game = m + 1;
+    prev.stage = oprev.stage = kStages[r.below(sizeof(kStages) / sizeof(kStages[0]))];
+    prev.asl = oprev.asl = static_cast<u16>(r.below(3) ? 0 : r.next() & 0x1FFF);
+    const int players = r.below(12) ? 2 : 3;
+    prev.num_players = oprev.num_players = static_cast<u8>(players);
+    for (int port = 0; port < players; ++port)
+    {
+      prev.players[port].present = oprev.players[port].present = 1;
+      prev.players[port].char_kind = oprev.players[port].kind = static_cast<u8>(r.below(0x2C));
+      prev.players[port].costume = oprev.players[port].costume = static_cast<u8>(r.below(5));
+      oprev.players[port].team = BO_NO_TEAM;
+    }
+    if (r.below(4) == 0)
+    {
+      prev.restore.valid = oprev.restore.valid = 1;
+      prev.restore.frame = oprev.restore.frame = r.below(5000);
+      prev.restore.checksum = oprev.restore.checksum = r.next();
+      prev.restore.frames_left = oprev.restore.frames_left = r.below(20000);
+      for (int port = 0; port < 2; ++port)
+      {
+        prev.restore.stocks[port] = oprev.restore.stocks[port] = static_cast<u8>(1 + r.below(4));
+        oprev.restore.damage[port] = 0x42000000u + (r.next() & 0xFFFF);
+        prev.restore.damage[port] = std::bit_cast<float>(oprev.restore.damage[port]);
+      }
+    }
+    s.recovery.pending = ours->recovery_pending = r.below(12) != 0;
+    s.recovery.setup = prev;
+    ours->recovery_setup = oprev;
+
+    // the checksums: ours of frames from..from+n-1, the peer's from a nearby frame, the same up to a
+    // frame where they part; a frame without a record (0) here and there
+    const auto crc_of = [&](s64 f, bool parted) {
+      return (static_cast<u32>(f) * 2654435761u ^ (parted ? 0x5BD1E995u : seed * 0x9E3779B1u)) | 1u;
+    };
+    for (auto& x : ours->rec)
+      x.frame = -1;  // as at a match's start
+    RecoveryList own;
+    own.match = m;
+    own.from = r.below(3) ? r.below(300) : r.below(100000);
+    const u32 n = r.below(5) == 0 ? r.below(10) : 150 + r.below(BO_RECOVERY_WINDOW - 149);
+    const s64 parts_at = own.from + r.below(n + 20);
+    for (u32 i = 0; i < n; ++i)
+    {
+      const s64 f = own.from + i;
+      own.crcs.push_back(r.below(60) == 0 ? 0 : crc_of(f, false));
+      // its frame record (not always: an overwritten one is no record)
+      if (r.below(15) != 0)
+      {
+        BoFrameRec& orec = ours->rec[static_cast<uint32_t>(f) % BO_REC_RING];
+        s.history[static_cast<size_t>(f) % s.history.size()] = RandomRecord(r, f, &orec);
+        orec.checksum = s.history[static_cast<size_t>(f) % s.history.size()].checksum = own.crcs.back();
+      }
+    }
+    s.recovery.list = own;
+    ours->recovery.valid = 1;
+    ours->recovery.match = own.match;
+    ours->recovery.from = static_cast<uint32_t>(own.from);
+    ours->recovery.n = n;
+    std::copy(own.crcs.begin(), own.crcs.end(), ours->recovery.crcs);
+
+    const bool peer_list = r.below(10) != 0;
+    RecoveryList theirs;
+    theirs.match = r.below(12) ? m : m + 5;
+    theirs.from = std::max<s64>(0, own.from + static_cast<int>(r.below(41)) - 20);
+    const u32 pn = r.below(BO_RECOVERY_WINDOW + 1);
+    for (u32 i = 0; i < pn; ++i)
+    {
+      const s64 f = theirs.from + i;
+      theirs.crcs.push_back(r.below(80) == 0 ? 0 : crc_of(f, f >= parts_at));
+    }
+
+    const u32 game = NextGame();
+    BoLock none{};
+    none.css = none.kind = 0xFF;
+    none.stage = BO_NO_STAGE;
+    none.team = BO_NO_TEAM;
+    bo_session_set_lock(ours.get(), &none);
+    s.local_lock = LockIn{};
+    // the peer's lock-in and its "dsr", through the wire
+    const LockIn peer = RandomLobbyLock(r, game, AllowedStages(), true);
+    picojson::object st;
+    st["t"] = picojson::value("st");
+    st["host"] = picojson::value(false);
+    st["slot"] = picojson::value(1.0);
+    st["lock"] = LockJson(peer);
+    if (peer_list)
+    {
+      std::string crcs;
+      for (const u32 x : theirs.crcs)
+        crcs += fmt::format("{:08x}", x);
+      picojson::object dsr;
+      dsr["m"] = picojson::value(static_cast<double>(theirs.match));
+      dsr["from"] = picojson::value(static_cast<double>(theirs.from));
+      dsr["crc"] = picojson::value(crcs);
+      st["dsr"] = picojson::value(dsr);
+      if (theirs.match == s.match_index || theirs.match + 1 == s.match_index)  // HandleControl's test
+        s.peers[1].recovery = theirs;
+    }
+    const std::string text = "C" + picojson::value(st).serialize();
+    now += 1000;
+    bo_session_recv(ours.get(), c.peer_ip, c.peer_port, reinterpret_cast<const uint8_t*>(text.data()),
+                    (uint32_t)text.size(), now);
+    s.peers[1].lock = LockFromJson(st["lock"].get<picojson::object>());
+    LockIn mine = RandomLobbyLock(r, game, AllowedStages(), true);
+    const BoLock mine_bo = ToBo(mine);
+    bo_session_set_lock(ours.get(), &mine_bo);
+    PD::SanitizePortValues(mine.port_values);
+    s.local_lock = mine;
+    MaybeDecideSetup();
+
+    BoLobby view;
+    bo_session_lobby(ours.get(), &view);
+    const bool up_decided = s.setup.game == game;
+    CHECKF(up_decided == (view.setup != nullptr), "seed %u: decided %d vs ours %d", seed, (int)up_decided,
+           (int)(view.setup != nullptr));
+    CHECKF(s.recovery.pending == (ours->recovery_pending != 0), "seed %u: pending %d vs ours %d", seed,
+           (int)s.recovery.pending, (int)ours->recovery_pending);
+    const bool restart = s.recovery.pending && own.match + 1 == s.match_index;
+    if (up_decided && view.setup)
+    {
+      const MatchSetup& u = s.setup;
+      const BoMatchSetup& o = *view.setup;
+      bool same = u.game == o.game && u.stage == o.stage && u.asl == o.asl && u.num_players == o.num_players &&
+                  SameRestore(u.restore, o.restore);
+      for (int port = 0; port < 4; ++port)
+        same = same && u.players[port].present == (o.players[port].present != 0) &&
+               (!u.players[port].present ||
+                (u.players[port].char_kind == o.players[port].kind && u.players[port].costume == o.players[port].costume));
+      CHECKF(same, "seed %u: setup stage %#x/%#x, restore valid %d/%d frame %lld/%u", seed, u.stage, o.stage,
+             (int)u.restore.valid, o.restore.valid, (long long)u.restore.frame, o.restore.frame);
+      if (!restart)
+        ++normal;
+      else if (u.restore.valid && u.restore.checksum != 0)
+        ++from_frame;
+      else
+        ++from_start;
+      // (our own "dsr" off, so the state fits the one datagram Sent reads)
+      ours->recovery_pending = 0;
+      now += 60000;
+      bo_session_poll(ours.get(), now);
+      picojson::value v;
+      std::string mine;
+      if (picojson::parse(v, sent.last_state).empty() && v.is<picojson::object>())
+      {
+        const auto& so = v.get<picojson::object>();
+        const auto ms = so.find("match_setup");
+        if (ms != so.end())
+          mine = ms->second.serialize();
+      }
+      const bool js = mine == SetupJson(s.setup).serialize();
+      CHECKF(js, "seed %u: our match_setup differs from SetupJson:\n   ours   %s\n   theirs %s", seed, mine.c_str(),
+             SetupJson(s.setup).serialize().c_str());
+      json_same += js;
+    }
+    else if (!up_decided)
+    {
+      ++waited;
+    }
+    changed += players == 3 && !s.recovery.pending && own.match + 1 == s.match_index;
+    // the records back to none for the next case
+    for (u32 i = 0; i < n; ++i)
+      s.history[static_cast<size_t>(own.from + i) % s.history.size()] = FrameRecord{};
+    s.history.swap(hist);
+  }
+  std::printf("   desync restart: %d cases: %d from an agreed frame, %d from the game's start, %d waited for the "
+              "peer's checksums, %d with other players (a new game), %d not a restart; setups identical to "
+              "upstream DecideRestart; match_setup (\"rs\") JSON identical %d times\n",
+              cases, from_frame, from_start, waited, changed, normal, json_same);
+  CHECK(from_frame > cases / 3 && from_start > cases / 50 && waited > cases / 50 && changed > 0 && normal > 0);
+}
 }  // namespace lobbytest
 
 void test_lobby()
 {
   lobbytest::Decisions();
   lobbytest::Winners();
+  lobbytest::Restores();
+  lobbytest::Restarts();
 }

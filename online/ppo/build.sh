@@ -7,7 +7,7 @@
 # game-code/build.sh builds it, but in a fresh copy under .build/ppo/ so nothing is written into
 # upstream/. Our loader (PPS1, s1/source/s1.cpp loadPPOnline) links it at boot from
 # /Project+/pf/ppwnet/PPOnlineMain.rel; BO's own PPOnline.rel (with its loader) is not built: its
-# loader must never run on a Wii (docs/PPONLINE_ON_WII.md section 0 item 5).
+# loader must never run on a Wii.
 #   sh online/ppo/build.sh   ->   .build/ppo/PPOnlineMain.rel (+ .elf, .map)
 set -e
 cd "$(dirname "$0")"

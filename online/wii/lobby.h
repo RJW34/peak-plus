@@ -2,7 +2,7 @@
 // Copyright (C) 2026 RJW34
 //
 // lobby.cpp's entry points, for session.cpp: P+'s offline Versus menus as Brawl Online's lobby needs
-// them (docs/S4_DESIGN.md "The lobby glue").
+// them.
 
 #ifndef PPW_LOBBY_H
 #define PPW_LOBBY_H

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 RJW34
  */
+#include <string.h>
 #include "bo_setup_hash.h"
 
 /* xxHash 0.8.2 (BSD-2-Clause, see NOTICE), inlined: one-shot XXH3 only, no allocation. */
@@ -293,4 +294,25 @@ uint64_t bo_setup_hash(uint8_t *key, uint32_t len, uint32_t start_frame, uint8_t
 	key[len + 3] = (uint8_t)start_frame;
 	key[len + 4] = countdown_version;
 	return XXH3_64bits(key, len + 5);
+}
+
+void bo_game_uid(const char *match_id, uint32_t game, uint32_t seed, uint32_t match_index, const uint8_t *key,
+		 uint32_t key_len, uint8_t out[16])
+{
+	static uint8_t id[128 + 12 + BO_SETUP_KEY_MAX];
+	const uint32_t v[3] = {game, seed, match_index};
+	uint32_t n = 0, i;
+	XXH128_hash_t h;
+	while (match_id[n] && n < 128) {
+		id[n] = (uint8_t)match_id[n];
+		++n;
+	}
+	for (i = 0; i < 12; ++i)
+		id[n++] = (uint8_t)(v[i / 4] >> (8 * (i % 4)));
+	memcpy(id + n, key, key_len);
+	h = XXH3_128bits(id, n + key_len);
+	for (i = 0; i < 8; ++i) {
+		out[i] = (uint8_t)(h.high64 >> (56 - 8 * i));
+		out[8 + i] = (uint8_t)(h.low64 >> (56 - 8 * i));
+	}
 }

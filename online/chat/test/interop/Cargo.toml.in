@@ -1,0 +1,15 @@
+# run_interop.cmd writes this as Cargo.toml in its build folder, @UP@ replaced by upstream's
+# server workspace (upstream/brawlonline.net/server), and builds there with upstream's Cargo.lock.
+[package]
+name = "chat-interop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+common = { path = "@UP@/crates/common" }
+mmclient = { path = "@UP@/crates/mmclient" }
+hex = "0.4"
+serde_json = "1"
+
+[workspace]

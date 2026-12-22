@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The PC side of the S3 link capacity test (docs/S3_DESIGN.md, build step 4).
+"""The PC side of the S3 link capacity test.
 
 Waits for the Wii's first piece, then sends it a 6 KB message 20 times a second in pieces, switching
 between 548- and 1200-byte pieces every 60 s, and counts the Wii's messages that arrive whole. The

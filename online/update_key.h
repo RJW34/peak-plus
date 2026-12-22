@@ -2,7 +2,7 @@
  * Copyright (C) 2026 RJW34
  *
  * update_key.h: the Ed25519 public key the Wii checks every update manifest with
- * (docs/AUTO_UPDATE_PLAN.md 3.3). The one place it is defined: online/wii/update.cpp compiles it into
+ *. The one place it is defined: online/wii/update.cpp compiles it into
  * PPWNET_main.rel, and tools/sign_manifest.py refuses to sign with a private key that does not match
  * it (it reads the hex below).
  *

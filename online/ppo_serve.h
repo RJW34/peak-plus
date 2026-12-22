@@ -2,7 +2,7 @@
  * Copyright (C) 2026 RJW34
  *
  * ppo_serve.h: the Dolphin half of Brawl Online's PPOM channel (PPOnline/include/ppom.h), done by
- * our own code for the PPOnline plugin (docs/PPONLINE_ON_WII.md). Portable C: the Wii's main module
+ * our own code for the PPOnline plugin. Portable C: the Wii's main module
  * (online/wii/ppo_backend.cpp) gives it the block in the game's memory; a PC test gives it a buffer
  * laid out the same way (big-endian). A port of GameBridge.cpp's Service (1420-1790), FindOpponent
  * (941-1014), MatchStateResponse (871-915) and SyncSession's LOCAL and SESSION (2597-3076), with
@@ -15,6 +15,18 @@
  * step, the controller that locked in as the session's local pad, the session's setup of the next
  * game into SESSION (MATCH_READY: stage, asl, players' characters, costumes and port values), and a
  * desync's byte. The match itself is the session's (the main module's loop top and PPS1's hooks).
+ *
+ * Ranked: FIND_OPPONENT mode 0, GP_FETCH_STEP and
+ * GP_COMPLETE_STEP through ranked_setup.c (GameSetup), GET_MATCH_STATE's Ranked ends (the set over,
+ * the ping check's end, the end notices), the restore of a desynced game into SESSION, the online
+ * connection to mm (online.c: game-alive, a spectate-end per game), and the reports with GET_RANK's
+ * rating (ranked_report.c, R5). Refused unless the account says "ranked": true and neither mm nor the
+ * accounts server is Brawl Online's (ranked_allowed).
+ *
+ * Chat (PpoEnv.chat): the online connection carries a chatKey, chat-* messages go
+ * to the chat member before anything else reads them, its frame runs every loop top (its public-key
+ * work only on the menus), CLEANUP_CONNECTION leaves the match's group. Under the same rule as Ranked:
+ * never on Brawl Online's mm (CHAT_PLAN section 6 / C6: production only after BO's owners agree).
  */
 #ifndef PPW_PPO_SERVE_H
 #define PPW_PPO_SERVE_H
@@ -22,6 +34,7 @@
 #include <stdint.h>
 #include "mm.h"
 #include "match/bo_session.h"
+#include "chat/chat_api.h"
 
 /* The PPOM block's parts as they are in this process's memory (ppom.h Header offsets). */
 typedef struct {
@@ -43,11 +56,16 @@ typedef struct {
 	char display_name[32];
 	char app_version[16];    /* the Brawl Online release whose netcode we speak */
 	uint32_t netcode;
+	uint8_t ranked;          /* "ranked": true: Ranked may be searched (only on an mm that is not
+				    Brawl Online's: a private address, or a name not under brawlonline.net) */
+	char accounts[96];       /* "accounts": the accounts server for Ranked's reports, http://host[:port]
+				    or https://host[:port], by the same rule as `server`; Ranked needs it */
 } PpoAccount;
 
 typedef struct {
 	/* The session with the player mm found, on our released port (GB's OnConnected ->
-	 * Session::Start): the session, or 0 with the reason in why (200 bytes). */
+	 * Session::Start): the session, or 0 with the reason in why (200 bytes). A Ranked match
+	 * (match->mode MM_MODE_RANKED): the session's cfg.ranked = 1 and env.decide = ppo_serve_decide. */
 	BoSession *(*start)(void *ctx, const MmResult *match, uint32_t peer_host, uint16_t peer_port, char *why);
 	/* Leaves it (CLEANUP_CONNECTION, a new search, the peer gone): bo_session_stop and forget it. */
 	void (*stop)(void *ctx, BoSession *s);
@@ -57,8 +75,12 @@ typedef struct {
 	 * ...", BO mm messages.rs update_to) or our netcode differs (1: "... plays a newer version"): the
 	 * line for the CSS from what the update check at boot came to (the newest release needs a manual
 	 * install; the check could not finish, so a restart checks again), or 0 when it has none: the
-	 * backend's own line. May be 0 itself. docs/AUTO_UPDATE_PLAN.md 2.8 */
+	 * backend's own line. May be 0 itself. */
 	const char *(*update_line)(void *ctx, int netcode);
+	/* The chat member (chat_api.h), initialised, or 0: no chat. Used only on an
+	 * mm that is not Brawl Online's (the same rule as Ranked's): then the online connection is
+	 * started for chat too (Direct and Unranked included), with its chatKey. */
+	const PpwChat *chat;
 } PpoEnv;
 
 /* Once the block is found. Starts the network when the account is complete (the search waits for
@@ -71,5 +93,8 @@ void ppo_serve_step(void);
 /* For logs and tests: the search's state (PPOM MmState 0-5) and the session, 0 none. */
 int ppo_serve_mm_state(void);
 const BoSession *ppo_serve_session(void);
+
+/* The session's stage decider for a Ranked set (BoSessionEnv.decide): ranked_setup.c's rs_decide. */
+BoStageDecision ppo_serve_decide(void *ctx, uint32_t game);
 
 #endif

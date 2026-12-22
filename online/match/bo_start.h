@@ -3,7 +3,7 @@
  *
  * bo_start.h: what Brawl Online does to the game's memory to start a match the same on two
  * machines (upstream core/src/Rollback/GameplaySession.cpp, written GS below, and
- * core/src/Rollback/GameplayRollback.cpp; docs/S3_DESIGN.md sections 1-3):
+ * core/src/Rollback/GameplayRollback.cpp):
  *
  *   match start   the three RNG seeds from (session seed, match index) (MatchSeeds), the joiner's
  *                 copy of the host's init block (MergeInitBlock), the agreed substage
@@ -162,7 +162,7 @@ uint16_t bo_sample_hold(const uint8_t pad[BO_PAD_SIZE]);
 void bo_countdown_slots(uint32_t ports, int holds_valid, const uint16_t holds[4],
 			uint8_t out[4 * BO_PAD_SIZE]);
 
-/* ---- the running match (S4): what each frame's pads, checksum and end read (docs/S4_DESIGN.md) */
+/* ---- the running match (S4): what each frame's pads, checksum and end read */
 
 /* PeerData::SanitizePad (PeerData.cpp:387-405): a type word outside 0-3 becomes 0 (GameCube), an
  * error byte other than 00/FF/FE/FD becomes 0, a float at 0x18-0x2C that is not finite or over 1e6
@@ -181,12 +181,16 @@ void bo_holds_after_countdown(uint8_t pad[BO_PAD_SIZE], uint16_t hold, uint32_t 
  * each value as 4 little-endian bytes (Dolphin hashes host-order words on a little-endian PC).
  * `parts`, when not 0, gets the game frame, the RNGs and the fighters' CRC. */
 uint32_t bo_frame_checksum(const BoMem *m, uint32_t parts[5]);
+/* The same checksum, and what FrameChecksum records beside it for a desync restart: per port (by
+ * player number, ReadFighterFields) the damage (a float's bits) and the stocks. */
+uint32_t bo_frame_record(const BoMem *m, uint32_t damage[4], uint32_t stocks[4]);
 
 /* ReadGameResult's winner of a two-player match (GS:5347-5411) on the ports in `ports` (two bits):
  * the port, or 0xFE for a draw. On the clock the game's own place by score first, then more stocks,
  * then less damage. No PPOnline SESSION here: no pause-screen quit byte, no gone flags (3-4 players
- * only). A NaN damage (never in a game) would not compare as upstream's float does. */
-uint8_t bo_game_winner(const BoMem *m, uint32_t ports);
+ * only). A NaN damage (never in a game) would not compare as upstream's float does. `damage` and
+ * `stocks` (or 0) get every port's, as the result reports them. */
+uint8_t bo_game_winner(const BoMem *m, uint32_t ports, uint32_t damage[4], uint32_t stocks[4]);
 
 /* GameplayRollback.cpp:387-460, the state at a loop top (the end of the frame before): */
 int bo_game_set(const BoMem *m);             /* IsGameSet: the rule operator's game set byte */
