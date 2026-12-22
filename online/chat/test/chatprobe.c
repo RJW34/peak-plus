@@ -17,6 +17,9 @@
  * with max_pk 0, as ppo_serve.c in a match): the other side's lines must wait in the queue, then come
  * out after it, in order. Our lines are sent after the pretend match.
  *
+ * --quick: instead of the lines given, the 16 default quick chat messages, each chosen with two D-pad
+ * presses through chat_qc_pads (the pad filter the Wii's pads hook runs), 2.1 s apart.
+ *
  * Exit code 0 when at least one line from someone else arrived and every line of ours was sent (and,
  * with --match, at least one line waited through the match and none was lost from the queue).
  * For the local mm (.build/run) only.
@@ -31,6 +34,7 @@
 #include "../../online.h"
 #include "../../ppw_net.h"
 #include "../chat.h"
+#include "../chat_quick.h"
 
 static ChatState st;
 static int printed_code;
@@ -83,6 +87,10 @@ int main(int argc, char **argv)
 	int queued_at_end = -1, others_after = 0, wrong = 0;
 	const char *direct = 0;
 	char code[32];
+	int quick = 0, q_step = 0, q_next = 0;
+	uint32_t q_chosen = 0;
+	static ChatQcMessages qm;
+	static ChatQcPads qp;
 	MmState mm_last = MM_IDLE;
 
 	/* The lines as UTF-8 (argv is in the ANSI code page, which loses kana and accents). */
@@ -96,7 +104,7 @@ int main(int argc, char **argv)
 		}
 	}
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s user.json server[:port] seconds [--direct=CODE] [--match=MS] [line ...]\n", argv[0]);
+		fprintf(stderr, "usage: %s user.json server[:port] seconds [--direct=CODE] [--match=MS] [--quick] [line ...]\n", argv[0]);
 		return 2;
 	}
 	for (; line < argc && strncmp(argv[line], "--", 2) == 0; ++line) {
@@ -104,6 +112,8 @@ int main(int argc, char **argv)
 			direct = argv[line] + 9;
 		else if (strncmp(argv[line], "--match=", 8) == 0)
 			match_ms = (uint32_t)atoi(argv[line] + 8);
+		else if (strcmp(argv[line], "--quick") == 0)
+			quick = 1;
 	}
 	f = fopen(argv[1], "rb");
 	if (!f)
@@ -126,6 +136,8 @@ int main(int argc, char **argv)
 		rnd[i] = (uint8_t)ppw_random();
 	}
 	chat_init(&st, seed, rnd, uid, send_fn, log_fn, 0);
+	chat_qc_set_defaults(&qm);
+	chat_qc_pads_init(&qp);
 	{
 		LARGE_INTEGER t;
 		QueryPerformanceCounter(&t);
@@ -204,7 +216,29 @@ int main(int argc, char **argv)
 			       st.queue_count, st.counters.drop_queue);
 		}
 		chat_step(&st, now, in_match ? 0 : 1); /* none in a match, one a frame on the menus */
-		if (line < argc && !in_match && (!match_ms || matched_once) && chat_any_reader(&st) &&
+		if (quick) {
+			/* the GameCube controller on port 0: group, let go, message, let go */
+			static const uint32_t dpad[4] = {CHAT_PAD_UP, CHAT_PAD_RIGHT, CHAT_PAD_DOWN, CHAT_PAD_LEFT};
+			uint32_t buttons[4] = {0, 0, 0, 0}, mask[4];
+			const int usable = !in_match && (!match_ms || matched_once) && st.kind != CHAT_NONE;
+			if (q_next < 16 && q_step == 0 && usable && chat_any_reader(&st) && (int32_t)(now - next_send) >= 0)
+				buttons[0] = dpad[q_next / 4], q_step = 1;
+			else if (q_step == 2)
+				buttons[0] = dpad[q_next % 4], q_step = 3;
+			else if (q_step)
+				q_step = (q_step + 1) % 4;
+			chat_qc_pads(&qp, &st, &qm, buttons, usable, now, mask);
+			if (buttons[0] && (mask[0] & buttons[0]) != buttons[0])
+				printf("%6u ms  the D-pad press reached the game: wrong\n", now - start), ++wrong;
+			if (qp.chosen != q_chosen) {
+				q_chosen = qp.chosen;
+				printf("%6u ms  quick message %d \"%s\": %s\n", now - start, qp.last_index, qm.text[qp.last_index],
+				       qp.last_result == CHAT_SENT ? "sent" : chat_qc_notice_text(qp.last_result));
+				q_next += qp.last_result == CHAT_SENT;
+				next_send = now + (qp.last_result == CHAT_SENT ? 2100 : CHAT_QC_OPEN_MS + 200);
+			}
+		}
+		if (!quick && line < argc && !in_match && (!match_ms || matched_once) && chat_any_reader(&st) &&
 		    (int32_t)(now - next_send) >= 0) {
 			ChatSendResult r = chat_send(&st, argv[line], (uint32_t)strlen(argv[line]), now);
 			printf("%6u ms  send \"%s\": %d\n", now - start, argv[line], (int)r);
@@ -244,7 +278,11 @@ int main(int argc, char **argv)
 	online_stop();
 	if (ticket == 1)
 		mm_stop();
-	if (match_ms && (queued_at_end < 1 || others_after < queued_at_end || st.counters.drop_queue || wrong))
+	if (quick)
+		printf("END quick: %d of 16 sent\n", q_next);
+	if (match_ms && (queued_at_end < 1 || others_after < queued_at_end || st.counters.drop_queue))
 		return 1;
-	return others > 0 && line == argc ? 0 : 1;
+	if (wrong || (quick && q_next < 16))
+		return 1;
+	return others > 0 && (quick || line == argc) ? 0 : 1;
 }

@@ -69,7 +69,8 @@ struct Config {
     bool session;  // "role": "host" / "joiner", or "play" through mm
     bool play;     // "play": true: play the match mm finds (the session on the P2P port), not a link test
     bool ranked;   // "ranked": true: PPOnline may search Ranked (ppo_serve.c: only on an mm that is not BO's)
-    bool chat;     // "chat": true: the chat module (PPWCHAT.rel, chat_load.cpp; ppo_serve.c: only on an mm that is not BO's)
+    bool chat;     // "chat": true and no "disableChat": true (Brawl Online's Disable Chat, copied by the installer):
+                   // the chat module (PPWCHAT.rel, chat_load.cpp; ppo_serve.c: only on an mm that is not BO's)
     char accounts[96];  // "accounts": the accounts server for Ranked's reports (http:// or https://, not BO's)
     SessionConfig sc;
 } cfg;
@@ -237,10 +238,12 @@ bool readConfig()
     if (json_get(obj, "ranked", &v) == 0)
         json_bool(v, &ranked);
     cfg.ranked = ranked != 0;
-    int chat = 0;
+    int chat = 0, disableChat = 0;
     if (json_get(obj, "chat", &v) == 0)
         json_bool(v, &chat);
-    cfg.chat = chat != 0;
+    if (json_get(obj, "disableChat", &v) == 0)
+        json_bool(v, &disableChat);
+    cfg.chat = chat && !disableChat;
     cfg.play = play && cfg.server[0] && cfg.uid[0] && cfg.playKey[0];
     // "update", "updateUrl" and "channel" are the updater's (PPWUPD.rel reads them itself, at boot).
     if (cfg.play)

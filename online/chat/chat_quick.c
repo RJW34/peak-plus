@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 RJW34
  *
- * Upstream: core/src/Online/QuickChat.cpp (Parse, Tick); launcher quick_chat.rs DEFAULT_QUICK_CHAT.
+ * Upstream: core/src/Online/QuickChat.cpp (Parse, FilterPad, Tick); core/ui/src/OnlineChatUI.cpp
+ * (DrawQuickChat's notices); launcher quick_chat.rs DEFAULT_QUICK_CHAT.
  */
 #include "chat_quick.h"
 #include "chat.h"
@@ -117,4 +118,78 @@ void chat_qc_result(ChatQuick *q, int sent)
 {
 	if (sent)
 		q->open = 0;
+}
+
+void chat_qc_pads_init(ChatQcPads *p)
+{
+	uint32_t i;
+	for (i = 0; i < sizeof *p; ++i)
+		((uint8_t *)p)[i] = 0;
+	p->last_index = -1;
+}
+
+void chat_qc_pads(ChatQcPads *p, ChatState *st, const ChatQcMessages *m, const uint32_t buttons[4], int usable,
+		  uint32_t now_ms, uint32_t mask[4])
+{
+	static const uint32_t dirs[4] = {CHAT_PAD_UP, CHAT_PAD_RIGHT, CHAT_PAD_DOWN, CHAT_PAD_LEFT};
+	int presses[4 * 5], n = 0, i, k;
+	const int open = p->menu.open;
+
+	/* FilterPad, port by port, with the menu as it was before this frame's presses. */
+	for (i = 0; i < 4; ++i) {
+		const uint32_t now_bits = buttons[i] & (CHAT_PAD_DPAD | CHAT_PAD_B);
+		const uint32_t pressed = now_bits & ~p->prev[i];
+		p->prev[i] = now_bits;
+		mask[i] = 0;
+		if (open && (buttons[i] & CHAT_PAD_B))
+			p->hold_b[i] = 1;
+		else if (!(buttons[i] & CHAT_PAD_B))
+			p->hold_b[i] = 0;
+		if (p->hold_b[i])
+			mask[i] |= CHAT_PAD_B;
+		if (!usable)
+			continue;
+		mask[i] |= CHAT_PAD_DPAD;
+		for (k = 0; k < 4; ++k)
+			if (pressed & dirs[k])
+				presses[n++] = k;
+		if (open && (pressed & CHAT_PAD_B))
+			presses[n++] = CHAT_QC_CANCEL;
+	}
+
+	/* Tick. */
+	chat_qc_tick(&p->menu, now_ms, usable);
+	for (k = 0; k < n; ++k) {
+		const int index = chat_qc_press(&p->menu, m, presses[k], now_ms);
+		ChatSendResult r;
+		uint32_t len = 0;
+		if (index < 0)
+			continue;
+		while (m->text[index][len])
+			++len;
+		r = chat_send(st, m->text[index], len, now_ms);
+		++p->chosen;
+		p->last_index = (int8_t)index;
+		p->last_result = (uint8_t)r;
+		if (r == CHAT_SENT)
+			p->notice = 0;
+		else if (r != CHAT_EMPTY)
+			p->notice = (uint8_t)r;
+		chat_qc_result(&p->menu, r == CHAT_SENT);
+	}
+	if (!p->menu.open)
+		p->notice = 0;
+}
+
+const char *chat_qc_notice_text(int notice)
+{
+	switch (notice) {
+	case CHAT_NO_GROUP:
+		return "Not in a room or match.";
+	case CHAT_NO_READERS:
+		return "Nobody can read chat yet.";
+	case CHAT_TOO_FAST:
+		return "You're sending messages too fast.";
+	}
+	return "";
 }

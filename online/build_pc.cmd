@@ -27,7 +27,7 @@ cl /nologo /W3 /O2 /DENET_PPW /DRR_TEST_ANCHORS /D_CRT_SECURE_NO_WARNINGS /FI"%B
   "%ROOT%ranked_report.c" "%ROOT%https.c" "%ROOT%tools\tcp_pc.c" ^
   "%ROOT%match\bo_control.c" "%ROOT%match\bo_frame.c" "%ROOT%match\bo_gekko.c" "%ROOT%match\bo_setup_hash.c" ^
   "%ROOT%match\bo_start.c" "%ROOT%match\bo_lockstep.c" "%ROOT%match\bo_session.c" "%ROOT%match\ranked_setup.c" ^
-  "%ROOT%chat\chat_member.c" "%ROOT%chat\chat.c" "%ROOT%chat\chat_crypto.c" "%ROOT%chat\chat_text.c" ^
+  "%ROOT%chat\chat_member.c" "%ROOT%chat\chat.c" "%ROOT%chat\chat_crypto.c" "%ROOT%chat\chat_text.c" "%ROOT%chat\chat_quick.c" ^
   "%ROOT%chat\monocypher\monocypher.c" "%ROOT%chat\monocypher\monocypher-ed25519.c" ^
   "%ROOT%enet\ppw.c" "%ROOT%enet\callbacks.c" "%ROOT%enet\host.c" "%ROOT%enet\list.c" ^
   "%ROOT%enet\packet.c" "%ROOT%enet\peer.c" "%ROOT%enet\protocol.c" ^
