@@ -10,8 +10,9 @@ extern "C" {
 #include "../chat/chat_api.h"
 }
 
-// Links /Project+/pf/ppwnet/PPWCHAT.rel and starts its chat member with /Project+/chat-identity.key and
-// this account's uid: its table, or 0 (logged why: no key file, no module, not linked, another build).
-const PpwChat* chatLoad(const char* uid);
+// Links the chat module of the release this boot runs (update slot `slot`, 1 or 2, from boot.txt; 0: the
+// hand-installed files) and starts its chat member with /Project+/chat-identity.key and this account's
+// uid: its table, or 0 (logged why: no key file, no module, not linked, another build).
+const PpwChat* chatLoad(const char* uid, unsigned slot);
 
 #endif

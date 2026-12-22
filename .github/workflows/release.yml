@@ -1,10 +1,10 @@
 # Build a release, sign it for the Wii's auto-updater and publish it.
 #
-# Manual only: it never runs on a push or a schedule. It builds the four files at the commit it is
+# Manual only: it never runs on a push or a schedule. It builds the five files at the commit it is
 # started on, against the Brawl Online commit in upstream.lock (tools/package_release.sh), after the
-# PC suite (online/match/test) passes on Windows, signs the three updatable files (the main module,
-# the updater, PPOnline; tools/sign_manifest.py), keeps the release zips and the update folder as the
-# run's artifacts, and pushes the update folder to the gh-pages branch: the mirror at
+# PC suite (online/match/test) passes on Windows, signs the four updatable files (the main module,
+# the updater, PPOnline, the chat module; tools/sign_manifest.py), keeps the release zips and the
+# update folder as the run's artifacts, and pushes the update folder to the gh-pages branch: the mirror at
 # http://peakplus.walterfam.xyz that every Wii checks (plan 3.1). It makes no GitHub release or tag.
 #
 # The signing key is the secret UPDATE_SIGNING_KEY in the GitHub Environment named like the channel
@@ -77,6 +77,7 @@ jobs:
           git worktree add --detach .build/pages FETCH_HEAD
           python3 -I tools/sign_manifest.py --out .build/pages --version "$VERSION" --channel "$CHANNEL" \
             --serial "$SERIAL" --main .build/wii/PPWNET_main.rel --upd .build/wii/PPWUPD.rel --ppo .build/ppo/PPOnlineMain.rel \
+            --chat .build/wii/PPWCHAT.rel \
             --brawl-online "$BRAWL_ONLINE"
       - uses: actions/upload-artifact@v4
         with:

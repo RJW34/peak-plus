@@ -11,9 +11,12 @@
 // /dev/net/ip/top, the WiiConnect24 start when ppw_net.json says "nwc24", the SO start, then an
 // address from DHCP), fetches <updateUrl>/<channel>/manifest.json and its manifest.sig over plain HTTP
 // (update_tcp.c), checks the Ed25519 signature against the key compiled in (online/update_key.h), and
-// when the manifest names a newer release for this channel streams its three files into the slot that
-// is not running (/Project+/pf/ppwnet/slot1 or slot2), hashing them on the way, reads them back from
-// the card and hashes them again, and writes the slot's installed.txt last (online/update_slots.c).
+// when the manifest names a newer release for this channel streams its four files (PPS1's three and
+// the chat module) into the slot that is not running (/Project+/pf/ppwnet/slot1 or slot2), hashing
+// them on the way, reads them back from the card and hashes them again, and writes the slot's
+// installed.txt last (online/update_slots.c, and its chat line, online/update.c). A slot that an
+// updater from before the chat module installed has the three files only: when this boot runs it and
+// the manifest is its release, the chat module is added to it the same way (decide).
 // The network stays up in IOS afterwards; the main module's own start finds it so.
 //
 // Every wait is bounded: no updateUrl, "update": false or no account means no network start at all;
@@ -88,7 +91,9 @@ struct Config {
 UpdBoot boot;
 UpdInstalled slots[2];
 int valid[2];
+int chat[2];    // the slot's installed.txt has its chat module's line
 u32 installed;  // the highest serial on the card
+bool adding;    // adding the chat module to the slot this boot runs (decide), not a whole release
 Step st = S_START;
 u32 netSince, lastPoll;
 int kind = PPW_UPD_NONE;  // what the check came to (PpwUpd::result)
@@ -212,6 +217,9 @@ void readSlots()
         slotPath(path, s + 1, "installed.txt");
         const int n = readSmall(path, text, sizeof(text));
         valid[s] = n > 0 && upd_installed_parse(text, (uint32_t)n, &slots[s]) == 0;
+        uint32_t size;
+        u8 digest[32];
+        chat[s] = valid[s] && upd_installed_chat(text, (uint32_t)n, &size, digest) == 0;
         if (valid[s] && slots[s].serial > installed)
             installed = slots[s].serial;
     }
@@ -525,18 +533,20 @@ int getStep()
 // "update": false or without an account it ends here, before any network start: no wait at all.
 void start()
 {
-    char line[320], path[64];
+    static char line[448];  // the URL alone may be 127 characters
+    char path[64];
     readConfig();
     sprintf(path, "%spf/ppwnet/boot.txt", MOD_PATCH_DIR);
     const int n = readSmall(path, text, sizeof(text));
     upd_boot_parse(text, n > 0 ? (uint32_t)n : 0, &boot);
     readSlots();
     void* heap = HEAP_GET(HEAP_NETWORK);
-    sprintf(line, "PPWUPD: this boot runs %s (serial %u)%s; slot 1 %s %u, slot 2 %s %u; bad serial %u. Updates %s%s, "
+    sprintf(line, "PPWUPD: this boot runs %s (serial %u)%s; slot 1 %s %u%s, slot 2 %s %u%s; bad serial %u. Updates %s%s, "
                   "channel %s, %s. Network heap largest free %u",
             boot.slot ? (boot.slot == 1 ? "slot 1" : "slot 2") : "the hand-installed files", boot.serial,
             boot.present ? "" : " (no boot.txt)", valid[0] ? slots[0].version : "-", valid[0] ? slots[0].serial : 0,
-            valid[1] ? slots[1].version : "-", valid[1] ? slots[1].serial : 0, boot.bad,
+            chat[0] ? " with chat" : "", valid[1] ? slots[1].version : "-", valid[1] ? slots[1].serial : 0,
+            chat[1] ? " with chat" : "", boot.bad,
             cfg.on && cfg.url[0] ? "from " : cfg.on ? "on, but no updateUrl in ppw_net.json" : "off",
             cfg.on && cfg.url[0] ? cfg.url : "", cfg.channel, UPDATE_KEY_NAME, heap ? MAX_FREE(heap) : 0);
     say(line);
@@ -627,7 +637,7 @@ void netStep()
 void openFile()
 {
     char path[96];
-    slotPath(path, target, UPD_FILE_NAMES[fileIdx]);
+    slotPath(path, target, upd_file_name(fileIdx));
     if (!startGet(man.url[fileIdx], 0, 0, true))
         return;
     fh = FAFopen(path, "w");
@@ -664,6 +674,19 @@ void decide()
     }
     if (r == UPD_BAD_SIGNATURE || r == UPD_BAD_MANIFEST) {
         fail(r == UPD_BAD_SIGNATURE ? "not signed with our key: ignored" : "ignored");
+        return;
+    }
+    // The release this boot runs, installed by an updater that read the manifest's "files" alone: its
+    // slot gets the chat module, written and read back as any file, then its installed.txt again with
+    // the chat line. Nothing else in the slot changes, and PPS1 keeps the choice it made.
+    if (r == UPD_NOT_NEWER && boot.slot && valid[boot.slot - 1] && slots[boot.slot - 1].serial == man.serial &&
+        !chat[boot.slot - 1]) {
+        target = (int)boot.slot;
+        adding = true;
+        sprintf(line, "slot %d has Peak+ %s without its chat module: adding PPWCHAT.rel", target, man.version);
+        say(line);
+        fileIdx = UPD_CHAT;
+        openFile();
         return;
     }
     if (r != UPD_TAKE) {
@@ -705,12 +728,12 @@ void fileDone()
         return;
     }
     if (get.body != man.size[fileIdx] || !upd_same(digest, man.sha256[fileIdx], 32)) {
-        sprintf(line, "%s: %u bytes, %s: not the file the manifest names", UPD_FILE_NAMES[fileIdx], get.body,
+        sprintf(line, "%s: %u bytes, %s: not the file the manifest names", upd_file_name(fileIdx), get.body,
                 get.body != man.size[fileIdx] ? "wrong size" : "wrong SHA-256");
         fail(line);
         return;
     }
-    slotPath(path, target, UPD_FILE_NAMES[fileIdx]);
+    slotPath(path, target, upd_file_name(fileIdx));
     fh = FAFopen(path, "r");
     if (!fh) {
         fail("could not read back a file just written");
@@ -736,14 +759,14 @@ void readbackStep()
     fh = 0;
     ppw_sha256_final(&sha, digest);
     if (fileBytes != man.size[fileIdx] || !upd_same(digest, man.sha256[fileIdx], 32)) {
-        sprintf(line, "the SD card did not keep %s (read back %u bytes, %s)", UPD_FILE_NAMES[fileIdx], fileBytes,
+        sprintf(line, "the SD card did not keep %s (read back %u bytes, %s)", upd_file_name(fileIdx), fileBytes,
                 fileBytes != man.size[fileIdx] ? "wrong size" : "wrong SHA-256");
         fail(line);
         return;
     }
-    sprintf(line, "%s: %u bytes written and read back, SHA-256 matches", UPD_FILE_NAMES[fileIdx], fileBytes);
+    sprintf(line, "%s: %u bytes written and read back, SHA-256 matches", upd_file_name(fileIdx), fileBytes);
     say(line);
-    if (++fileIdx < UPD_FILES)
+    if (++fileIdx < UPD_ALL)
         openFile();
     else
         st = S_FINISH;
@@ -761,7 +784,8 @@ void finish()
         in.size[f] = man.size[f];
         memcpy(in.sha256[f], man.sha256[f], 32);
     }
-    const u32 n = upd_installed_format(&in, text, sizeof(text));
+    u32 n = upd_installed_format(&in, text, sizeof(text));
+    n = n ? upd_installed_add_chat(text, n, sizeof(text), man.size[UPD_CHAT], man.sha256[UPD_CHAT]) : 0;
     slotPath(path, target, "manifest.json");
     bool ok = writeWhole(path, manifest, manifestLen);
     slotPath(path, target, "manifest.sig");
@@ -770,6 +794,11 @@ void finish()
     ok = ok && n && writeWhole(path, text, n);
     if (!ok) {
         fail("the SD card refused the slot's last files");
+        return;
+    }
+    if (adding) {  // the release PPS1 chose is unchanged: nothing new to choose
+        sprintf(line, "slot %d has its chat module now", target);
+        end(line);
         return;
     }
     kind = PPW_UPD_INSTALLED;

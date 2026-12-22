@@ -61,6 +61,7 @@ struct Config {
     char displayName[32];
     char target[16];
     char appVersion[16];
+    u32 slot;      // the update slot this boot runs (boot.txt, written by PPS1): 1 or 2, 0 the hand-installed files
     u32 mode;
     u32 netcode;
     char echo[40];
@@ -199,7 +200,7 @@ bool readConfig()
     {
         static char man[1536];
         char boot[64];
-        u32 slot = 0;
+        cfg.slot = 0;
         sprintf(path, "%spf/ppwnet/boot.txt", MOD_PATCH_DIR);
         void* bf = FAFopen(path, "r");
         int bn = bf ? FAFread(boot, 1, sizeof(boot) - 1, bf) : 0;
@@ -211,10 +212,10 @@ bool readConfig()
             while (i < bn && boot[i] != ' ')
                 ++i;
             if (i + 1 < bn && (boot[i + 1] == '1' || boot[i + 1] == '2'))
-                slot = (u32)(boot[i + 1] - '0');
+                cfg.slot = (u32)(boot[i + 1] - '0');
         }
-        if (slot) {
-            sprintf(path, "%spf/ppwnet/slot%u/manifest.json", MOD_PATCH_DIR, slot);
+        if (cfg.slot) {
+            sprintf(path, "%spf/ppwnet/slot%u/manifest.json", MOD_PATCH_DIR, cfg.slot);
             void* mf = FAFopen(path, "r");
             int mn = mf ? FAFread(man, 1, sizeof(man) - 1, mf) : 0;
             if (mf)
@@ -632,7 +633,7 @@ void begin()
         PpoEnv ops = {ppoSessionStart, ppoSessionStop, 0, 0, ppoUpdateLine, 0};
         // Chat: its module only when asked for and with an account.
         if (cfg.chat && cfg.server[0] && cfg.uid[0] && cfg.playKey[0])
-            ops.chat = chatLoad(cfg.uid);
+            ops.chat = chatLoad(cfg.uid, cfg.slot);
         ppoStart(&a, &ops);
         phase = PPO;
         return;

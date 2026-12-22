@@ -319,7 +319,7 @@ makes the two players' games disagree):
 1. Put the Wii's SD card in your PC.
 2. Open the extracted folder, then the `SD` folder inside it. You'll see a `Project+` folder.
 3. Copy that `Project+` folder to the **root of the SD card**. Windows asks about merging and
-   replacing: choose **Replace the files in the destination**. This only adds Peak+'s four files
+   replacing: choose **Replace the files in the destination**. This only adds Peak+'s five files
    to the Project+ that's already there.
 
 ### 10.3 If you ever installed Brawl Online's Wii files, remove them
@@ -416,7 +416,7 @@ Eject the SD card safely and put it in the Wii's SD slot (front of the Wii, behi
 |---|---|
 | Project+ sends you back to the Homebrew Channel | Disc players: the disc isn't in, or it isn't the North American Brawl. USB players: the USB drive isn't found; check part 8 and the port. |
 | The game freezes or crashes when you go online | Disc players: check part 7 (`cios = 56`). USB players: check part 8.1 and 8.5. |
-| No ONLINE option, or it doesn't do anything | Wait the full 25 seconds after the menus appear (part 11 step 4). Check that all four Peak+ files are on the card: run `Install account.bat` again and read what it says. |
+| No ONLINE option, or it doesn't do anything | Wait the full 25 seconds after the menus appear (part 11 step 4). Check that all five Peak+ files are on the card: run `Install account.bat` again and read what it says. |
 | "Searching..." never finds your friend | Both of you must type each other's code exactly, including the `#` and number. Check your Wii's connection test (part 9). |
 | It says your version is too old, or you can't log in | Brawl Online's launcher updated: run `Install account.bat` again (part 12). |
 | The game gets out of sync | Use a GameCube controller (not a Wii Remote) and make sure the Wii is set to 16:9 (part 9). |

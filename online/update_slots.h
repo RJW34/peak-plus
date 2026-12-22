@@ -5,10 +5,11 @@
  * PPWUPD.rel) to the loader that picks what to run (PPS1, s1/source/s1.cpp), and the rule that picks
  * it.
  *
- *   /Project+/pf/ppwnet/PPWNET_main.rel, PPWUPD.rel, PPOnlineMain.rel   the hand-installed files
- *                                                                         ("factory")
+ *   /Project+/pf/ppwnet/PPWNET_main.rel, PPWUPD.rel, PPOnlineMain.rel, PPWCHAT.rel   the hand-installed
+ *                                                                                      files ("factory")
  *   /Project+/pf/ppwnet/slot1/, slot2/   a release each, written by the updater: PPWNET_main.rel,
- *       PPWUPD.rel, PPOnlineMain.rel, manifest.json, manifest.sig, installed.txt (written last)
+ *       PPWUPD.rel, PPOnlineMain.rel, PPWCHAT.rel, manifest.json, manifest.sig, installed.txt (written
+ *       last)
  *   /Project+/pf/ppwnet/boot.txt         what PPS1 loaded this boot, and the tries
  *
  * installed.txt (plain lines, so PPS1 needs no JSON):
@@ -18,6 +19,9 @@
  *   PPWNET_main.rel 231424 <sha256, 64 hex digits>
  *   PPWUPD.rel 52480 <sha256>
  *   PPOnlineMain.rel 365368 <sha256>
+ *   PPWCHAT.rel 92048 <sha256>   the chat module, which the main module links (online/wii/chat_load.cpp)
+ *                                and PPS1 never reads: upd_installed_parse skips the line, as it skips
+ *                                any it does not know (online/update.c upd_installed_chat reads it)
  * boot.txt:
  *   boot 38 2          this boot's serial and slot (0 0: the factory files)
  *   confirmed 0        1 once PPS1 saw the release run 30 s on the menus with all three files

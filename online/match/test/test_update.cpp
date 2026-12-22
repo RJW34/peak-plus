@@ -3,7 +3,8 @@
 // The auto-updater's portable half: the vendored SHA-256 and
 // Ed25519 against their published vectors (FIPS 180-2 examples, RFC 8032 section 7.1 tests 1-3), the
 // signed manifest and the rule for taking it (online/update.c), the URLs and HTTP pieces the Wii's
-// state machine uses, and the slot files PPS1 reads at boot (online/update_slots.c). The Wii's half
+// state machine uses, and the slot files PPS1 reads at boot (online/update_slots.c) with the chat
+// module's line in installed.txt. The Wii's half
 // (the socket, the card, online/wii/update.cpp) is checked in Dolphin.
 #include "test_util.h"
 #include <algorithm>
@@ -49,7 +50,8 @@ std::string sha(const void* p, size_t n)
 }
 
 // Made by a one-off script with tools/sign_manifest.py's build_manifest and Python's cryptography:
-// the test key's private half is SHA-256("Peak+ updater PC test key, not a release key").
+// the test key's private half is SHA-256("Peak+ updater PC test key, not a release key"). M_NO_CHAT is
+// the layout of the releases before the chat module (no "extraFiles").
 static const char* TEST_PUBLIC_HEX = "10fa08ee575a78bcd70b50a523c2d2e69c71d1a789a84c4db523808f767ad175";
 static const char* M_OK =
     "{\n"
@@ -83,9 +85,17 @@ static const char* M_OK =
     "   \"sha256\": \"a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7\",\n"
     "   \"url\": \"f/a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7.rel\"\n"
     "  }\n"
+    " ],\n"
+    " \"extraFiles\": [\n"
+    "  {\n"
+    "   \"name\": \"PPWCHAT.rel\",\n"
+    "   \"size\": 17,\n"
+    "   \"sha256\": \"f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4\",\n"
+    "   \"url\": \"f/f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4.rel\"\n"
+    "  }\n"
     " ]\n"
     "}\n";
-static const char* S_OK = "a07b84ab9174eb4b0ddb6dc3f2e43c7fd81d1c86d743ea6d8f22e60687e8a43ef74e4d6bb141872b6e8b30c4767dd4b0af85ca187c0bca1406b5858ee7f46d0d";
+static const char* S_OK = "01a4e919a57e6b7310db2e056b0bd9556c9fa24995bf7c157e8234da34eee0959135dc4904bf42d604df9aecdc40c45af45dcbcf6c0d06f69b6e611cbbc4eb04";
 static const char* M_FORMAT2 =
     "{\n"
     " \"format\": 2,\n"
@@ -118,39 +128,18 @@ static const char* M_FORMAT2 =
     "   \"sha256\": \"a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7\",\n"
     "   \"url\": \"f/a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7.rel\"\n"
     "  }\n"
-    " ]\n"
-    "}\n";
-static const char* S_FORMAT2 = "ea516587b8faf5cd48f885812ff36b7ddef4cd1fc77109ceba0e9c1ad9c6dcace38495e424e43aab44744b0a1ebaa9275f5abd0ad51f9b8d6ce06539148e620d";
-static const char* M_TWO_FILES =
-    "{\n"
-    " \"format\": 1,\n"
-    " \"serial\": 38,\n"
-    " \"channel\": \"stable\",\n"
-    " \"version\": \"v0.4.1\",\n"
-    " \"brawlOnline\": \"0.2.64\",\n"
-    " \"brawlOnlineCommit\": \"9e3d7a67426a1a33a576bf0405b7124010f249d7\",\n"
-    " \"netcode\": 2,\n"
-    " \"ppom\": 15,\n"
-    " \"api\": 4,\n"
-    " \"pps1\": 4,\n"
-    " \"notes\": \"Follows Brawl Online 0.2.64\",\n"
-    " \"files\": [\n"
+    " ],\n"
+    " \"extraFiles\": [\n"
     "  {\n"
-    "   \"name\": \"PPWNET_main.rel\",\n"
+    "   \"name\": \"PPWCHAT.rel\",\n"
     "   \"size\": 17,\n"
-    "   \"sha256\": \"0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549\",\n"
-    "   \"url\": \"f/0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549.rel\"\n"
-    "  },\n"
-    "  {\n"
-    "   \"name\": \"PPOnlineMain.rel\",\n"
-    "   \"size\": 9,\n"
-    "   \"sha256\": \"a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7\",\n"
-    "   \"url\": \"f/a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7.rel\"\n"
+    "   \"sha256\": \"f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4\",\n"
+    "   \"url\": \"f/f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4.rel\"\n"
     "  }\n"
     " ]\n"
     "}\n";
-static const char* S_TWO_FILES = "6f1a1763f478297f824103f2cd48153a8a23efb4cd168a43ca059badc80808b8c2cd5afd5210728fb39d2e17bd43ffe8bc58e7278ff2c00c522b9e220fd1f203";
-static const char* M_FOUR_FILES =
+static const char* S_FORMAT2 = "c975001a1bca66dc2544cc57d481ca5cd86123f1438d1597c7b3204065fb5205a961601be013232b68151540e565fb4e919241071ef1b45373eff8068600b304";
+static const char* M_NO_CHAT =
     "{\n"
     " \"format\": 1,\n"
     " \"serial\": 38,\n"
@@ -181,16 +170,59 @@ static const char* M_FOUR_FILES =
     "   \"size\": 9,\n"
     "   \"sha256\": \"a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7\",\n"
     "   \"url\": \"f/a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7.rel\"\n"
+    "  }\n"
+    " ]\n"
+    "}\n";
+static const char* S_NO_CHAT = "a07b84ab9174eb4b0ddb6dc3f2e43c7fd81d1c86d743ea6d8f22e60687e8a43ef74e4d6bb141872b6e8b30c4767dd4b0af85ca187c0bca1406b5858ee7f46d0d";
+static const char* M_OTHER_FILE =
+    "{\n"
+    " \"format\": 1,\n"
+    " \"serial\": 38,\n"
+    " \"channel\": \"stable\",\n"
+    " \"version\": \"v0.4.1\",\n"
+    " \"brawlOnline\": \"0.2.64\",\n"
+    " \"brawlOnlineCommit\": \"9e3d7a67426a1a33a576bf0405b7124010f249d7\",\n"
+    " \"netcode\": 2,\n"
+    " \"ppom\": 15,\n"
+    " \"api\": 5,\n"
+    " \"pps1\": 5,\n"
+    " \"notes\": \"Follows Brawl Online 0.2.64\",\n"
+    " \"files\": [\n"
+    "  {\n"
+    "   \"name\": \"PPWNET_main.rel\",\n"
+    "   \"size\": 17,\n"
+    "   \"sha256\": \"0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549\",\n"
+    "   \"url\": \"f/0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549.rel\"\n"
+    "  },\n"
+    "  {\n"
+    "   \"name\": \"PPWUPD.rel\",\n"
+    "   \"size\": 13,\n"
+    "   \"sha256\": \"97de0b66b6770b4f7566dc287345008756227192672dbcb1eb17bca148b5bc89\",\n"
+    "   \"url\": \"f/97de0b66b6770b4f7566dc287345008756227192672dbcb1eb17bca148b5bc89.rel\"\n"
+    "  },\n"
+    "  {\n"
+    "   \"name\": \"PPOnlineMain.rel\",\n"
+    "   \"size\": 9,\n"
+    "   \"sha256\": \"a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7\",\n"
+    "   \"url\": \"f/a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7.rel\"\n"
+    "  }\n"
+    " ],\n"
+    " \"extraFiles\": [\n"
+    "  {\n"
+    "   \"name\": \"PPWCHAT.rel\",\n"
+    "   \"size\": 17,\n"
+    "   \"sha256\": \"f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4\",\n"
+    "   \"url\": \"f/f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4.rel\"\n"
     "  },\n"
     "  {\n"
     "   \"name\": \"Other.rel\",\n"
     "   \"size\": 17,\n"
-    "   \"sha256\": \"0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549\",\n"
-    "   \"url\": \"f/0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549.rel\"\n"
+    "   \"sha256\": \"f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4\",\n"
+    "   \"url\": \"f/f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4.rel\"\n"
     "  }\n"
     " ]\n"
     "}\n";
-static const char* S_FOUR_FILES = "737d4e0d519d3ea7ed0792afb4f543f4785bde1bf4398f0dcaa14db1edfaa3748fff861a39f1ca481a7902086704e74a823e752658b903ff281a9c1f18baf40c";
+static const char* S_OTHER_FILE = "e986f8f9505f45dca4a49dd69372b5a329684daec0b17013e19f582f7d9c19e7984819090dd96472a80b22c8d3bd6d9c1daa5c7454a598bc05f7fd69afff6903";
 static const char* M_SAME_FILE_TWICE =
     "{\n"
     " \"format\": 1,\n"
@@ -212,10 +244,10 @@ static const char* M_SAME_FILE_TWICE =
     "   \"url\": \"f/0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549.rel\"\n"
     "  },\n"
     "  {\n"
-    "   \"name\": \"PPWNET_main.rel\",\n"
-    "   \"size\": 17,\n"
-    "   \"sha256\": \"0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549\",\n"
-    "   \"url\": \"f/0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549.rel\"\n"
+    "   \"name\": \"PPWUPD.rel\",\n"
+    "   \"size\": 13,\n"
+    "   \"sha256\": \"97de0b66b6770b4f7566dc287345008756227192672dbcb1eb17bca148b5bc89\",\n"
+    "   \"url\": \"f/97de0b66b6770b4f7566dc287345008756227192672dbcb1eb17bca148b5bc89.rel\"\n"
     "  },\n"
     "  {\n"
     "   \"name\": \"PPOnlineMain.rel\",\n"
@@ -223,9 +255,23 @@ static const char* M_SAME_FILE_TWICE =
     "   \"sha256\": \"a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7\",\n"
     "   \"url\": \"f/a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7.rel\"\n"
     "  }\n"
+    " ],\n"
+    " \"extraFiles\": [\n"
+    "  {\n"
+    "   \"name\": \"PPWCHAT.rel\",\n"
+    "   \"size\": 17,\n"
+    "   \"sha256\": \"f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4\",\n"
+    "   \"url\": \"f/f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4.rel\"\n"
+    "  },\n"
+    "  {\n"
+    "   \"name\": \"PPWUPD.rel\",\n"
+    "   \"size\": 13,\n"
+    "   \"sha256\": \"97de0b66b6770b4f7566dc287345008756227192672dbcb1eb17bca148b5bc89\",\n"
+    "   \"url\": \"f/97de0b66b6770b4f7566dc287345008756227192672dbcb1eb17bca148b5bc89.rel\"\n"
+    "  }\n"
     " ]\n"
     "}\n";
-static const char* S_SAME_FILE_TWICE = "2a6d2ec9444c9bc77ff0afa908bfa95501944f04d21f6a5fd715d65daf2922b5e5207a65a87a27113acd57d23458b1e897b53cc1cbdee9293698750ec20ef308";
+static const char* S_SAME_FILE_TWICE = "ae6928c7712001ce4f06755d33054681567b56ee078c5fea66a1f570d6c39053931c02b887af79eba54d9c5ec5eb4e52d8a68c68831cd346cb5395167f34fc08";
 static const char* M_NO_HASH =
     "{\n"
     " \"format\": 1,\n"
@@ -243,6 +289,7 @@ static const char* M_NO_HASH =
     "  {\n"
     "   \"name\": \"PPWNET_main.rel\",\n"
     "   \"size\": 17,\n"
+    "   \"sha256\": \"0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549\",\n"
     "   \"url\": \"f/0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549.rel\"\n"
     "  },\n"
     "  {\n"
@@ -257,9 +304,16 @@ static const char* M_NO_HASH =
     "   \"sha256\": \"a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7\",\n"
     "   \"url\": \"f/a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7.rel\"\n"
     "  }\n"
+    " ],\n"
+    " \"extraFiles\": [\n"
+    "  {\n"
+    "   \"name\": \"PPWCHAT.rel\",\n"
+    "   \"size\": 17,\n"
+    "   \"url\": \"f/f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4.rel\"\n"
+    "  }\n"
     " ]\n"
     "}\n";
-static const char* S_NO_HASH = "a7feb6259f8900185c00bb57567dfba55b4f3178330938b5be0c6d4c5f3c3e4ec602aaef371ffd2605bb1bdd9dbe8215f9e858b06ceefa86e0926c2d090ed305";
+static const char* S_NO_HASH = "f950e0cb2187cd7882c91e7099b2a439f14cb5f7dce1672b4ee8c9062e4c17f43282acddf893a179653e1c7c2add8a62034617c4f77bbfbdfecb02d739f96309";
 static const char* M_ABS_URL =
     "{\n"
     " \"format\": 1,\n"
@@ -278,7 +332,7 @@ static const char* M_ABS_URL =
     "   \"name\": \"PPWNET_main.rel\",\n"
     "   \"size\": 17,\n"
     "   \"sha256\": \"0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549\",\n"
-    "   \"url\": \"http://10.0.0.2:8080/mirror/f/x.rel\"\n"
+    "   \"url\": \"f/0990e2ee6b40f728d363112e083c1af83dbd0258fee50d8d4a8121f047be3549.rel\"\n"
     "  },\n"
     "  {\n"
     "   \"name\": \"PPWUPD.rel\",\n"
@@ -292,9 +346,17 @@ static const char* M_ABS_URL =
     "   \"sha256\": \"a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7\",\n"
     "   \"url\": \"f/a034e5d07cdf605f89d7825b88f2d35e2240493cf59f1c1926935cdc3bdec4d7.rel\"\n"
     "  }\n"
+    " ],\n"
+    " \"extraFiles\": [\n"
+    "  {\n"
+    "   \"name\": \"PPWCHAT.rel\",\n"
+    "   \"size\": 17,\n"
+    "   \"sha256\": \"f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4\",\n"
+    "   \"url\": \"http://10.0.0.2:8080/m/f/f5fbda397ce58b8d728b81f62b84ce6b471e16df0b7351987efa17c0f6ab00d4.rel\"\n"
+    "  }\n"
     " ]\n"
     "}\n";
-static const char* S_ABS_URL = "d06e9217b7759432bad67c9b84c1e8f7626056e3f7aee67449e59a400de83abeca788bdb8908a26733a9419c8a52198b559eacf39d1b80473ef1368f91e7ab06";
+static const char* S_ABS_URL = "2607dbdf006a3f4c2af3126b5b25377eee1a4d702535490e236e520141479041ebcb09da5966f92c7387c66afb51b28f7d6303503e0b58d01431dcfb352dec01";
 
 int check(const char* text, const char* sigHex, const uint8_t* key, const char* channel, uint32_t installed,
           uint32_t bad, uint32_t pps1, UpdManifest* m)
@@ -361,12 +423,14 @@ void test_manifest()
   CHECK(m.format == 1 && m.serial == 38 && m.pps1 == 5 && m.api == 5 && m.netcode == 2 && m.ppom == 15);
   CHECK(std::strcmp(m.channel, "stable") == 0 && std::strcmp(m.version, "v0.4.1") == 0);
   CHECK(std::strcmp(m.brawl_online, "0.2.64") == 0 && std::strcmp(m.notes, "Follows Brawl Online 0.2.64") == 0);
-  CHECK(m.size[UPD_MAIN] == 17 && m.size[UPD_UPD] == 13 && m.size[UPD_PPO] == 9);
+  CHECK(m.size[UPD_MAIN] == 17 && m.size[UPD_UPD] == 13 && m.size[UPD_PPO] == 9 && m.size[UPD_CHAT] == 17);
   CHECK(hexs(m.sha256[UPD_MAIN], 32) == sha("main module bytes", 17));
   CHECK(hexs(m.sha256[UPD_UPD], 32) == sha("updater bytes", 13));
   CHECK(hexs(m.sha256[UPD_PPO], 32) == sha("ppo bytes", 9));
+  CHECK(hexs(m.sha256[UPD_CHAT], 32) == sha("chat module bytes", 17));
   CHECK(std::strcmp(m.url[UPD_UPD], ("f/" + sha("updater bytes", 13) + ".rel").c_str()) == 0);
   CHECK(std::strcmp(m.url[UPD_MAIN], ("f/" + sha("main module bytes", 17) + ".rel").c_str()) == 0);
+  CHECK(std::strcmp(m.url[UPD_CHAT], ("f/" + sha("chat module bytes", 17) + ".rel").c_str()) == 0);
   CHECK(check(M_OK, S_OK, key.data(), "stable", 0, 0, 5, &m) == UPD_TAKE);  // only the factory files
 
   // Signature: one byte of the manifest, one of the signature, another key (the release key
@@ -396,13 +460,14 @@ void test_manifest()
 
   // Signed, but not a manifest this build takes.
   CHECK(check(M_FORMAT2, S_FORMAT2, key.data(), "stable", 37, 0, 5, &m) == UPD_BAD_MANIFEST);
-  // Exactly the three files: a release of API 4 (two files, no updater module) or one with a
-  // fourth file is refused.
-  CHECK(check(M_TWO_FILES, S_TWO_FILES, key.data(), "stable", 37, 0, 5, &m) == UPD_BAD_MANIFEST);
-  CHECK(check(M_FOUR_FILES, S_FOUR_FILES, key.data(), "stable", 37, 0, 5, &m) == UPD_BAD_MANIFEST);
+  // Exactly the four files: a release without the chat module (the layout before it) or one with a
+  // fifth file is refused.
+  CHECK(check(M_NO_CHAT, S_NO_CHAT, key.data(), "stable", 37, 0, 5, &m) == UPD_BAD_MANIFEST);
+  CHECK(check(M_OTHER_FILE, S_OTHER_FILE, key.data(), "stable", 37, 0, 5, &m) == UPD_BAD_MANIFEST);
   CHECK(check(M_SAME_FILE_TWICE, S_SAME_FILE_TWICE, key.data(), "stable", 37, 0, 5, &m) == UPD_BAD_MANIFEST);
   CHECK(check(M_NO_HASH, S_NO_HASH, key.data(), "stable", 37, 0, 5, &m) == UPD_BAD_MANIFEST);
   CHECK(check(M_ABS_URL, S_ABS_URL, key.data(), "stable", 37, 0, 5, &m) == UPD_TAKE);
+  CHECK(std::strncmp(m.url[UPD_CHAT], "http://10.0.0.2:8080/m/f/", 25) == 0);
   CHECK(std::strcmp(upd_result_name(UPD_NEEDS_PPS1), upd_result_name(UPD_TAKE)) != 0);
 
   // A downloaded file is checked by the hash the manifest signed (update.cpp: as it streams in and
@@ -550,6 +615,61 @@ void test_slots()
   CHECK(upd_boot_order(&b, 0, s, valid, 4, order) == 0);
 }
 
+// installed.txt's chat line: written after the three files' lines, read back, and skipped by the
+// reader PPS1 has (so a slot with the chat module stays a valid slot for every PPS1 on the cards).
+void test_chat_line()
+{
+  CHECK(std::strcmp(upd_file_name(UPD_MAIN), "PPWNET_main.rel") == 0 && std::strcmp(upd_file_name(UPD_PPO), "PPOnlineMain.rel") == 0);
+  CHECK(std::strcmp(upd_file_name(UPD_CHAT), "PPWCHAT.rel") == 0);
+  UpdInstalled in, three, four;
+  std::memset(&in, 0, sizeof(in));
+  in.serial = 12;
+  in.pps1 = 6;
+  std::strcpy(in.version, "v0.3.2");
+  in.size[UPD_MAIN] = 306904;
+  in.size[UPD_UPD] = 67568;
+  in.size[UPD_PPO] = 365368;
+  for (int i = 0; i < 32; i++)
+    in.sha256[0][i] = (uint8_t)i, in.sha256[1][i] = (uint8_t)(0x40 + i), in.sha256[2][i] = (uint8_t)(0x80 + i);
+  uint8_t chatSha[32], got[32];
+  for (int i = 0; i < 32; i++)
+    chatSha[i] = (uint8_t)(0xe0 - i);
+  char text[512];
+  const uint32_t n3 = upd_installed_format(&in, text, sizeof(text));
+  CHECK(n3 > 0);
+  uint32_t size = 0;
+  CHECK(upd_installed_chat(text, n3, &size, got) != 0);  // a slot an older updater wrote
+  CHECK(upd_installed_parse(text, n3, &three) == 0);
+  const uint32_t n4 = upd_installed_add_chat(text, n3, sizeof(text), 92048, chatSha);
+  CHECK(n4 > n3 && n4 == std::strlen(text));
+  CHECK(std::string(text + n3) == "PPWCHAT.rel 92048 " + hexs(chatSha, 32) + "\n");
+  CHECK(upd_installed_chat(text, n4, &size, got) == 0 && size == 92048 && std::memcmp(got, chatSha, 32) == 0);
+  // PPS1's reader: the same slot with or without the line.
+  CHECK(upd_installed_parse(text, n4, &four) == 0);
+  CHECK(std::memcmp(&three, &four, sizeof(three)) == 0);
+  // The whole file fits the 511 bytes PPS1 and the updater read of it, with the longest version.
+  std::strcpy(in.version, "v123456789.12345.123456");
+  CHECK(upd_installed_add_chat(text, upd_installed_format(&in, text, sizeof(text)), sizeof(text), 4294967295u, chatSha) < 511);
+  // Does not fit: nothing half written is reported as written.
+  CHECK(upd_installed_add_chat(text, n3, n3 + 40, 92048, chatSha) == 0);
+  // Read back: Windows line ends, the line anywhere, and torn or edited lines refused.
+  const std::string line = "PPWCHAT.rel 92048 " + hexs(chatSha, 32);
+  std::string t = "serial 12\r\n" + line + "\r\nversion v0.3.2\r\n";
+  CHECK(upd_installed_chat(t.c_str(), (uint32_t)t.size(), &size, got) == 0 && size == 92048);
+  t = "serial 12\n" + line;  // last line, no line end
+  CHECK(upd_installed_chat(t.c_str(), (uint32_t)t.size(), &size, got) == 0);
+  t = "serial 12\n" + line.substr(0, line.size() - 1) + "\n";  // a digit short
+  CHECK(upd_installed_chat(t.c_str(), (uint32_t)t.size(), &size, got) != 0);
+  t = "serial 12\n" + line + "0\n";  // a digit long
+  CHECK(upd_installed_chat(t.c_str(), (uint32_t)t.size(), &size, got) != 0);
+  t = "serial 12\nPPWCHAT.rel  " + hexs(chatSha, 32) + "\n";  // no size
+  CHECK(upd_installed_chat(t.c_str(), (uint32_t)t.size(), &size, got) != 0);
+  t = "serial 12\nXPWCHAT.rel 92048 " + hexs(chatSha, 32) + "\n";
+  CHECK(upd_installed_chat(t.c_str(), (uint32_t)t.size(), &size, got) != 0);
+  t = "serial 12\n" + line;
+  CHECK(upd_installed_chat(t.c_str(), (uint32_t)t.size() - 30, &size, got) != 0);  // cut short
+}
+
 }  // namespace
 
 void test_update()
@@ -559,4 +679,5 @@ void test_update()
   test_manifest();
   test_url_http();
   test_slots();
+  test_chat_line();
 }

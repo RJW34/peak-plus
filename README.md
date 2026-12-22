@@ -33,6 +33,7 @@ A Wii can't run Brawl Online's Dolphin, so the work is split, the same way
 - **`PPWNET_main.rel`** is the Peak+ client. It answers the plugin the way Brawl Online's Dolphin
   would and speaks Brawl Online's network protocol to the server and the other player.
 - **`PPWUPD.rel`** checks for updates at boot and unloads itself before the game starts.
+- **`PPWCHAT.rel`** is the in-game chat. It's still being worked on and stays off for now.
 
 Brawl Online's Dolphin hides lag with rollback. A Wii doesn't have the memory or speed for that, so
 Peak+ waits for the other player's input instead (2 frames of input delay). The Dolphin on the
@@ -47,8 +48,8 @@ make an account, sign in and start the game once. Your Wii then uses that same a
 below copies it onto the SD card), so you show up to other players under your own connect code.
 
 You also need Project+ v3.2.1 already working on the Wii, on IOS 56 ([SETUP.md](SETUP.md) walks
-through it). Peak+ is four files. They come from one build and only work
-together, so always copy all four from the same release:
+through it). Peak+ is five files. They come from one build and only work
+together, so always copy all five from the same release:
 
 | File | Goes in |
 |---|---|
@@ -56,6 +57,7 @@ together, so always copy all four from the same release:
 | `PPWNET_main.rel` | `SD:/Project+/pf/ppwnet/` (make the folder) |
 | `PPWUPD.rel` | `SD:/Project+/pf/ppwnet/` |
 | `PPOnlineMain.rel` | `SD:/Project+/pf/ppwnet/` |
+| `PPWCHAT.rel` | `SD:/Project+/pf/ppwnet/` |
 
 The release zip has them in an `SD` folder laid out like the card, so you can copy its `Project+`
 folder onto the card's root and let it merge.
@@ -68,7 +70,7 @@ Then:
    double-click `Install account.bat` from the release zip (next section).
 
 > [!WARNING]
-> Install all four files together. `PPS1.rel` on its own does nothing useful: the online menus are
+> Install all five files together. `PPS1.rel` on its own does nothing useful: the online menus are
 > in the others. Without `PPWUPD.rel` Peak+ still plays, but never updates itself.
 
 ### Your account
@@ -89,7 +91,7 @@ and double-click `Install account.bat` (it runs `install_account.ps1` next to it
   on this PC (`appVersion`: Brawl Online's server only lets in clients at least as new as its
   launcher), and `"nwc24": true`, keeping any other
   settings an older file had, and keeping the old file as `ppw_net.json.bak-<date>`;
-- checks that all four Peak+ files are on the card and that Brawl Online's `PPOnline.rel` isn't.
+- checks that all five Peak+ files are on the card and that Brawl Online's `PPOnline.rel` isn't.
 
 It never shows your `playKey`. Do it again whenever you sign in to Brawl Online with another account,
 and **whenever Brawl Online's launcher updates itself**: until you do, the Wii reports the old
@@ -244,9 +246,9 @@ its pinned toolchain.
 ```sh
 sh tools/fetch_upstream.sh       # Brawl Online's source at upstream.lock, and its toolchain
 sh s1/build.sh                   # -> s1/build/PPS1.rel
-sh online/wii/build.sh           # -> .build/wii/PPWNET_main.rel and PPWUPD.rel
+sh online/wii/build.sh           # -> .build/wii/PPWNET_main.rel, PPWUPD.rel and PPWCHAT.rel
 sh online/ppo/build.sh           # -> .build/ppo/PPOnlineMain.rel
-sh tools/package_release.sh      # all four files, packed as .build/release/peak-plus-<commit>.zip
+sh tools/package_release.sh      # all five files, packed as .build/release/peak-plus-<commit>.zip
 ```
 
 The tests check Peak+'s match code against Brawl Online's own, compiled from `upstream/`. They need
