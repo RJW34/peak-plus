@@ -9,7 +9,7 @@ anything special. To them you're just another Brawl Online player.
 
 - Ranked, rated like any Brawl Online player's, with its strikes, picks and sets
 - Direct 1v1 against anyone on Brawl Online, by connect code, and Unranked
-- Chat: your opponent's messages show on the character select
+- Chat: see your opponent's messages and answer with your quick chat messages
 - Your own Brawl Online account, name and connect code
 - Updates itself at boot: no reinstalling for new releases
 - Disc or USB loading, GameCube controller
@@ -181,8 +181,11 @@ finds an opponent through Brawl Online's matchmaking and plays the set the way B
 (strikes, bans, picks, best of three), and your rating moves like anyone else's. **UNRANKED** is
 next to it. Ranked is played with a GameCube controller only.
 
-**Chat:** what your opponent types in Brawl Online shows on your character select. To turn chat
-off, add `"chat": false` to `ppw_net.json`; `"ranked": false` turns Ranked off.
+**Chat:** what your opponent types in Brawl Online shows on your character select. To answer, press
+the **D-pad** there: the first press opens a group of messages, the second sends one. They're your
+own 16 quick chat messages from Brawl Online (the installer copies them, with your ignore list and
+Brawl Online's Disable Chat setting). `"chat": false` in `ppw_net.json` turns chat off, and
+`"ranked": false` turns Ranked off.
 
 **Use a GameCube controller**, in the controller port that matches your player slot. Wii Remotes and
 the Classic Controller aren't supported yet: their input isn't sent to the other player, so the

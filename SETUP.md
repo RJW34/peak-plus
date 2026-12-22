@@ -396,7 +396,9 @@ and press **START**. Peak+ finds you an opponent on Brawl Online and plays the s
 does: strikes, bans and picks, best of three. Your rating moves after the set. Use a GameCube
 controller. **UNRANKED** is next to it if you'd rather not be rated.
 
-**Chat:** what your opponent types in Brawl Online shows on your character select.
+**Chat:** what your opponent types in Brawl Online shows on your character select. To answer, press
+the **D-pad** there: the first press opens a group of messages, the second sends one (your own quick
+chat messages from Brawl Online).
 
 | To do this | Do this (GameCube controller) |
 |---|---|
