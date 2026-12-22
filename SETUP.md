@@ -157,10 +157,19 @@ Keep the launcher installed on this PC: step 10 reads your account and the launc
    the **Wii** version of **Project+ v3.2.1** (`Project+.v3.2.1.Wii.zip`). Only use the "Wii Lite"
    one if your SD card is 2 GB.
 2. **Unzip it:** right-click the zip and choose **Extract All**.
-3. Open the extracted folder. Copy **everything inside it** to the root of the SD card (the top
-   level, not inside another folder). This is a big copy; wait for it to finish.
-4. Check: the SD card should now have a `Project+` folder and an `apps` folder, and
-   `apps` has a `project+` folder inside it.
+3. Open the extracted folder. Copy **everything inside it** to the root of the **SD card** (the
+   top level, not inside another folder). This is a big copy; wait for it to finish.
+   - It goes on the SD card, **not the USB drive** (USB players: the USB drive only ever holds
+     Brawl, part 8.3).
+   - Don't drag the `Project+` folder into `apps`. Windows sees `Project+` and `apps/project+` as
+     the same name and quietly mixes them together, and Project+ then starts plain Brawl.
+4. Check the top of the SD card:
+   - a `Project+` folder, with `pf`, `launcher` and `BOOST.GCT` (among others) inside it;
+   - an `apps` folder next to it, with a `project+` folder inside that holds the launcher's
+     `boot.dol`, but **not** the `pf` or `launcher` folders.
+
+   If `pf` and `launcher` ended up inside `apps/project+`, delete `apps/project+` and copy
+   everything from the extracted folder to the top of the card again.
 5. **Mac only:** Macs leave hidden files that confuse the Wii. Ask in Project+'s Discord
    (#support-wii) for the cleanup tool they recommend, or use any "dot clean" tool on the card.
 
@@ -238,6 +247,11 @@ If something goes wrong:
   connection test in Wii Settings > Internet and try again.
 - **"(c)IOS detected in slot ... will be overwritten":** that's fine, carry on.
 - **"Slot ... already used in batch settings":** press **-** (minus) and carry on.
+- **Stuck on "Downloading..." or "Getting tmd":** it's still downloading from Nintendo's servers,
+  which can be slow. Nothing is written to the Wii until the download finishes, so if it hasn't
+  moved for about 5 minutes, hold the power button to turn the Wii off and run that slot again.
+- Doing the slots one at a time, in separate runs, is fine. If only slot 251 won't finish, you can
+  skip it: Project+ uses **249**.
 
 Only install what's listed above. Never install anything meant for a Wii U (vWii) or a Wii mini
 on a regular Wii.
@@ -309,7 +323,7 @@ makes the two players' games disagree):
 
 1. Go to **[the latest Peak+ release](https://github.com/RJW34/peak-plus/releases/latest)**
    (newer releases may show up there; take the newest).
-2. Under **Assets**, click the zip named like **`peak-plus-v0.3.1.zip`** (not the one ending in
+2. Under **Assets**, click the zip named like **`peak-plus-v0.4.0.zip`** (not the one ending in
    `-source.zip`) to download it.
 3. Right-click the zip and choose **Extract All**. You'll get a folder with an `SD` folder,
    `Install account.bat` and a few other files inside.
@@ -363,6 +377,9 @@ Look in `SD:/Project+/pf/plugins/`. If there's a file named **`PPOnline.rel`** t
    }
    ```
 
+Chat stays off on a card set up this way: it needs `chat-identity.key`, which only the Windows
+installer makes. Everything else works.
+
 **Keep `ppw_net.json` private:** it holds your account key. Never post it or send it to anyone.
 
 ### 10.5 Eject the card
@@ -376,7 +393,8 @@ Eject the SD card safely and put it in the Wii's SD slot (front of the Wii, behi
 1. **Disc players:** put the Brawl disc in the Wii. **USB players:** make sure the USB drive is
    plugged in and there's no disc.
 2. Turn the Wii on, open the **Homebrew Channel**, choose **Project+**, then **Load**, and choose
-   **Play** in the Project+ launcher.
+   **Play** in the Project+ launcher. **USB players:** don't start Brawl from USB Loader GX,
+   WiiFlow or another loader's game list. That starts plain Brawl, without Project+ or Peak+.
 3. **The screen stays black for about 10 seconds.** That's Peak+ connecting and checking for
    updates. It's normal; don't turn the Wii off. (Without internet it waits up to about 15
    seconds, then starts anyway.)
@@ -423,6 +441,7 @@ chat messages from Brawl Online).
 
 | What you see | What to do |
 |---|---|
+| Project+ starts plain Brawl (no Project+ menus) | Start Project+ from the Homebrew Channel, not from USB Loader GX, WiiFlow or the Wii Menu (part 11 step 2). Check the top of the SD card looks like part 6 step 4, and that it's on the SD card, not the USB drive. USB players: check slot 249 in part 8.1 went green. |
 | Project+ sends you back to the Homebrew Channel | Disc players: the disc isn't in, or it isn't the North American Brawl. USB players: the USB drive isn't found; check part 8 and the port. |
 | The game freezes or crashes when you go online | Disc players: check part 7 (`cios = 56`). USB players: check part 8.1 and 8.5. |
 | No ONLINE option, or it doesn't do anything | Wait the full 25 seconds after the menus appear (part 11 step 4). Check that all five Peak+ files are on the card: run `Install account.bat` again and read what it says. |
