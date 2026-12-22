@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RJW34
 #
-# Builds the four files a Wii needs and packs them as a release, laid out like the SD card:
+# Builds the five files a Wii needs and packs them as a release, laid out like the SD card:
 #   sh tools/package_release.sh [name]   ->   .build/release/peak-plus-<name>.zip
 #                                             .build/release/peak-plus-<name>-source.zip
 # <name> defaults to the short commit (with -dirty when the tree has uncommitted changes). Nothing is
@@ -18,8 +18,9 @@
 # (like 0.2.64) goes into the manifest when set.
 #
 # The zip holds SD/Project+/pf/plugins/PPS1.rel, SD/Project+/pf/ppwnet/PPWNET_main.rel,
-# SD/Project+/pf/ppwnet/PPWUPD.rel (the updater, in memory at boot only), SD/Project+/pf/ppwnet/PPWCHAT.rel (chat) and
-# SD/Project+/pf/ppwnet/PPOnlineMain.rel, the player's part of README.md, an example ppw_net.json,
+# SD/Project+/pf/ppwnet/PPWUPD.rel (the updater, in memory at boot only),
+# SD/Project+/pf/ppwnet/PPOnlineMain.rel and SD/Project+/pf/ppwnet/PPWCHAT.rel (the chat module), the
+# player's part of README.md, an example ppw_net.json,
 # the licences (ours, Brawl Online's game code, Syriinge, ENet, xxHash, Monocypher, BearSSL, liblzma's
 # SHA-256), BUILD_INFO.txt and SHA256SUMS.txt. No Nintendo or Project+ file is in it, and no account:
 # ppw_net.json is the player's own. The -source zip is `git archive` of the commit (GPL-2.0: the source goes with it).
@@ -52,7 +53,8 @@ STAGE="$REL/peak-plus-$NAME"
 rm -rf "$STAGE" "$STAGE.zip" "$STAGE-source.zip"
 mkdir -p "$STAGE/SD/Project+/pf/plugins" "$STAGE/SD/Project+/pf/ppwnet" "$STAGE/licenses"
 cp s1/build/PPS1.rel "$STAGE/SD/Project+/pf/plugins/"
-cp .build/wii/PPWNET_main.rel .build/wii/PPWUPD.rel .build/wii/PPWCHAT.rel .build/ppo/PPOnlineMain.rel "$STAGE/SD/Project+/pf/ppwnet/"
+cp .build/wii/PPWNET_main.rel .build/wii/PPWUPD.rel .build/ppo/PPOnlineMain.rel .build/wii/PPWCHAT.rel \
+  "$STAGE/SD/Project+/pf/ppwnet/"
 
 cp LICENSE NOTICE "$STAGE/"
 cp online/enet/LICENSE "$STAGE/licenses/ENet-MIT.txt"
@@ -125,6 +127,7 @@ if [ -n "$UPDATE_CHANNEL" ]; then
   echo "== signing $NAME for the $UPDATE_CHANNEL channel"
   "$PY" -I tools/sign_manifest.py --out "$REL/update" --version "$NAME" --channel "$UPDATE_CHANNEL" \
     --main .build/wii/PPWNET_main.rel --upd .build/wii/PPWUPD.rel --ppo .build/ppo/PPOnlineMain.rel \
+    --chat .build/wii/PPWCHAT.rel \
     --key "${UPDATE_KEY:-$ROOT/.build/keys/update_release_ed25519.pem}" --brawl-online "${BRAWL_ONLINE_VERSION:-}"
 fi
 git archive --format=zip --prefix="peak-plus-$NAME-source/" -o "$STAGE-source.zip" HEAD

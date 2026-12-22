@@ -40,16 +40,22 @@ FLAGS="-target powerpc-gekko-ibm-kuribo-eabi -nostdlib -nodefaultlibs -ffreestan
 [ "${PPS3_DEBUG:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_DEBUG"
 # PPW_MEMTEST=1 sh build.sh: the memory test build (session.cpp), padded by PPW_MEMTEST_PAD bytes.
 [ "${PPW_MEMTEST:-0}" = 1 ] && FLAGS="$FLAGS -DPPW_MEMTEST -DPPW_MEMTEST_PAD=${PPW_MEMTEST_PAD:-160000}"
-# The main module runs from the Network heap in MEM2, more than 32 MB from the game's code in MEM1:
-# every call must be long (lis/addi/mtctr/bctrl). The loader (MEM1, Syringe heap) needs none.
+# The modules run from the Network heap in MEM2, more than 32 MB from the game's code in MEM1: a call
+# to the game must be long (lis/addi/mtctr/bctr). The updater and the chat module make every call long
+# (-mlongcall). The main module calls inside itself with a plain `bl` and the game's functions through
+# the stubs of dol_calls.c (their targets: dol_calls.lst, below), and puts every function and object in
+# its own section, so that its link can leave out what nothing calls (gc_discard). The loader (MEM1,
+# Syringe heap) needs none of it.
 MAIN="-mlongcall"
+GCS="-ffunction-sections -fdata-sections"
 OBJS=""
 for f in ../enet/callbacks.c ../enet/host.c ../enet/list.c ../enet/packet.c ../enet/peer.c ../enet/protocol.c \
          ../enet/ppw.c ../json.c ../mm.c ../p2p.c ../ppo_serve.c ../ppw_net_wii.c libc.c \
          ../match/bo_control.c ../match/bo_frame.c ../match/bo_gekko.c ../match/bo_setup_hash.c \
-         ../match/bo_start.c ../match/bo_lockstep.c ../match/bo_session.c ../match/ranked_setup.c ../online.c; do
+         ../match/bo_start.c ../match/bo_lockstep.c ../match/bo_session.c ../match/ranked_setup.c ../online.c \
+         dol_calls.c; do
   o="$OUT/$(basename "$f" .c).o"
-  "$LLVM/clang" -x c -std=c99 $MAIN $FLAGS "$f" -o "$o"
+  "$LLVM/clang" -x c -std=c99 $GCS $FLAGS "$f" -o "$o"
   OBJS="$OBJS $o"
 done
 # The reports' TLS client: https.c, ranked_report.c, the TCP socket and BearSSL, with BearSSL's config.
@@ -57,16 +63,16 @@ BS="../third_party/bearssl"
 mkdir -p "$OUT/tls"
 for f in ../https.c ../ranked_report.c update_tcp.c tls_sizes.c $(cd "$BS" && ls src/*/*.c | sed "s#^#$BS/#"); do
   o="$OUT/tls/$(basename "$f" .c).o"
-  "$LLVM/clang" -x c -std=c99 $MAIN $FLAGS -include "$BS/ppw_config.h" -I "$BS/inc" -I "$BS/src" \
+  "$LLVM/clang" -x c -std=c99 $GCS $FLAGS -include "$BS/ppw_config.h" -I "$BS/inc" -I "$BS/src" \
     "$f" -o "$o"
   [ "$f" = tls_sizes.c ] || OBJS="$OBJS $o"
 done
 CXX="-x c++ -fno-rtti -fno-c++-static-destructors -fno-use-cxa-atexit"
-"$LLVM/clang" $CXX $MAIN $FLAGS netprobe.cpp -o "$OUT/netprobe.o"
-"$LLVM/clang" $CXX $MAIN $FLAGS session.cpp -o "$OUT/session.o"
-"$LLVM/clang" $CXX $MAIN $FLAGS lobby.cpp -o "$OUT/lobby.o"
-"$LLVM/clang" $CXX $MAIN $FLAGS ppo_backend.cpp -o "$OUT/ppo_backend.o"
-"$LLVM/clang" $CXX $MAIN $FLAGS chat_load.cpp -o "$OUT/chat_load.o"
+"$LLVM/clang" $CXX $GCS $FLAGS netprobe.cpp -o "$OUT/netprobe.o"
+"$LLVM/clang" $CXX $GCS $FLAGS session.cpp -o "$OUT/session.o"
+"$LLVM/clang" $CXX $GCS $FLAGS lobby.cpp -o "$OUT/lobby.o"
+"$LLVM/clang" $CXX $GCS $FLAGS ppo_backend.cpp -o "$OUT/ppo_backend.o"
+"$LLVM/clang" $CXX $GCS $FLAGS chat_load.cpp -o "$OUT/chat_load.o"
 # The updater's own objects (prefixed upd_ so they never mix with the main module's json.o and libc.o).
 UOBJS=""
 for f in update_tcp.c ../update.c ../update_slots.c ../crypto/sha256.c ../crypto/monocypher.c ../json.c libc.c; do
@@ -79,10 +85,30 @@ done
 PY="${PYTHON:-$(command -v python || command -v python3)}"
 LST="$GC/lib/BrawlHeaders/RSBE01.lst"
 
+# What _prolog cannot reach, found by a garbage-collected link of a module's objects and left out of its
+# own link (-r keeps every section otherwise): writes $OUT/<name>_discard.ld.
+gc_discard()
+{
+  name="$1"
+  shift
+  "$LLVM/ld.lld" "$@" --gc-sections -e _prolog -u _epilog -u _unresolved --unresolved-symbols=ignore-all \
+    --print-gc-sections -o "$OUT/${name}_gc.elf" > "$OUT/${name}_gc.txt" 2>&1
+  { printf 'SECTIONS\n{\n    /DISCARD/ : {\n'
+    sed -n 's#^.*removing unused section .*/\([^/:]*\.o\):(\(.*\))$#        *\1(\2)#p' "$OUT/${name}_gc.txt"
+    printf '    }\n}\n'; } > "$OUT/${name}_discard.ld"
+  echo "$name.rel: $(grep -c 'removing unused section' "$OUT/${name}_gc.txt") unused sections left out"
+}
+
 # PPWNET_main.rel: the network code, linked into the Network heap by the loader (Project+/pf/ppwnet/).
-"$LLVM/ld.lld" $OBJS "$OUT/netprobe.o" "$OUT/session.o" "$OUT/lobby.o" "$OUT/ppo_backend.o" "$OUT/chat_load.o" -T "$GC/test.ld" --unresolved-symbols=ignore-all -e _prolog -r \
+MOBJS="$OBJS $OUT/netprobe.o $OUT/session.o $OUT/lobby.o $OUT/ppo_backend.o $OUT/chat_load.o"
+gc_discard PPWNET_main $MOBJS
+"$LLVM/ld.lld" $MOBJS -T "$OUT/PPWNET_main_discard.ld" -T "$GC/test.ld" --unresolved-symbols=ignore-all -e _prolog -r \
   -Map "$OUT/PPWNET_main.map" -o "$OUT/PPWNET_main.elf"
-"$E2R" "$OUT/PPWNET_main.elf" -s "$LST" --rel-id 21299
+# dol_calls.c's targets: each stub's map entry again, as __dol_<name>.
+for n in $(sed -n 's/^DOL(\(.*\))\r*$/\1/p' dol_calls.c); do
+  sed -n "s/:$n\r*\$/:__dol_$n/p" "$LST"
+done > "$OUT/dol_calls.lst"
+"$E2R" "$OUT/PPWNET_main.elf" -s "$LST" "$OUT/dol_calls.lst" --rel-id 21299
 [ ! -f "$OUT/PPWNET_main.elf.rel" ] || mv "$OUT/PPWNET_main.elf.rel" "$OUT/PPWNET_main.rel"
 "$PY" -I "$UP/tools/gamecode/reltool.py" check "$OUT/PPWNET_main.rel" --elf "$OUT/PPWNET_main.elf"
 
@@ -105,14 +131,8 @@ done
 "$LLVM/clang" $CXX $MAIN $(echo "$FLAGS" | sed 's/-msoft-float//') -ffunction-sections -fdata-sections chat_wii.cpp \
   -o "$OUT/chat_wii.o"
 COBJS="$COBJS $OUT/chat_wii.o"
-# What _prolog cannot reach, found by a garbage-collected link and discarded from the module's link.
-"$LLVM/ld.lld" $COBJS --gc-sections -e _prolog -u _epilog -u _unresolved --unresolved-symbols=ignore-all \
-  --print-gc-sections -o "$OUT/chat_gc.elf" > "$OUT/chat_gc.txt" 2>&1
-{ printf 'SECTIONS\n{\n    /DISCARD/ : {\n'
-  sed -n 's#^.*removing unused section .*/\([^/:]*\.o\):(\(.*\))$#        *\1(\2)#p' "$OUT/chat_gc.txt"
-  printf '    }\n}\n'; } > "$OUT/chat_discard.ld"
-echo "PPWCHAT.rel: $(grep -c 'removing unused section' "$OUT/chat_gc.txt") unused sections discarded"
-"$LLVM/ld.lld" $COBJS -T "$OUT/chat_discard.ld" -T "$GC/test.ld" --unresolved-symbols=ignore-all -e _prolog -r \
+gc_discard PPWCHAT $COBJS
+"$LLVM/ld.lld" $COBJS -T "$OUT/PPWCHAT_discard.ld" -T "$GC/test.ld" --unresolved-symbols=ignore-all -e _prolog -r \
   -Map "$OUT/PPWCHAT.map" -o "$OUT/PPWCHAT.elf"
 "$E2R" "$OUT/PPWCHAT.elf" -s "$LST" --rel-id 21302
 [ ! -f "$OUT/PPWCHAT.elf.rel" ] || mv "$OUT/PPWCHAT.elf.rel" "$OUT/PPWCHAT.rel"

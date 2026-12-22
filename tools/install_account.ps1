@@ -25,7 +25,7 @@
 #   - writes SD:/Project+/chat-identity.key once (kept on later runs): this card's own chat identity, a
 #     random Ed25519 seed (64 hex digits) from Windows' cryptographic random generator (chat is on
 #     unless ppw_net.json says "chat": false);
-#   - checks the card has Peak+'s files and not Brawl Online's PPOnline.rel.
+#   - checks the card has Peak+'s five files and not Brawl Online's PPOnline.rel.
 #
 # It never prints your playKey or the chat identity. Treat ppw_net.json and chat-identity.key like
 # passwords: anyone with them can play, or chat, as you.
@@ -196,8 +196,8 @@ if (Test-Path -LiteralPath $keyPath) {
 
 # 6. The rest of the install.
 $problems = @()
-foreach ($f in "pf\plugins\PPS1.rel", "pf\ppwnet\PPWNET_main.rel", "pf\ppwnet\PPWUPD.rel", "pf\ppwnet\PPWCHAT.rel", "pf\ppwnet\PPOnlineMain.rel") {
-    if (!(Test-Path -LiteralPath "$pp\$f")) { $problems += "Missing $pp\$f (copy all the Peak+ files from the release zip)." }
+foreach ($f in "pf\plugins\PPS1.rel", "pf\ppwnet\PPWNET_main.rel", "pf\ppwnet\PPWUPD.rel", "pf\ppwnet\PPOnlineMain.rel", "pf\ppwnet\PPWCHAT.rel") {
+    if (!(Test-Path -LiteralPath "$pp\$f")) { $problems += "Missing $pp\$f (copy all five Peak+ files from the release zip)." }
 }
 if (Test-Path -LiteralPath "$pp\pf\plugins\PPOnline.rel") {
     $problems += "Brawl Online's own $pp\pf\plugins\PPOnline.rel is on the card: take it out (it is for Dolphin only)."

@@ -16,6 +16,11 @@ const char *upd_result_name(int r)
 	return r >= 0 && r <= UPD_NEEDS_PPS1 ? names[r] : "?";
 }
 
+const char *upd_file_name(int k)
+{
+	return k < UPD_FILES ? UPD_FILE_NAMES[k] : "PPWCHAT.rel";
+}
+
 static int get_u32(JsonSpan obj, const char *key, uint32_t *out)
 {
 	JsonSpan v;
@@ -31,10 +36,33 @@ static int get_str(JsonSpan obj, const char *key, char *out, uint32_t cap, int r
 	return json_string(v, out, cap) == 0 && strlen(out) + 1 < cap ? 0 : -1; /* cut: refused */
 }
 
+/* The file entries of one list ("files", "extraFiles") into m: -1 on any name not ours or seen before. */
+static int parse_files(JsonSpan files, UpdManifest *m, uint32_t *seen)
+{
+	JsonSpan f;
+	uint32_t i;
+	for (i = 0; json_item(files, i, &f) == 0; ++i) {
+		char name[24], hex[72];
+		int k;
+		if (get_str(f, "name", name, sizeof(name), 1) != 0)
+			return -1;
+		for (k = 0; k < UPD_ALL && strcmp(name, upd_file_name(k)) != 0; ++k)
+			;
+		if (k == UPD_ALL || (*seen >> k & 1))
+			return -1; /* only our four files, once each: nothing else is ever written to the card */
+		if (get_u32(f, "size", &m->size[k]) != 0 || m->size[k] == 0 ||
+		    get_str(f, "sha256", hex, sizeof(hex), 1) != 0 || upd_hex32(hex, m->sha256[k]) != 0 ||
+		    get_str(f, "url", m->url[k], sizeof(m->url[k]), 1) != 0)
+			return -1;
+		*seen |= 1u << k;
+	}
+	return 0;
+}
+
 static int parse(const char *text, uint32_t len, UpdManifest *m)
 {
-	JsonSpan obj = {text, len}, files, f;
-	uint32_t i, seen = 0;
+	JsonSpan obj = {text, len}, files, extra;
+	uint32_t seen = 0;
 	memset(m, 0, sizeof(*m));
 	if (get_u32(obj, "format", &m->format) != 0 || m->format != 1)
 		return -1;
@@ -50,24 +78,10 @@ static int parse(const char *text, uint32_t len, UpdManifest *m)
 	get_u32(obj, "netcode", &m->netcode);
 	get_u32(obj, "ppom", &m->ppom);
 	get_u32(obj, "api", &m->api);
-	if (json_get(obj, "files", &files) != 0)
+	if (json_get(obj, "files", &files) != 0 || json_get(obj, "extraFiles", &extra) != 0 ||
+	    parse_files(files, m, &seen) != 0 || parse_files(extra, m, &seen) != 0)
 		return -1;
-	for (i = 0; json_item(files, i, &f) == 0; ++i) {
-		char name[24], hex[72];
-		int k;
-		if (get_str(f, "name", name, sizeof(name), 1) != 0)
-			return -1;
-		for (k = 0; k < UPD_FILES && strcmp(name, UPD_FILE_NAMES[k]) != 0; ++k)
-			;
-		if (k == UPD_FILES || (seen >> k & 1))
-			return -1; /* only our three files, once each: nothing else is ever written to the card */
-		if (get_u32(f, "size", &m->size[k]) != 0 || m->size[k] == 0 ||
-		    get_str(f, "sha256", hex, sizeof(hex), 1) != 0 || upd_hex32(hex, m->sha256[k]) != 0 ||
-		    get_str(f, "url", m->url[k], sizeof(m->url[k]), 1) != 0)
-			return -1;
-		seen |= 1u << k;
-	}
-	return seen == (1u << UPD_FILES) - 1 ? 0 : -1;
+	return seen == (1u << UPD_ALL) - 1 ? 0 : -1;
 }
 
 int upd_manifest_check(const char *text, uint32_t len, const uint8_t sig[64], const uint8_t key[32], const char *channel,
@@ -87,6 +101,58 @@ int upd_manifest_check(const char *text, uint32_t len, const uint8_t sig[64], co
 	if (m->pps1 > pps1)
 		return UPD_NEEDS_PPS1;
 	return UPD_TAKE;
+}
+
+/* ---- installed.txt's chat line */
+
+int upd_installed_chat(const char *text, uint32_t len, uint32_t *size, uint8_t sha256[32])
+{
+	static const char name[] = "PPWCHAT.rel ";
+	uint32_t at = 0, i;
+	while (at < len) {
+		uint32_t end = at, v = 0, digits = 0;
+		char hex[65];
+		while (end < len && text[end] != '\n')
+			++end;
+		for (i = 0; name[i] && at + i < end && text[at + i] == name[i]; ++i)
+			;
+		if (!name[i]) {
+			for (i += at; i < end && text[i] >= '0' && text[i] <= '9' && digits < 9; ++i, ++digits)
+				v = v * 10 + (uint32_t)(text[i] - '0');
+			if (digits && i + 65 <= end && text[i] == ' ') {
+				memcpy(hex, text + i + 1, 64);
+				hex[64] = 0;
+				if (upd_hex32(hex, sha256) == 0 && (i + 65 == end || (i + 66 == end && text[end - 1] == '\r'))) {
+					*size = v;
+					return 0;
+				}
+			}
+		}
+		at = end + 1;
+	}
+	return -1;
+}
+
+uint32_t upd_installed_add_chat(char *text, uint32_t len, uint32_t cap, uint32_t size, const uint8_t sha256[32])
+{
+	JsonOut o; /* json.h's writer is a plain appender: used for the text */
+	char two[3];
+	int i;
+	if (len >= cap)
+		return 0;
+	jo_init(&o, text + len, cap - len);
+	jo_raw(&o, upd_file_name(UPD_CHAT));
+	jo_raw(&o, " ");
+	jo_u32(&o, size);
+	jo_raw(&o, " ");
+	two[2] = 0;
+	for (i = 0; i < 32; ++i) {
+		two[0] = "0123456789abcdef"[sha256[i] >> 4];
+		two[1] = "0123456789abcdef"[sha256[i] & 15];
+		jo_raw(&o, two);
+	}
+	jo_raw(&o, "\n");
+	return o.overflow ? 0 : len + o.len;
 }
 
 /* ---- URLs and HTTP */

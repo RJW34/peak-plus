@@ -255,7 +255,7 @@ its pinned toolchain.
 ```sh
 sh tools/fetch_upstream.sh       # Brawl Online's source at upstream.lock, and its toolchain
 sh s1/build.sh                   # -> s1/build/PPS1.rel
-sh online/wii/build.sh           # -> .build/wii/PPWNET_main.rel and PPWUPD.rel
+sh online/wii/build.sh           # -> .build/wii/PPWNET_main.rel, PPWUPD.rel and PPWCHAT.rel
 sh online/ppo/build.sh           # -> .build/ppo/PPOnlineMain.rel
 sh tools/package_release.sh      # all five files, packed as .build/release/peak-plus-<commit>.zip
 ```

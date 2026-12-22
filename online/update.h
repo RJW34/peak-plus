@@ -12,8 +12,13 @@
  *   {"format": 1, "serial": 38, "channel": "stable", "version": "v0.4.1", "brawlOnline": "0.2.64",
  *    "netcode": 2, "ppom": 15, "api": 5, "pps1": 5, "notes": "...",
  *    "files": [{"name": "PPWNET_main.rel", "size": 231424, "sha256": "...", "url": "f/<sha256>.rel"},
- *              {"name": "PPWUPD.rel", ...}, {"name": "PPOnlineMain.rel", ...}]}
- * Exactly those three files (UPD_FILE_NAMES), each once: a manifest with any other is refused.
+ *              {"name": "PPWUPD.rel", ...}, {"name": "PPOnlineMain.rel", ...}],
+ *    "extraFiles": [{"name": "PPWCHAT.rel", ...}]}
+ * Exactly those four files, each once: a manifest with any other is refused. "files" holds the three
+ * PPS1 loads (UPD_FILE_NAMES), "extraFiles" the chat module: an updater from before the chat module
+ * reads "files" alone and refuses a name it does not know there, so a release it installs has the
+ * three files, and the slot's installed.txt no PPWCHAT.rel line. This updater then adds the chat module
+ * to the slot it runs from (update.cpp decide).
  * A file's url is either "http://host[:port]/path" or relative to the updateUrl the Wii was given
  * (ppw_net.json), so one signed manifest works on any mirror.
  */
@@ -30,15 +35,21 @@ extern "C" {
 #define UPD_MANIFEST_MAX 4096
 #define UPD_URL_MAX 192
 
+/* A release's files: PPS1's three (update_slots.h, UPD_MAIN to UPD_PPO), then the chat module, which
+ * the main module links (online/wii/chat_load.cpp) and PPS1 never reads. */
+#define UPD_CHAT 3 /* PPWCHAT.rel */
+#define UPD_ALL 4
+const char *upd_file_name(int k);
+
 typedef struct {
 	uint32_t format, serial, pps1, netcode, ppom, api;
 	char channel[16];
 	char version[24];
 	char brawl_online[24];
 	char notes[112];
-	uint32_t size[UPD_FILES];
-	uint8_t sha256[UPD_FILES][32];
-	char url[UPD_FILES][UPD_URL_MAX];
+	uint32_t size[UPD_ALL];
+	uint8_t sha256[UPD_ALL][32];
+	char url[UPD_ALL][UPD_URL_MAX];
 } UpdManifest;
 
 enum {
@@ -57,6 +68,14 @@ const char *upd_result_name(int r);
  * no newer than `pps1` (PPS1's PPW_API_VERSION). *m is filled from UPD_OTHER_CHANNEL on. */
 int upd_manifest_check(const char *text, uint32_t len, const uint8_t sig[64], const uint8_t key[32], const char *channel,
 		       uint32_t installed, uint32_t bad, uint32_t pps1, UpdManifest *m);
+
+/* installed.txt's line for the chat module, "PPWCHAT.rel <size> <sha256>", written after the three files'
+ * lines (upd_installed_format). PPS1's reader skips a line it does not know (upd_installed_parse), so
+ * the slot stays valid for every PPS1. 0 when text has the line; *size and sha256 are then its own. */
+int upd_installed_chat(const char *text, uint32_t len, uint32_t *size, uint8_t sha256[32]);
+/* That line added to the end of text (len bytes, NUL-terminated, cap in all): the new length, 0 when it
+ * does not fit. */
+uint32_t upd_installed_add_chat(char *text, uint32_t len, uint32_t cap, uint32_t size, const uint8_t sha256[32]);
 
 typedef struct {
 	char host[64];

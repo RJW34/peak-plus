@@ -5,15 +5,20 @@
 
     python tools/sign_manifest.py --out DIR --version v0.4.1 [--channel stable]
         [--main .build/wii/PPWNET_main.rel] [--upd .build/wii/PPWUPD.rel] [--ppo .build/ppo/PPOnlineMain.rel]
-        [--key .build/keys/update_release_ed25519.pem] [--serial N] [--brawl-online 0.2.64] [--notes TEXT]
+        [--chat .build/wii/PPWCHAT.rel] [--key .build/keys/update_release_ed25519.pem] [--serial N]
+        [--brawl-online 0.2.64] [--notes TEXT]
 
 DIR becomes the folder a Wii's "updateUrl" (ppw_net.json) points at, ready to be served as it is:
 
     DIR/<channel>/manifest.json   the manifest, the exact bytes that were signed
     DIR/<channel>/manifest.sig    64 raw bytes: the Ed25519 signature of manifest.json
-    DIR/f/<sha256>.rel            the three files (the main module, the updater, PPOnline), named by
-                                  hash (never stale in a cache), shared by the channels; the manifest
-                                  names them relative to updateUrl
+    DIR/f/<sha256>.rel            the four files (the main module, the updater, PPOnline, the chat
+                                  module), named by hash (never stale in a cache), shared by the
+                                  channels; the manifest names them relative to updateUrl
+
+The manifest lists PPS1's three files under "files" and the chat module under "extraFiles": an updater
+from before the chat module reads "files" alone and refuses a manifest with a name it does not know
+there, so it still installs the release (without the chat module, which the next boot's updater adds).
 
 The serial only goes up, across every channel: a Wii takes a manifest only when its serial is above
 every release on its card, so an old signed manifest replayed later is refused. The next serial is one
@@ -42,6 +47,7 @@ except ImportError:
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAMES = ("PPWNET_main.rel", "PPWUPD.rel", "PPOnlineMain.rel")  # online/update_slots.h UPD_FILE_NAMES, in order
+EXTRA_NAMES = ("PPWCHAT.rel",)                                # online/update.h UPD_CHAT
 MANIFEST_MAX = 4096                               # online/update.h UPD_MANIFEST_MAX
 LIMITS = {"channel": 15, "version": 23, "brawlOnline": 23, "notes": 100}  # UpdManifest's fields
 
@@ -66,7 +72,7 @@ def compiled_key():
 
 def build_manifest(serial, channel, version, files, pps1, api, netcode, ppom, brawl_online="", commit="",
                    notes=""):
-    """manifest.json's bytes. files: [(name, data)] in NAMES order."""
+    """manifest.json's bytes. files: [(name, data)] in NAMES order, then EXTRA_NAMES."""
     m = {"format": 1, "serial": serial, "channel": channel, "version": version}
     if brawl_online:
         m["brawlOnline"] = brawl_online
@@ -75,8 +81,10 @@ def build_manifest(serial, channel, version, files, pps1, api, netcode, ppom, br
     m.update({"netcode": netcode, "ppom": ppom, "api": api, "pps1": pps1})
     if notes:
         m["notes"] = notes
-    m["files"] = [{"name": n, "size": len(d), "sha256": hashlib.sha256(d).hexdigest(),
-                   "url": "f/%s.rel" % hashlib.sha256(d).hexdigest()} for n, d in files]
+    entries = [{"name": n, "size": len(d), "sha256": hashlib.sha256(d).hexdigest(),
+                "url": "f/%s.rel" % hashlib.sha256(d).hexdigest()} for n, d in files]
+    m["files"] = entries[:len(NAMES)]
+    m["extraFiles"] = entries[len(NAMES):]
     for k, most in LIMITS.items():
         if len(str(m.get(k, ""))) > most:
             sys.exit("%s is longer than the Wii keeps (%d characters)" % (k, most))
@@ -104,6 +112,7 @@ def main():
     ap.add_argument("--main", default=os.path.join(ROOT, ".build", "wii", "PPWNET_main.rel"))
     ap.add_argument("--upd", default=os.path.join(ROOT, ".build", "wii", "PPWUPD.rel"))
     ap.add_argument("--ppo", default=os.path.join(ROOT, ".build", "ppo", "PPOnlineMain.rel"))
+    ap.add_argument("--chat", default=os.path.join(ROOT, ".build", "wii", "PPWCHAT.rel"))
     ap.add_argument("--key", default=os.path.join(ROOT, ".build", "keys", "update_release_ed25519.pem"))
     ap.add_argument("--serial", type=int, help="this serial (must be above every earlier one)")
     ap.add_argument("--brawl-online", default="", help="the Brawl Online release it follows, like 0.2.64")
@@ -135,7 +144,7 @@ def main():
     lock = os.path.join(ROOT, "upstream.lock")
     commit = open(lock).read().strip() if os.path.isfile(lock) else ""
     files = [(NAMES[0], open(a.main, "rb").read()), (NAMES[1], open(a.upd, "rb").read()),
-             (NAMES[2], open(a.ppo, "rb").read())]
+             (NAMES[2], open(a.ppo, "rb").read()), (EXTRA_NAMES[0], open(a.chat, "rb").read())]
     text = build_manifest(serial, a.channel, a.version, files, header_value(api_h, "PPW_PPS1_NEEDED"),
                           header_value(api_h, "PPW_API_VERSION"), a.netcode, ppom, a.brawl_online, commit, a.notes)
     sig = key.sign(text)
