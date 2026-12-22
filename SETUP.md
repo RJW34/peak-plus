@@ -188,10 +188,59 @@ That's it. When you play, the Brawl disc goes in the Wii's disc slot before you 
 
 ### 8.1 Install the "d2x cIOS"
 
-Loading a game from USB needs an extra piece of Wii system software called the d2x cIOS. Follow
-**[wii.hacks.guide/cios](https://wii.hacks.guide/cios)** exactly: you copy an installer to the SD
-card, run it from the Homebrew Channel with the Wii online, and install the slots the guide lists
-(248 to 251). Slot **249** is the one Project+ uses.
+Loading a game from USB needs an extra piece of Wii system software called the d2x cIOS. You
+install it **on the Wii itself**, with a small app you run from the Homebrew Channel. Nothing goes
+on the USB drive for this step.
+
+**On your PC:**
+
+1. Download the **d2x cIOS Installer** from
+   [oscwii.org/library/app/d2x-cios-installer](https://oscwii.org/library/app/d2x-cios-installer)
+   (the "Download" button gives you `d2x-cios-installer.zip`).
+2. Open the zip. Inside is an `apps` folder. Copy that `apps` folder onto the **SD card** (the
+   card's top level, next to `Project+`). If the card already has an `apps` folder, let it merge.
+   You should end up with the installer's folder inside `SD:/apps/`.
+3. Check the little lock switch on the side of the SD card is **not** on "Lock", then put the card
+   back in the Wii.
+
+**On the Wii** (it needs to be online, part 9 has the internet settings if you haven't done them):
+
+4. Open the **Homebrew Channel** and start **d2x cIOS Installer**.
+5. You'll see four lines. Use the D-pad: **up/down** picks a line, **left/right** changes it. Set
+   them to exactly this:
+
+   | Line | Set it to |
+   |---|---|
+   | Select cIOS | `d2x-v11-beta3` |
+   | Select cIOS base | `38` |
+   | Select cIOS slot | `248` |
+   | Select cIOS revision | `65535` |
+
+6. Press **A** (a summary screen), then **A** again to install. Wait until it's done and you're back
+   on the summary screen: the slot you just installed should be **green**. If it's red, do it again.
+7. Press **A** to go back to the four lines, and repeat steps 5-6 three more times, changing only
+   the base and slot each time:
+
+   | Base | Slot |
+   |---|---|
+   | `56` | `249` |
+   | `57` | `250` |
+   | `58` | `251` |
+
+8. When all four are green, press **B** (not HOME) to go back to the Homebrew Channel.
+
+Slot **249** is the one Project+ uses.
+
+If something goes wrong:
+
+- **`d2x-v11-beta3` isn't in the list:** press B to exit, and unlock the SD card's lock switch.
+- **"tcp_connect timeout" or "net_gethostbyname failed":** the Wii isn't online. Check the
+  connection test in Wii Settings > Internet and try again.
+- **"(c)IOS detected in slot ... will be overwritten":** that's fine, carry on.
+- **"Slot ... already used in batch settings":** press **-** (minus) and carry on.
+
+Only install what's listed above. Never install anything meant for a Wii U (vWii) or a Wii mini
+on a regular Wii.
 
 ### 8.2 Format the USB drive
 
