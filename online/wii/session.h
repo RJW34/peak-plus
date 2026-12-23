@@ -13,6 +13,8 @@ extern "C" {
 struct PpwHost;
 struct MmRules;
 
+const unsigned DELAY_AUTO = 0xFF;
+
 struct SessionConfig {
     bool host;           // "role": "host" (P1, picks the seed) or "joiner" (P2)
     char peer[40];       // "peer": "a.b.c.d:port" (a joiner's host; optional for a host)
@@ -20,8 +22,11 @@ struct SessionConfig {
     char name[32];       // "name" (or "displayName"): shown to the peer
     unsigned pad;        // "pad": the controller whose held buttons are the barrier's hold (0-3 GameCube, 4-7 Wii Remote)
     unsigned waitSeconds;// "waitSeconds": how long to wait for a never-heard peer (0: upstream's 20 s)
-    unsigned delay;      // "delay": our input delay in frames, 0-9 (default 2, Brawl Online's)
+    unsigned delay;      // "delay": our input delay in frames, 0-9; absent (DELAY_AUTO): from each
+                         // match's round trip, 2 or more (bo_auto_delay)
     bool testInput;      // "testInput": our player plays PPS1's generated input, not the controller
+    unsigned testLatencyMs;  // "testLatencyMs" (PPS3_DEBUG builds only): each datagram held this long
+                             // each way, as a distant opponent's would be
     // The lobby glue (lobby.cpp): the match set up from P+'s Versus CSS and the session's lobby
     bool lobby;          // "lobby" (default true); false: both machines set up by hand, as before S4's glue
     bool direct;         // "mode": Direct (else Unranked: no stage picks, no pause)

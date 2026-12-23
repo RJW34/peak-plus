@@ -133,10 +133,20 @@ const char *ppw_wii_log(uint32_t *len)
 	return log_buf ? log_buf : "";
 }
 
+/* Full: the older half goes (from a line's start), so the log always ends with the newest lines. */
 static void log_append(const char *t)
 {
-	while (*t && log_len + 2 < LOG_SIZE)
+	while (*t) {
+		if (log_len + 2 >= LOG_SIZE) {
+			uint32_t cut = LOG_SIZE / 2, i;
+			while (cut < log_len && log_buf[cut - 1] != '\n')
+				++cut;
+			for (i = cut; i < log_len; ++i)
+				log_buf[i - cut] = log_buf[i];
+			log_len -= cut;
+		}
 		log_buf[log_len++] = *t++;
+	}
 }
 
 static void u32_text(uint32_t v, char *out)

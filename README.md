@@ -36,8 +36,9 @@ A Wii can't run Brawl Online's Dolphin, so the work is split, the same way
 - **`PPWCHAT.rel`** is Brawl Online's chat, signed with a key of the card's own.
 
 Brawl Online's Dolphin hides lag with rollback. A Wii doesn't have the memory or speed for that, so
-Peak+ waits for the other player's input instead (2 frames of input delay). The Dolphin on the
-other end keeps using rollback, and the two stay in sync.
+Peak+ waits for the other player's input instead. Its input delay is picked at the start of each
+game from the ping (2 frames on a close connection, more on a far one) so it never has to stop and
+wait. The Dolphin on the other end keeps using rollback, and the two stay in sync.
 
 <!-- release:start -->
 ## Installing Peak+

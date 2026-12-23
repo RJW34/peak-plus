@@ -248,7 +248,56 @@ void flushJournal(const char* where)
 
 // ---- the session's environment
 
-void sendFn(void*, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
+#ifdef PPS3_DEBUG
+// testLatencyMs: datagrams both ways wait in one queue until due (a full queue sends at once)
+struct Held {
+    u64 due;
+    u32 ip;
+    u16 port, n;
+    u8 out, d[1220];
+};
+const u32 HELD_MAX = 48;
+Held* held;
+u32 heldHead, heldCount, heldFull;
+
+void sendNow(uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n);
+
+bool hold(bool out, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
+{
+    if (!held || !conf->testLatencyMs || n > sizeof(held[0].d))
+        return false;
+    if (heldCount == HELD_MAX) {
+        ++heldFull;
+        return false;
+    }
+    Held& h = held[(heldHead + heldCount++) % HELD_MAX];
+    h.due = nowUs() + conf->testLatencyMs * 1000u;
+    h.ip = ip;
+    h.port = port;
+    h.n = (u16)n;
+    h.out = out;
+    memcpy(h.d, d, n);
+    return true;
+}
+
+// The datagrams now due, in order (each direction's order is kept: one delay for all).
+void releaseHeld(u64 now)
+{
+    while (heldCount && held[heldHead].due <= now) {
+        Held& h = held[heldHead];
+        if (h.out)
+            sendNow(h.ip, h.port, h.d, h.n);
+        else {
+            bo_session_recv(S, h.ip, h.port, h.d, h.n, now);
+            ++received;
+        }
+        heldHead = (heldHead + 1) % HELD_MAX;
+        --heldCount;
+    }
+}
+#endif
+
+void sendNow(uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 {
     if (ppw_fast_send(ip, port, d, n) == 0)
         return;
@@ -256,6 +305,15 @@ void sendFn(void*, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
     PpwSlice sl = {d, n};
     ppw_sock_sendv(ip, port, &sl, 1);
     ++syncSends;
+}
+
+void sendFn(void*, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
+{
+#ifdef PPS3_DEBUG
+    if (hold(true, ip, port, d, n))
+        return;
+#endif
+    sendNow(ip, port, d, n);
 }
 
 int ioWaitFn(void*) { return host && host->ioStep ? host->ioStep() : 0; }
@@ -282,9 +340,16 @@ void drain(u64 now)
     uint16_t p;
     int n;
     while ((n = ppw_fast_recv(&h, &p, buf, sizeof(buf))) > 0) {
+#ifdef PPS3_DEBUG
+        if (hold(false, h, p, buf, (u32)n))
+            continue;
+#endif
         bo_session_recv(S, h, p, buf, (u32)n, now);
         ++received;
     }
+#ifdef PPS3_DEBUG
+    releaseHeld(nowUs());
+#endif
 }
 
 u32 peerFlags()
@@ -306,6 +371,34 @@ void peerLine(const char* what)
     logLine(line);
 }
 
+// The release has no session log: the lines that place a stuck match start go to the network log too.
+void crumb(const char* text)
+{
+    logLine(text);
+#ifndef PPS3_DEBUG
+    ppw_log(text);
+#endif
+}
+
+void writeLogs()
+{
+    if (LOG_SIZE && logBuf)
+        writeFile("pps3_log.txt", logBuf, logLen);
+    u32 len;
+    const char* t = ppw_wii_log(&len);
+    writeFile("ppw_net_log.txt", t, len);
+    logDirty = false;
+    lastLogWrite = ppw_time_ms();
+}
+
+// A hold of 10 s or more is a stuck start: the logs go to the card then, though it is a match's
+// scene (no file is loading while the session holds the game), so a freeze leaves its trace.
+void writeLogsIfStuck(u32 heldMs)
+{
+    if (heldMs >= 10000)
+        writeLogs();
+}
+
 void noteState()
 {
     char line[400];
@@ -315,7 +408,7 @@ void noteState()
         sprintf(line, "phase: %s -> %s (game frame %u; longest gap between polls in %s: %u.%u ms; Network heap largest free block %u)",
                 phaseName(lastPhase), phaseName(ph), gameFrame(), phaseName(lastPhase), gap / 1000, gap % 1000 / 100,
                 HEAP_MAX_FREE(HEAP_NETWORK));
-        logLine(line);
+        crumb(line);
         if (ph >= 0 && ph < 8)
             maxGap[ph] = 0;
         if (ph == BO_PH_BARRIER) {
@@ -332,7 +425,7 @@ void noteState()
         }
         if (ph == BO_PH_ERROR || ph == BO_PH_ENDED) {
             sprintf(line, "session %s: %s", ph == BO_PH_ERROR ? "error" : "ended", S->error[0] ? S->error : "-");
-            logLine(line);
+            crumb(line);
         }
         lastPhase = ph;
     }
@@ -389,7 +482,7 @@ void waitLoop(bool stage)
     if (!running) {
         sprintf(line, "holding the game (%s, %s, game frame %u)", stage ? "stage constructor" : "loop top",
                 phaseName(startPhase), gameFrame());
-        logLine(line);
+        crumb(line);
     }
     for (;;) {
         const u32 tk = OSGetTick();
@@ -407,9 +500,13 @@ void waitLoop(bool stage)
             break;
         if ((int)(ppw_time_ms() - noteAt) >= 0) {
             sprintf(line, "still holding at %s after %u ms", phaseName(S->phase), (u32)(now - t0) / 1000);
-            logLine(line);
+            if (running)
+                logLine(line);
+            else
+                crumb(line);
             peerLine("  peer");
             noteAt += 5000;
+            writeLogsIfStuck((u32)(now - t0) / 1000);
         }
         // a timed start (the start barrier, the joiner's countdown_at) and the running match's
         // inputs are polled by the tick
@@ -421,7 +518,10 @@ void waitLoop(bool stage)
     if (!running || (held >= 33367 && ++longHolds <= 40)) {  // at most 40 a match: the log is 64 KB
         sprintf(line, "held the game %u ms (%u polls), from %s to %s, game frame %u", held / 1000, n,
                 phaseName(startPhase), phaseName(S->phase), gameFrame());
-        logLine(line);
+        if (running)
+            logLine(line);
+        else
+            crumb(line);
     }
     if (host && host->paceOnce)
         host->paceOnce();
@@ -490,13 +590,7 @@ void maybeWriteLog()
     const BoMem* m = &S->env.mem;
     if (bo_scene_melee(m) || bo_next_scene_melee(m) || bo_waiting_room(m))
         return;
-    if (LOG_SIZE && logBuf)
-        writeFile("pps3_log.txt", logBuf, logLen);
-    u32 len;
-    const char* t = ppw_wii_log(&len);
-    writeFile("ppw_net_log.txt", t, len);
-    logDirty = false;
-    lastLogWrite = ppw_time_ms();
+    writeLogs();
 }
 
 }  // namespace
@@ -532,7 +626,12 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
         sprintf(why, "could not open the socket on local port %u", c->localPort);
         return false;
     }
-    const u32 need = sizeof(BoSession) + SCRATCH_WORDS * 4 + LOG_SIZE + JOURNAL_MAX * sizeof(JEntry) + 4 * 32;
+#ifdef PPS3_DEBUG
+    const u32 heldBytes = c->testLatencyMs ? HELD_MAX * sizeof(Held) : 0;
+#else
+    const u32 heldBytes = 0;
+#endif
+    const u32 need = sizeof(BoSession) + SCRATCH_WORDS * 4 + LOG_SIZE + JOURNAL_MAX * sizeof(JEntry) + heldBytes + 5 * 32;
     const u32 freeBefore = HEAP_MAX_FREE(HEAP_NETWORK);
 #ifdef PPW_MEMTEST
     static void* extra;
@@ -573,12 +672,28 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     scratch = (u32*)p;
     p += SCRATCH_WORDS * 4;
     journal = JOURNAL_MAX ? (JEntry*)p : 0;
+#ifdef PPS3_DEBUG
+    p += (JOURNAL_MAX * sizeof(JEntry) + 31) & ~31u;
+    held = heldBytes ? (Held*)p : 0;
+    heldHead = heldCount = heldFull = 0;
+#endif
 
     char line[400];
-    sprintf(line, "PPS3 session log. Direct session as %s, local port %u, peer %s, pad %u, input delay %u%s",
+    char delayText[12];
+    if (c->delay == DELAY_AUTO)
+        sprintf(delayText, "auto");
+    else
+        sprintf(delayText, "%u", c->delay);
+    sprintf(line, "PPS3 session log. Direct session as %s, local port %u, peer %s, pad %u, input delay %s%s",
             c->host ? "host" : "joiner", ppw_sock_port(), c->peer[0] ? c->peer : "(whoever sends first)", c->pad,
-            c->delay, c->testInput ? ", our player plays generated test input" : "");
+            delayText, c->testInput ? ", our player plays generated test input" : "");
     logLine(line);
+#ifdef PPS3_DEBUG
+    if (c->testLatencyMs) {
+        sprintf(line, "test latency: every datagram held %u ms each way", c->testLatencyMs);
+        logLine(line);
+    }
+#endif
     sprintf(line, "memory: session %u + scratch %u + log %u + journal %u bytes = %u from the Network heap at %08x "
                   "(largest free block %u before, %u after)",
             (u32)sizeof(BoSession), SCRATCH_WORDS * 4, LOG_SIZE, JOURNAL_MAX * (u32)sizeof(JEntry), need, (u32)block, freeBefore,
@@ -595,7 +710,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     cfg.session_seed = ppw_random();
     cfg.control_id = ppw_random();
     cfg.gekko_magic = (uint16_t)(ppw_random() % 0xFFFF + 1);
-    cfg.input_delay = (int)c->delay;
+    cfg.input_delay = c->delay == DELAY_AUTO ? -1 : (int)c->delay;
     cfg.local_pad = (uint8_t)(c->pad & 7);
     cfg.advertise_sp = 0;  // peers send us 1200-byte pieces
     // Set the screen byte to 16:9 (0xC0) at each match start, as upstream's PinScreenSetting does
@@ -779,16 +894,17 @@ int sessionVsSetup(int stageKind)
         const bool valid = bo_valid_stage_kind((u32)stageKind) != 0;
         sprintf(line, "lobby: sqVsMelee's setup called with stage kind 0x%x (%s), picker %d", (u32)stageKind,
                 valid ? "valid" : "not a stage kind", picks ? 1 : 0);
-        logLine(line);
+        crumb(line);
         if (!lockIn(picks && valid ? (u16)stageKind : BO_NO_STAGE, picks && valid ? lobbyPickAsl() : 0)) {
             logLine("lobby: the match is set up as the menus left it, without the session's setup");
             return stageKind;
         }
         sprintf(line, "lobby: holding sqVsMelee's setup for game %u until the host has decided it (peer locked in: %u)",
                 lb.game, lb.remote_ready);
-        logLine(line);
+        crumb(line);
         const u32 t0 = ppw_time_ms();
         u32 noteAt = t0 + 5000;
+        u32 bothSince = 0;  // when both players were first seen locked in with no setup yet
         for (;;) {
             const u32 tk = OSGetTick();
             do
@@ -801,17 +917,29 @@ int sessionVsSetup(int stageKind)
             bo_session_lobby(S, &lb);
             if (lb.setup || S->phase == BO_PH_ENDED || S->phase == BO_PH_ERROR)
                 break;
+            // The host decides as soon as both are locked in; 15 s after that with no setup it never
+            // will: give up, so the game shows the disconnect and goes back to the menu.
+            if (!lb.remote_ready || !S->lock.ready)
+                bothSince = 0;
+            else if (!bothSince)
+                bothSince = ppw_time_ms() | 1;
+            else if (ppw_time_ms() - bothSince > 15000) {
+                bo_session_give_up(S, "both players locked in, but the game's setup never came");
+                noteState();
+                break;
+            }
             if ((int)(ppw_time_ms() - noteAt) >= 0) {
                 sprintf(line, "lobby: still holding for game %u's setup after %u ms (peer locked in: %u)", lb.game,
                         ppw_time_ms() - t0, lb.remote_ready);
-                logLine(line);
+                crumb(line);
                 peerLine("  peer");
                 noteAt += 5000;
+                writeLogsIfStuck(ppw_time_ms() - t0);
             }
             VIWaitForRetrace();
         }
         sprintf(line, "lobby: held %u ms: %s", ppw_time_ms() - t0, lb.setup ? "the setup is here" : "the session is over");
-        logLine(line);
+        crumb(line);
         if (!lb.setup)
             return stageKind;
     }

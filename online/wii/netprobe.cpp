@@ -168,15 +168,23 @@ bool readConfig()
     cfg.sc.waitSeconds = 0;
     if (json_get(obj, "waitSeconds", &v) == 0)
         json_u32(v, &cfg.sc.waitSeconds);
-    cfg.sc.delay = 2;
-    if (json_get(obj, "delay", &v) == 0)
+    cfg.sc.delay = DELAY_AUTO;
+    if (json_get(obj, "delay", &v) == 0) {
         json_u32(v, &cfg.sc.delay);
-    if (cfg.sc.delay > 9)
-        cfg.sc.delay = 9;
+        if (cfg.sc.delay > 9)
+            cfg.sc.delay = 9;
+    }
     int testInput = 0;
     if (json_get(obj, "testInput", &v) == 0)
         json_bool(v, &testInput);
     cfg.sc.testInput = testInput != 0;
+    cfg.sc.testLatencyMs = 0;
+#ifdef PPS3_DEBUG
+    if (json_get(obj, "testLatencyMs", &v) == 0)
+        json_u32(v, &cfg.sc.testLatencyMs);
+    if (cfg.sc.testLatencyMs > 500)
+        cfg.sc.testLatencyMs = 500;
+#endif
     str(obj, "name", cfg.sc.name, sizeof(cfg.sc.name));
     if (!cfg.sc.name[0]) {
         memcpy(cfg.sc.name, cfg.displayName, sizeof(cfg.sc.name) - 1);
@@ -664,8 +672,9 @@ void begin()
     if (cfg.session && cfg.sc.lobby)
         lobbyReadDefaults();
     if (cfg.session)
-        sprintf(line, "PPWNET 0.5.0: config read (Direct session as %s, peer %s, local port %u, delay %u%s), starting the network",
-                cfg.sc.host ? "host" : "joiner", cfg.sc.peer[0] ? cfg.sc.peer : "-", cfg.sc.localPort, cfg.sc.delay,
+        sprintf(line, "PPWNET 0.5.0: config read (Direct session as %s, peer %s, local port %u, delay %d (-1: auto)%s), starting the network",
+                cfg.sc.host ? "host" : "joiner", cfg.sc.peer[0] ? cfg.sc.peer : "-", cfg.sc.localPort,
+                cfg.sc.delay == DELAY_AUTO ? -1 : (int)cfg.sc.delay,
                 cfg.sc.testInput ? ", generated test input" : "");
     else if (cfg.cap[0])
         sprintf(line, "PPWNET 0.5.0: config read (S3 capacity test with %s), starting the network", cfg.cap);

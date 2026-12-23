@@ -467,6 +467,42 @@ void PeerGaveUpInMenus()
   }
 }
 
+// Auto input delay: half the round trip to the nearest frame, 2 at least, 9 at most.
+void AutoDelay()
+{
+  CHECK(bo_auto_delay(-1) == 2);
+  CHECK(bo_auto_delay(0) == 2);
+  CHECK(bo_auto_delay(45000) == 2);
+  CHECK(bo_auto_delay(83000) == 2);   // 2.49 frames one way
+  CHECK(bo_auto_delay(84000) == 3);   // 2.52
+  CHECK(bo_auto_delay(132000) == 4);
+  CHECK(bo_auto_delay(134000) == 4);
+  CHECK(bo_auto_delay(5000000) == 9);
+  std::printf("   auto delay: 45 ms -> %d, 132 ms -> %d, 5 s -> %d\n", bo_auto_delay(45000), bo_auto_delay(132000),
+              bo_auto_delay(5000000));
+}
+
+// Our give-up (the Wii's hold for a setup that never comes): we end in Error and report the
+// disconnect, and the peer hears why at once.
+void WeGiveUpInMenus()
+{
+  const int before = g_failures;
+  Pair p;
+  p.h.want_match = p.j.want_match = false;
+  p.Start();
+  p.Run(T0 + 2 * S);
+  bo_session_give_up(p.j.s.get(), "test give-up");
+  CHECKF(p.j.s->phase == BO_PH_ERROR && p.j.s->disconnected && !std::strcmp(p.j.s->error, "test give-up"), "%d '%s'",
+         p.j.s->phase, p.j.s->error);
+  bo_session_give_up(p.j.s.get(), "again");  // a second give-up changes nothing
+  CHECK(!std::strcmp(p.j.s->error, "test give-up"));
+  p.Run(p.t + S);
+  CHECKF(p.h.s->phase == BO_PH_ENDED && p.h.s->disconnected && !std::strcmp(p.h.s->error, "peer gave up: test give-up"),
+         "%d '%s'", p.h.s->phase, p.h.s->error);
+  std::printf("   our give-up in the menus: joiner '%s', host '%s'\n", p.j.s->error, p.h.s->error);
+  p.DumpOnFail(before);
+}
+
 // CLEANUP_CONNECTION in the menus (PPOnline's backend, GS Stop): the joiner stops, the host hears
 // the leave at once (no 7.2 s silence timeout). And the lobby view's stages (anyone picks' starters).
 void WeStopInMenus()
@@ -1319,6 +1355,8 @@ void test_bo_session()
   HostLeftAtBarrier();
   PeerLeftAtBarrierHost();
   PeerGaveUpInMenus();
+  WeGiveUpInMenus();
+  AutoDelay();
   WeStopInMenus();
   StartBarrierTimeout();
   LeftSceneInCountdown();

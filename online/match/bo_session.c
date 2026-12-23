@@ -1247,6 +1247,19 @@ static void end_running(BoSession *s, const char *reason)
 	s->match_ports = 0;
 }
 
+/* The Wii never rolls back: a frame waits for the remote's input, so our delay must cover the
+ * one-way trip (bo_lockstep.h). Half the round trip to the nearest frame, never under Brawl Online's
+ * 2. At 45 ms that is 2; at 132 ms, 4: delay 2 there showed ~2 frames a second twice, waiting for the
+ * remote's input, and 4 none. */
+int bo_auto_delay(int32_t rtt_us)
+{
+	int d;
+	if (rtt_us < 0)
+		return 2;
+	d = (int)(((uint32_t)rtt_us / 2u + FRAME_US / 2u) / FRAME_US);
+	return d < 2 ? 2 : d > BO_LS_MAX_DELAY ? BO_LS_MAX_DELAY : d;
+}
+
 static void fail(BoSession *s, const char *why, int end)
 {
 	copy_str(s->error, sizeof(s->error), why);
@@ -1557,7 +1570,17 @@ static int barrier(BoSession *s, uint64_t now)
 	if (proceed) {
 		s->phase = BO_PH_COUNTDOWN;
 		s->gekko = 1; /* CreateGekko: its handshake runs in the countdown */
-		bo_ls_init(&s->run, s->cfg.gekko_magic, s->cfg.input_delay, (uint32_t)s->silence_us / 1000u);
+		{
+			const int delay = s->cfg.input_delay >= 0 ? s->cfg.input_delay : bo_auto_delay(clamp_rtt(p));
+			Line l = {{0}, 0};
+			bo_ls_init(&s->run, s->cfg.gekko_magic, delay, (uint32_t)s->silence_us / 1000u);
+			ls(&l, "bo_session: input delay ");
+			lu(&l, (uint32_t)delay);
+			ls(&l, s->cfg.input_delay >= 0 ? " (set), round trip " : " (auto), round trip ");
+			lu(&l, (uint32_t)clamp_rtt(p) / 1000u);
+			ls(&l, " ms");
+			emit(s, &l);
+		}
 		bo_countdown_slots(s->match_ports, s->holds_valid, s->holds, s->pads);
 		s->pads_valid = 1;
 		say(s, "bo_session: barrier passed, countdown", 0);
@@ -2109,6 +2132,15 @@ void bo_session_end_match(BoSession *s, const char *reason)
 {
 	if (in_match_phase(s))
 		end_running(s, reason);
+}
+
+void bo_session_give_up(BoSession *s, const char *why)
+{
+	if (s->phase >= BO_PH_ENDED)
+		return;
+	fail(s, why, in_match_phase(s));
+	send_leave(s, s->error, 0);
+	s->disconnected = 1;
 }
 
 /* Stop (GS:10563-10589): leaving tells the peer at once, so it does not wait for the silence

@@ -131,7 +131,8 @@ typedef struct {
 	uint32_t control_id;  /* first control message id (random upstream) */
 	uint16_t gekko_magic; /* GekkoNet session magic, not 0 */
 	int input_delay;      /* our input delay in frames (0-9): GekkoNet's local delay, and the silence
-			         timeout's; Brawl Online's default is 2 */
+			         timeout's; Brawl Online's default is 2. Negative: chosen at each match start
+			         from the round trip (bo_auto_delay) */
 	uint8_t local_pad;    /* the controller (0-3 GameCube, 4-7 Wii Remote) whose buttons are the hold */
 	uint8_t advertise_sp; /* 1: "sp" in our state (peers then send us 548-byte pieces); 0 (the Wii):
 			         left out, peers send 1200-byte pieces (S3 step 4 on a Wii: 548-byte pieces
@@ -387,6 +388,10 @@ void bo_session_end_match(BoSession *s, const char *reason);
 /* Stop (GS:10563-10589): leave the session (CLEANUP_CONNECTION): a leave to the peer (with the
  * error of a session that gave up), the session ENDED. */
 void bo_session_stop(BoSession *s);
+/* Gives up on the session (Error): the peer is told, the game sees a disconnect. */
+void bo_session_give_up(BoSession *s, const char *why);
+/* The input delay a negative input_delay picks for a round trip (us; negative: none measured yet). */
+int bo_auto_delay(int32_t rtt_us);
 
 /* SetLocalLock (GS:10283-10306): our lock-in (sent in every state message; its port values cut as
  * the peer cuts them), then the host's decision if both are locked in. `game` is the lobby's next
