@@ -80,8 +80,14 @@ void logLine(void*, const char* text)
     u32 n = strlen(text);
     if (n > sizeof(logText) - 64)
         n = sizeof(logText) - 64;
-    if (logLen + n + 2 > sizeof(logText))
-        logLen = sprintf(logText, "(log full: started over)\n");
+    if (logLen + n + 2 > sizeof(logText)) {
+        // keep the newer half (from a line start): the lines before a problem are the ones that matter
+        u32 cut = logLen / 2;
+        while (cut < logLen && logText[cut - 1] != '\n')
+            cut++;
+        memmove(logText, logText + cut, logLen - cut);
+        logLen -= cut;
+    }
     memcpy(logText + logLen, text, n);
     logLen += n;
     logText[logLen++] = '\n';
