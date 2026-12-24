@@ -139,6 +139,9 @@ typedef struct {
 	uint8_t result;      /* GS PingResult: 0 pending, 1 clear, 2 play, 3 declined */
 	uint8_t end_taken;
 	uint32_t decided_at;
+	uint32_t connected_at;     /* the set began (rs_begin's now_ms) */
+	uint8_t peer_answered;     /* a ping of ours was answered (Gprb::Session::PeerAnswered) */
+	int8_t lost_link_ends_it;  /* rs_lost_link_ends_ping_check's answer once asked; -1 not yet */
 	char end_text[RS_TEXT_MAX];
 } RsPing;
 
@@ -181,9 +184,9 @@ typedef struct {
  * (1 the joiner, anything else the host), mm's "starters" and "stages" (n 0: none). Starters that
  * are not exactly five different stages fall back to P+'s five; stages with fewer than four
  * different ones to P+'s legal list (Session::DefaultStages). `seed` seeds the random stage of a
- * step that runs out. The names are cleared (rs_set_names). */
+ * step that runs out; `now_ms` is when the players connected. The names are cleared (rs_set_names). */
 void rs_begin(RankedSetup *rs, int local_port, const uint16_t *starters, uint32_t n_starters,
-	      const uint16_t *stages, uint32_t n_stages, int mk_clause, uint32_t seed);
+	      const uint16_t *stages, uint32_t n_stages, int mk_clause, uint32_t seed, uint32_t now_ms);
 /* SetPortNames: the players' names by in-game port (UTF-8, cut to RS_NAME_MAX bytes; 0 or "": not
  * known, "Opponent" is shown). */
 void rs_set_names(RankedSetup *rs, const char *port0, const char *port1);
@@ -213,9 +216,15 @@ int rs_opponent_stalled(const RankedSetup *rs);
  * after it is known, so the other machine hears the answer first; `link_lost` (the peer's session
  * is gone): at once, and while the check is undecided too ("<name> left"). */
 const char *rs_take_ping_check_end(RankedSetup *rs, int link_lost, uint32_t now_ms);
-/* The ping check is not decided yet, or its decline not taken: a lost link ends it
- * (rs_take_ping_check_end), not the set as an opponent's leave. */
-int rs_ping_check_pending(const RankedSetup *rs);
+/* The peer's session is gone: whether that ends the set as its ping check's end (declined already,
+ * or left while leaving was free: rs_take_ping_check_end, void), not as an opponent's leave. Decided
+ * at the first call after the link is lost, then kept for the set. */
+int rs_lost_link_ends_ping_check(RankedSetup *rs, uint32_t now_ms);
+/* This player leaves now, before the set's character step: whether that is free (1 without a ping
+ * check). Leaving in the ping check counts as any other leave once the opponent's name is on
+ * screen: free only in its first second, at a high ping, past 15 s, or when the peer never
+ * answered a ping. */
+int rs_leave_is_free(const RankedSetup *rs, uint32_t now_ms);
 
 /* The peer's extra (the object its control message carries as "x"): 0 when it is an object. A
  * value that is not leaves `out` empty ({}), as does nothing heard. */

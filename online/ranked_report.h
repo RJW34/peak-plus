@@ -65,8 +65,9 @@ void rr_ping_declined(void);
 /* GP_FETCH_STEP answered with a character step or a stage step: from here leaving is rated. */
 void rr_stage_select(void);
 /* Client::Cleanup: a set not over is left; `found`: the id of a Ranked match the search had found
- * whose session never started here (0 or "" none), left before the stage select. */
-void rr_cleanup(const char *found);
+ * whose session never started here (0 or "" none), left before the stage select. `leave_free`:
+ * rs_leave_is_free as it left (1 outside Ranked). */
+void rr_cleanup(const char *found, int leave_free);
 /* A search starts: the last set's change is no longer shown, also one still on its way. */
 void rr_search(void);
 /* GET_RANK's RankInfo (ppom.h, 0x10 bytes, big-endian): state 0 until a set's result gave a rating,

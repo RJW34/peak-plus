@@ -104,6 +104,7 @@ struct Fake
   uint32_t extra_seq = 0;
   std::function<Sess::StageDecision(u32)> decider;
   int ignore_ping = 0;  // SetQualityIgnorePing(true) calls
+  bool peer_answered = false;  // PeerAnswered: a ping was answered in this session
 };
 static Fake g_fake;
 
@@ -126,6 +127,10 @@ std::optional<LockIn> GetPlayerLock(int port)
 LinkRoundTrip GetLinkRoundTrip()
 {
   return g_fake.link;
+}
+bool PeerAnswered()
+{
+  return g_fake.peer_answered;
 }
 void SetLocalExtra(const picojson::object& extra)
 {
@@ -349,6 +354,7 @@ struct World
     }
     g_fake.peer_extra = s.heard_any ? s.heard_obj : picojson::object{};
     g_fake.link.samples = in.link_samples;
+    g_fake.peer_answered |= in.link_samples > 0;
     g_fake.link.median_ms = in.link_us < 0 ? -1.0 : in.link_us / 1000.0;
     g_up_ms = static_cast<int64_t>(T) + s.offset;
     Online::GameBridge::s_port_names = {m[0].name, m[1].name, "", ""};
@@ -404,7 +410,7 @@ struct World
            "%s: extra upstream %s (%u) ours %s (%u)", where, g_fake.extra.c_str(), g_fake.extra_seq, s.rs.extra,
            s.rs.extra_seq);
     CHECKF(GS::OpponentStalled() == (rs_opponent_stalled(&s.rs) != 0), "%s: stalled", where);
-    CHECKF(GS::PingCheckPending() == (rs_ping_check_pending(&s.rs) != 0), "%s: ping pending", where);
+    CHECKF(GS::LeaveIsFree() == (rs_leave_is_free(&s.rs, Now(i)) != 0), "%s: leave free", where);
     CHECKF(GS::SetDone() == (rs_set_done(&s.rs) != 0), "%s: set done", where);
     CHECKF(GS::IsActive() == (rs_is_active(&s.rs) != 0), "%s: active", where);
     CHECKF(GS::SetGameOf(game) == rs_set_game_of(&s.rs, game), "%s: set game", where);
@@ -504,6 +510,22 @@ struct World
     return d;
   }
 
+  // The peer's session is gone: whether that ends the set as the ping check's end. Decided at the
+  // first call, on both sides at once.
+  bool LostLinkEnds(int i)
+  {
+    Machine& s = m[i];
+    const bool ours = rs_lost_link_ends_ping_check(&s.rs, Now(i)) != 0;
+    if (s.up)
+    {
+      g_up_ms = static_cast<int64_t>(T) + s.offset;
+      const bool u = GS::LostLinkEndsPingCheck();
+      CHECKF(u == ours, "LostLinkEndsPingCheck: upstream %d ours %d", u, ours);
+      CompareState(i, "LostLinkEndsPingCheck");
+    }
+    return ours;
+  }
+
   const char* TakePingEnd(int i)
   {
     Machine& s = m[i];
@@ -574,7 +596,7 @@ struct World
         GS::SetPortNames(names);
       }
       rs_begin(&s.rs, i, starters.data(), static_cast<uint32_t>(starters.size()), stages.data(),
-               static_cast<uint32_t>(stages.size()), mk, static_cast<uint32_t>(rng.next()));
+               static_cast<uint32_t>(stages.size()), mk, static_cast<uint32_t>(rng.next()), Now(i));
       rs_set_names(&s.rs, m[0].name.c_str(), m[1].name.c_str());
       if (s.up)
       {
@@ -801,11 +823,11 @@ struct World
     }
     if (m[0].left && m[1].left)
       over = true;
-    // a machine whose peer left in the ping check takes its end at once; one whose peer is gone
-    // otherwise (stall) ends the set
+    // a machine whose peer left in the ping check while leaving was free takes its end at once; one
+    // whose peer is gone otherwise (stall) ends the set
     for (int i = 0; i < 2; ++i)
     {
-      if (m[i].left && !m[1 - i].left && !m[1 - i].frozen && !rs_ping_check_pending(&m[1 - i].rs))
+      if (m[i].left && !m[1 - i].left && !m[1 - i].frozen && !LostLinkEnds(1 - i))
         over = true;
       if (m[i].left && m[1 - i].frozen)
         over = true;

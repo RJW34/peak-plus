@@ -336,8 +336,8 @@ static void enqueue_result(void)
 	enqueue(J_RESULT, w.t, r.match, &o);
 }
 
-/* RK LeaveUnfinishedSet */
-static int leave_unfinished(const char *how)
+/* RK LeaveUnfinishedSet. `leave_free`: rs_leave_is_free as it left. */
+static int leave_unfinished(const char *how, int leave_free)
 {
 	Line l = {{0}, 0};
 	if (!r.active || r.set_over || r.peer_gone || r.left_reported)
@@ -347,9 +347,11 @@ static int leave_unfinished(const char *how)
 	ls(&l, r.match);
 	ls(&l, " before it is over (");
 	ls(&l, how);
-	ls(&l, r.stage_select ? ")" : ", before the stage select)");
+	ls(&l, r.stage_select ? ")" :
+	       leave_free     ? ", before the stage select)" :
+				", before the stage select but with the opponent's name shown)");
 	say(&l);
-	enqueue_leave(r.match, "left", !r.stage_select, -1, 0);
+	enqueue_leave(r.match, "left", !r.stage_select && leave_free, -1, 0);
 	return 1;
 }
 
@@ -550,13 +552,13 @@ void rr_stage_select(void)
 	say(&l);
 }
 
-void rr_cleanup(const char *found)
+void rr_cleanup(const char *found, int leave_free)
 {
 	Line l = {{0}, 0};
 	if (!r.on)
 		return;
 	if (r.active) {
-		if (leave_unfinished("left the connection"))
+		if (leave_unfinished("left the connection", leave_free))
 			enqueue_result();
 		r.active = 0;
 		return;

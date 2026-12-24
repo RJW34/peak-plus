@@ -44,6 +44,7 @@ struct TestSessionState
   std::vector<FrameRecord> history;
   // ReadGameResult
   u32 quit_addr = 0, session_addr = 0, end_game_frame = 0;
+  int sd_stage = 0;  // the sudden death after a time-out (a ledge grab limit counts only at the time-out)
   bool gone_enabled = false;
   std::array<u8, MAX_LOBBY_PLAYERS> gone_written{};
   // the start functions'

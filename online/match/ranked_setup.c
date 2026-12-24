@@ -555,7 +555,7 @@ static void copy_name(char *dst, const char *src)
 }
 
 void rs_begin(RankedSetup *rs, int local_port, const uint16_t *starters, uint32_t n_starters,
-	      const uint16_t *stages, uint32_t n_stages, int mk_clause, uint32_t seed)
+	      const uint16_t *stages, uint32_t n_stages, int mk_clause, uint32_t seed, uint32_t now_ms)
 {
 	uint8_t st[RS_MAX_KINDS];
 	const uint32_t ns = usable(starters, n_starters, st);
@@ -582,6 +582,8 @@ void rs_begin(RankedSetup *rs, int local_port, const uint16_t *starters, uint32_
 	rs->ping.own_ms = -1;
 	rs->ping.ms = -1;
 	rs->ping.on = 1;
+	rs->ping.connected_at = now_ms;
+	rs->ping.lost_link_ends_it = -1;
 	rs->both_pick_first = 1;
 	rs->rng = seed ? seed : 0x9E3779B9u;
 	set_extra_empty(rs);
@@ -698,6 +700,8 @@ void rs_current(RankedSetup *rs, const RsInput *in, RsView *v)
 	uint8_t play = 0;
 	Text t;
 
+	if (in->link_samples)
+		rs->ping.peer_answered = 1;
 	view_init(v);
 	if (!rs->active || !lb->active || !lb->connected || lb->in_match || lb->disconnected || lb->setup_ready)
 		return;
@@ -906,7 +910,7 @@ const char *rs_take_ping_check_end(RankedSetup *rs, int link_lost, uint32_t now_
 		pc->end_taken = 1;
 		return pc->end_text;
 	}
-	if (pc->result == PR_PENDING && link_lost) {
+	if (pc->result == PR_PENDING && link_lost && rs_lost_link_ends_ping_check(rs, now_ms)) {
 		const char *who = rs->names[1 - rs->local];
 		Text e;
 		pc->end_taken = 1;
@@ -919,10 +923,29 @@ const char *rs_take_ping_check_end(RankedSetup *rs, int link_lost, uint32_t now_
 	return 0;
 }
 
-int rs_ping_check_pending(const RankedSetup *rs)
+/* GS LeaveIsFree (LeaveIsFreeInPingCheck: PING_CANCEL_SECONDS 1, PING_STUCK_SECONDS 15) */
+int rs_leave_is_free(const RankedSetup *rs, uint32_t now_ms)
 {
-	return rs->active && rs->ping.on && !rs->ping.end_taken &&
-	       (rs->ping.result == PR_PENDING || rs->ping.result == PR_DECLINED);
+	const RsPing *pc = &rs->ping;
+	uint32_t since;
+	if (!rs->active || !pc->on || pc->result == PR_DECLINED)
+		return 1;
+	if (pc->result != PR_PENDING)
+		return 0;
+	since = now_ms - pc->connected_at;
+	return !pc->peer_answered || (pc->own_ms > pc->ms ? pc->own_ms : pc->ms) >= PING_CHECK_MS || since < 1000 ||
+	       since >= 15000;
+}
+
+/* GS LostLinkEndsPingCheck */
+int rs_lost_link_ends_ping_check(RankedSetup *rs, uint32_t now_ms)
+{
+	RsPing *pc = &rs->ping;
+	if (!rs->active || !pc->on || pc->end_taken || (pc->result != PR_PENDING && pc->result != PR_DECLINED))
+		return 0;
+	if (pc->lost_link_ends_it < 0)
+		pc->lost_link_ends_it = (int8_t)rs_leave_is_free(rs, now_ms);
+	return pc->lost_link_ends_it;
 }
 
 /* ---- the peer's extra (GS GsOf, KindsFrom, PeerPingFrom). Numbers are picojson's (whole numbers

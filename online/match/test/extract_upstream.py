@@ -140,7 +140,8 @@ def main():
     ])
     emit("GameplaySession.cpp functions", [func(sess, n) for n in (
         "Hex", "PortExtraHex", "SyncBlockJson", "SyncBlockFromJson", "JsonNum", "LockJson",
-        "PortExtraFromHex", "TeamFromJson", "PortValuesFromHex", "LockFromJson", "SetupJson",
+        "PortExtraFromHex", "TeamFromJson", "PortValuesFromHex", "SkinFromJson", "SetupSkins", "LockFromJson",
+        "SetupJson",
         "RestoreFromJson", "SetupFromJson", "TaskListsFromJson", "CountdownRuns", "CountdownRunsFrom",
         "CountdownAgreedJson", "CountdownAgreedFrom", "CodeMenuValueLines", "AppendCodeMenuValues",
         "AppendSpecialModes", "SetupKey", "HashSetupKey")])
@@ -173,8 +174,10 @@ def setup_fns(up, out):
     parts.append("namespace Online::GameBridge {")
     emit("GameBridge.cpp constants", [const(gb, n) for n in (
         "RESP_PAYLOAD", "CMD_GP_FETCH_STEP", "STATUS_OK", "NAME_LEN", "GS_KINDS", "GS_PREVIEW", "GS_PAGE",
-        "GS_MAX_PAGE", "GS_PING")])
+        "GS_MAX_PAGE", "GS_PING", "GS_PREVIEW_BADGES")])
     parts.append("std::array<std::string, 4> s_port_names;  // the test sets it (GameBridge's names by in-game port)")
+    parts.append("std::array<u8, 4> s_port_badges{};  // none: Peak+ shows no rank badges in the stage preview")
+    parts.append("u8 s_hidden_ports = 0;  // none: names are always shown")
     emit("GameBridge.cpp", [struct(gb, "Response")] +
          [func(gb, n) for n in ("ToUtf16", "WriteU16Text", "RandomShown", "GameStepResponse")])
     parts.append("}")
@@ -214,7 +217,7 @@ def start_fns(up, out):
     parts.append("namespace Online::GameBridge {")
     emit("GameBridge.h", [const(gb_h, n) for n in (
         "SESSION_PLAYERS_OFF", "SESSION_PLAYER_SIZE", "SESSION_PLAYER_OUT", "SESSION_QUIT_PORTS",
-        "SESSION_LEFT_WITH_STOCKS")])
+        "SESSION_LEFT_WITH_STOCKS", "SESSION_LEDGE_GRAB_LIMIT")])
     parts.append("u32 SessionAddress();  // the test's fixture (test_upstream.cpp)")
     parts.append("}")
     parts.append("namespace Gprb {")
@@ -227,7 +230,7 @@ def start_fns(up, out):
         # S4 (the running match)
         "SCM_OPERATOR_RULE_MELEE", "OPR_IS_GAME_SET", "OPR_CONDITION", "OPR_RESULT_INFO", "SCM_STATE_FLAGS",
         "SCM_GAME_SET_FLAG", "OPR_REMAINING_FRAMES", "MM_TIME_LIMIT", "SCM_OPERATOR_INFO", "OPI_FLAGS",
-        "OPI_QUIT")])
+        "OPI_QUIT", "OWNER_LEDGE_GRABS")])
     parts.append("}")
     emit("GameplayRollback.h", [const(roll_h, n) for n in ("FighterFields",)])
     emit("GameplayRollback.h", [const(roll_h, n) for n in ("PAD_SLOTS_SIZE", "PadSlots", "RAW_PADS_SIZE", "RawPads")])
@@ -236,8 +239,9 @@ def start_fns(up, out):
          [const(roll, n) for n in ("STAGE_ONLINE_TRAINING", "MM_PLAYERS", "PLAYER_STATE_CPU")] +
          [func(roll, n) for n in ("IsWaitingRoom", "IsSceneMelee", "IsNextSceneMelee")] +
          # S4: the running match's readers (the checksum's, and the loop top's)
-         [func(roll, n) for n in ("ReadFighterFields", "FightersCrc", "IsGameSet", "SuddenDeathFollows",
-                                  "SceneShowsGameSet", "RemainingFrames", "IsQuitRequested")])
+         [func(roll, n) for n in ("ForEachMatchEntry", "ReadFighterFields", "FightersCrc", "IsGameSet",
+                                  "SuddenDeathFollows", "SceneShowsGameSet", "RemainingFrames", "IsQuitRequested",
+                                  "ReadLedgeGrabs", "StockTimeOut")])
     parts.append("}")
     sess_h = lines_of(core / "include/BrawlOnline/Rollback/GameplaySession.h")
     parts.append("namespace Gprb::Session {")
@@ -274,7 +278,8 @@ def start_fns(up, out):
          [struct(sess, "RoomStagePool"), ["RoomStagePool s_room_pool;"]] +
          [func(sess, n) for n in ("DrawRandomStage", "NoteGameStage", "StagePickers", "RestoreOf", "DecideRestart",
                                   "MaybeDecideSetup", "MatchTeams",
-                                  "ReadQuitByte", "ReadSessionByte", "ReadScorePlaces", "ReadGameResult")])
+                                  "ReadQuitByte", "ReadSessionByte", "ReadScorePlaces")] +
+         [struct(sess, "LedgeGrabCheck"), func(sess, "CheckLedgeGrabs"), func(sess, "ReadGameResult")])
     parts.append("}")
     out.write_text("\n".join(parts) + "\n", encoding="utf-8")
 

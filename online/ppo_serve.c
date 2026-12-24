@@ -341,7 +341,7 @@ static void ranked_begin(const MmResult *r)
 			stages[n++] = r->stages[i];
 	}
 	/* no MK stage clause: mm.c refuses rules with one */
-	rs_begin(&g.rs, r->is_host ? 0 : 1, starters, ns, stages, n, 0, ppw_random());
+	rs_begin(&g.rs, r->is_host ? 0 : 1, starters, ns, stages, n, 0, ppw_random(), ppw_time_ms());
 	rs_set_names(&g.rs, p0 ? p0->display_name : "", p1 ? p1->display_name : "");
 	g.ranked = 1;
 	g.set_over = g.quality_noted = g.gone_noted = 0;
@@ -416,12 +416,12 @@ static void ranked_step(void)
 		ranked_result(s, &s->result);
 	}
 	/* GB SyncSession (GB:2796-2814): the opponent gone, for a quality abort or otherwise (in the ping
-	 * check the set ends as declined instead: GET_MATCH_STATE) */
+	 * check, while leaving is free, the set ends as declined instead: GET_MATCH_STATE) */
 	if (s->disconnected && !g.gone_noted) {
 		g.gone_noted = 1;
 		if (s->quality_aborted)
 			rr_quality_abort(s->quality_cause, bo_session_early(s));
-		else if (!rs_ping_check_pending(&g.rs))
+		else if (!rs_lost_link_ends_ping_check(&g.rs, ppw_time_ms()))
 			rr_peer_gone(bo_session_early(s));
 	}
 	if (s->quality_aborted && !g.quality_noted) {
@@ -568,7 +568,8 @@ static void cleanup(const char *why)
 		p2p_stop(1); /* "LEFT": we gave the match up (MM's gave-up note on the other side) */
 	/* Ranked::OnCleanup: a set not over is left; a Ranked match found but not started, left before
 	 * its stage select */
-	rr_cleanup(g.have_match && mm_result()->mode == MODE_RANKED ? mm_result()->match_id : 0);
+	rr_cleanup(g.have_match && mm_result()->mode == MODE_RANKED ? mm_result()->match_id : 0,
+		   !g.ranked || rs_leave_is_free(&g.rs, ppw_time_ms()));
 	if (g.session && g.env.stop)
 		g.env.stop(g.env.ctx, g.session);
 	g.session = 0;
