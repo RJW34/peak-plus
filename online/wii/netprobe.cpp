@@ -999,6 +999,334 @@ void hookStageFileLoad()
                     plugHost->hookAt(at, onStageFileLoad);
     OSReport("[PPWNET] stage file load: %s P+'s code at %08x\n", ok ? "hooked" : "did not hook", at);
 }
+#ifdef PPS3_DEBUG
+// ---- The timing probe (debug builds only). In each frame of a match, when the controller sample the
+// frame uses was taken, how long the frame's work took, when the GPU finished drawing it and which
+// retrace showed it. Four hooks through PPS1 (PpwHost version 7):
+//   - the pad thread, right after PPS1's copy of the pads (its own hook at 0x8002BA84);
+//   - the main loop's render call (0x80017404);
+//   - the frame buffer's draw-sync callback (0x80023DD4, r3 the token: 0xFFE0 at the end of a frame's
+//     draws, 0xF000 once the next frame's render start has copied the picture to the XFB);
+//   - the frame buffer's VI post-retrace callback (0x80023CA8), which shows a copied picture.
+// The loop top is step() itself. Fixed-size counters only; the results go to the card after the match
+// (/Project+/ppw_timing_<n>.txt, n the match's number since boot) and to OSReport.
+typedef int (*IrqOffFn)();
+typedef int (*IrqRestoreFn)(int level);
+typedef void (*CacheFn)(void* at, u32 n);
+typedef u32 (*HeapFreeFn)(int heap);
+const IrqOffFn PR_IRQ_OFF = (IrqOffFn)0x801DCF10;          // OSDisableInterrupts
+const IrqRestoreFn PR_IRQ_RESTORE = (IrqRestoreFn)0x801DCF38;  // OSRestoreInterrupts
+const CacheFn PR_DC_FLUSH = (CacheFn)0x801D76E8;           // DCFlushRange
+const CacheFn PR_IC_INVALIDATE = (CacheFn)0x801D77CC;      // ICInvalidateRange
+const HeapFreeFn PR_HEAP_FREE = (HeapFreeFn)0x80024A34;    // gfHeapManager::getMaxFreeSize
+const int PR_HEAP_SYRINGE = 0x3C;
+// Each hook is a sy_core stub in the Syringe heap: none is added below this much free.
+const u32 PR_SYRINGE_FLOOR = 1536;
+
+const u32 PB = 35;  // 1 ms buckets: 0-1, 1-2, ... 33-34, and 34 ms or more
+struct Hist {
+    unsigned short b[PB];
+    u32 n, sum, min, max;  // us
+};
+enum { H_AGE, H_PADPH, H_TOPPH, H_HOLD, H_WORK, H_GPU, H_READY, H_LOST, H_E2E, H_COUNT };
+const char* const HNAMES[H_COUNT] = {
+    "age    pad copy -> loop top (the sample the frame plays)",
+    "padph  retrace -> pad copy",
+    "topph  retrace -> loop top",
+    "hold   loop top -> loop top done (the session's wait)",
+    "work   loop top done -> render call",
+    "gpu    render call -> GPU done with the frame (FFE0)",
+    "ready  GPU done -> next retrace",
+    "lost   that retrace -> retrace that shows it (the copy's wait)",
+    "e2e    pad copy -> retrace that shows it",
+};
+Hist hist[H_COUNT];
+
+struct Pass {
+    u32 id, pad, top, rend, done, ready;  // ticks
+};
+Pass ring[8];
+u32 renderIds[8];  // the pass of each render, by render count
+volatile u32 prArmed, prLastPad, prLastVi;
+volatile u32 prRenders, prFfe0, prF000, prPicture;
+u32 prPass, prRun, prMatch, prPadPasses, prVis, prOtherTok, prNoRegs, prShows, prShowMiss, prReplaced, prLateGpu;
+int prDelay = -1, prLead;
+u32 prAt[4], prSyrBefore, prSyrAfter;
+bool prTried;
+
+void prAdd(int h, u32 ticks)
+{
+    Hist& x = hist[h];
+    const u32 us = ticks / 243 * 4;
+    u32 ms = ticks / TICKS_PER_MS;
+    if (ms >= PB)
+        ms = PB - 1;
+    if (x.b[ms] != 0xFFFF)
+        ++x.b[ms];
+    if (!x.n || us < x.min)
+        x.min = us;
+    if (us > x.max)
+        x.max = us;
+    ++x.n;
+    x.sum = x.sum + us < x.sum ? 0xFFFFFFFFu : x.sum + us;
+}
+
+Pass* prFind(u32 id)
+{
+    Pass* r = &ring[id & 7];
+    return id && r->id == id ? r : 0;
+}
+
+void prOnPad(unsigned*)
+{
+    const u32 t = OSGetTick();
+    if (prArmed) {
+        ++prPadPasses;
+        if (prLastVi)
+            prAdd(H_PADPH, t - prLastVi);
+    }
+    prLastPad = t;
+}
+
+void prOnRender(unsigned*)
+{
+    if (!prArmed)
+        return;
+    const u32 t = OSGetTick();
+    Pass* r = prFind(prPass);
+    if (r) {
+        r->rend = t;
+        if (prRun)
+            prAdd(H_WORK, t - prRun);
+    }
+    if (prRenders && prFfe0 < prRenders)
+        ++prLateGpu;  // the previous frame's draws not done yet: the render start waits for them
+    renderIds[prRenders & 7] = prPass;
+    ++prRenders;
+}
+
+// Interrupt context (the PE token interrupt). Draw-sync tokens come in render order: the n-th 0xFFE0
+// ends render n's draws; the n-th 0xF000 is render n's copy of render n-1's picture.
+void prOnSync(unsigned* regs)
+{
+    if (!prArmed)
+        return;
+    const u32 t = OSGetTick();
+    if (!regs) {
+        ++prNoRegs;
+        return;
+    }
+    const u32 token = regs[0] & 0xFFFF;
+    if (token == 0xFFE0) {
+        if (prFfe0 >= prRenders)
+            return;  // from a render before the match's first
+        Pass* r = prFind(renderIds[prFfe0 & 7]);
+        ++prFfe0;
+        if (r && !r->done) {
+            r->done = t;
+            if (r->rend)
+                prAdd(H_GPU, t - r->rend);
+        }
+    } else if (token == 0xF000) {
+        if (prF000 >= prRenders)
+            return;
+        const u32 n = prF000++;
+        if (n) {
+            if (prPicture)
+                ++prReplaced;  // two copies in one field: the older picture is never shown
+            prPicture = renderIds[(n - 1) & 7];
+        }
+    } else {
+        ++prOtherTok;
+    }
+}
+
+// Interrupt context (the VI retrace). The callback shows the picture copied since the last retrace.
+void prOnRetrace(unsigned*)
+{
+    const u32 t = OSGetTick();
+    if (prArmed) {
+        ++prVis;
+        for (u32 i = 0; i < 8; ++i) {
+            Pass& r = ring[i];
+            if (r.id && r.done && !r.ready) {
+                r.ready = t;
+                prAdd(H_READY, t - r.done);
+            }
+        }
+        if (prPicture) {
+            Pass* r = prFind(prPicture);
+            if (r) {
+                ++prShows;
+                if (r->ready)
+                    prAdd(H_LOST, t - r->ready);
+                if (r->pad)
+                    prAdd(H_E2E, t - r->pad);
+            } else {
+                ++prShowMiss;
+            }
+            prPicture = 0;
+        }
+    }
+    prLastVi = t;
+}
+
+// The first candidate PPS1 hooks, with interrupts off until sy_core's stub and the patched word are
+// written out of the data cache (sy_core flushes neither; a callback could run a half-made hook).
+u32 prHook(const u32* at, u32 n, void (*fn)(unsigned*))
+{
+    for (u32 i = 0; i < n; ++i) {
+        if (PR_HEAP_FREE(PR_HEAP_SYRINGE) < PR_SYRINGE_FLOOR)
+            return 0;
+        const u32 word = *(volatile u32*)at[i];
+        const int level = PR_IRQ_OFF();
+        const int ok = plugHost->hookAt(at[i], fn);
+        if (ok) {
+            const u32 b = *(volatile u32*)at[i];
+            if ((b & 0xFC000003) == 0x48000000) {
+                int off = (int)(b & 0x03FFFFFC);
+                if (off & 0x02000000)
+                    off -= 0x04000000;
+                const u32 stub = at[i] + (u32)off;
+                PR_DC_FLUSH((void*)stub, 13 * 4);
+                PR_IC_INVALIDATE((void*)stub, 13 * 4);
+            }
+            PR_DC_FLUSH((void*)at[i], 4);
+            PR_IC_INVALIDATE((void*)at[i], 4);
+        }
+        PR_IRQ_RESTORE(level);
+        OSReport("[PROBE] %08x (was %08x): %s\n", at[i], word, ok ? "hooked" : "refused");
+        if (ok)
+            return at[i];
+    }
+    return 0;
+}
+
+void prInstall()
+{
+    prTried = true;
+    if (!plugHost || plugHost->version < 7) {
+        OSReport("[PROBE] no hooks: PPS1 older than API 7\n");
+        return;
+    }
+    static const u32 PAD[2] = {0x8002BA88, 0x8002BA8C}, REND[2] = {0x80017404, 0x80017400},
+                     SYNC[1] = {0x80023DD4}, VI[1] = {0x80023CA8};
+    prSyrBefore = PR_HEAP_FREE(PR_HEAP_SYRINGE);
+    prAt[0] = prHook(PAD, 2, prOnPad);
+    prAt[1] = prHook(REND, 2, prOnRender);
+    prAt[2] = prHook(SYNC, 1, prOnSync);
+    prAt[3] = prHook(VI, 1, prOnRetrace);
+    prSyrAfter = PR_HEAP_FREE(PR_HEAP_SYRINGE);
+    OSReport("[PROBE] hooks pad %08x render %08x sync %08x retrace %08x; Syringe heap largest free %u -> %u\n",
+             prAt[0], prAt[1], prAt[2], prAt[3], prSyrBefore, prSyrAfter);
+}
+
+void prLine(void* f, const char* text)
+{
+    OSReport("[PROBE] %s\n", text);
+    if (f) {
+        FAFwrite(text, 1, (u32)strlen(text), f);
+        FAFwrite("\n", 1, 1, f);
+    }
+}
+
+void prWrite()
+{
+    char path[64], line[600];
+    sprintf(path, "%sppw_timing_%u.txt", MOD_PATCH_DIR, prMatch);
+    void* f = FAFopen(path, "w");
+    sprintf(line, "Peak+ timing probe, match %u since boot. %s", prMatch,
+            prDelay >= 0 ? "" : "No online session (an offline match).");
+    if (prDelay >= 0)
+        sprintf(line + strlen(line), "Online: input delay %d, lead %d.", prDelay, prLead);
+    prLine(f, line);
+    sprintf(line, "hooks: pad %08x render %08x sync %08x retrace %08x; Syringe heap largest free %u -> %u", prAt[0],
+            prAt[1], prAt[2], prAt[3], prSyrBefore, prSyrAfter);
+    prLine(f, line);
+    sprintf(line, "counts: loop passes %u, pad thread passes %u, retraces %u, renders %u, GPU done (FFE0) %u, copies "
+                  "(F000) %u, other tokens %u, tokens unread %u, pictures shown %u, shown but unmatched %u, copied but "
+                  "never shown %u, renders that found the last frame's draws unfinished %u",
+            prPass, prPadPasses, prVis, prRenders, prFfe0, prF000, prOtherTok, prNoRegs, prShows, prShowMiss,
+            prReplaced, prLateGpu);
+    prLine(f, line);
+    prLine(f, "histograms: name, samples, average / min / max ms, then count per 1 ms bucket (\"5:12\" = 12 samples "
+              "from 5 to 6 ms, \"34+\" = 34 ms or more)");
+    for (int h = 0; h < H_COUNT; ++h) {
+        const Hist& x = hist[h];
+        const u32 avg = x.n ? x.sum / x.n : 0;
+        char* o = line + sprintf(line, "%s: n %u, %u.%02u / %u.%02u / %u.%02u ms |", HNAMES[h], x.n, avg / 1000,
+                                 avg % 1000 / 10, x.min / 1000, x.min % 1000 / 10, x.max / 1000, x.max % 1000 / 10);
+        for (u32 i = 0; i < PB; ++i)
+            if (x.b[i])
+                o += sprintf(o, i == PB - 1 ? " %u+:%u" : " %u:%u", i, x.b[i]);
+        prLine(f, line);
+    }
+    if (f)
+        FAFclose(f);
+    sprintf(line, "timing probe: match %u written to %sppw_timing_%u.txt%s", prMatch, MOD_PATCH_DIR, prMatch,
+            f ? "" : " (could not open it: OSReport only)");
+    logLine(line);
+}
+
+// Every loop top, before anything else: the probe's start and end with the match scene, and the pass.
+void prTop()
+{
+    if (!prTried)
+        prInstall();
+    const u32 t = OSGetTick();
+    const bool match = inMatch();
+    if (match && !prArmed) {
+        memset(hist, 0, sizeof(hist));
+        memset(ring, 0, sizeof(ring));
+        prPass = prRun = prPadPasses = prVis = prOtherTok = prNoRegs = prShows = prShowMiss = prReplaced = prLateGpu = 0;
+        prRenders = prFfe0 = prF000 = prPicture = 0;
+        prDelay = -1;
+        prLead = 0;
+        ++prMatch;
+        prArmed = 1;
+    } else if (!match && prArmed) {
+        prArmed = 0;
+        prWrite();
+    }
+    if (!prArmed)
+        return;
+    const u32 id = ++prPass;
+    Pass& r = ring[id & 7];
+    r.id = 0;
+    r.pad = prLastPad;
+    r.top = t;
+    r.rend = r.done = r.ready = 0;
+    r.id = id;
+    if (prLastPad)
+        prAdd(H_AGE, t - prLastPad);
+    if (prLastVi)
+        prAdd(H_TOPPH, t - prLastVi);
+    const BoSession* s = sessionHandle();
+    if (s && s->phase == BO_PH_RUNNING) {
+        prDelay = s->run.delay;
+        prLead = s->run.adv_bias;
+    }
+}
+
+// Loop top done (after the session's wait, if any): the frame's work starts.
+void prTopDone()
+{
+    if (!prArmed)
+        return;
+    prRun = OSGetTick();
+    prAdd(H_HOLD, prRun - ring[prPass & 7].top);
+}
+
+void probedStep()
+{
+    prTop();
+    step();
+    prTopDone();
+}
+#define MAIN_STEP probedStep
+#else
+#define MAIN_STEP step
+#endif
 void matchEnded()
 {
     if (phase == SESSION || phase == PPO)
@@ -1013,7 +1341,7 @@ int netState()
     return ppw_wii_net_state();
 }
 
-const PpwMain API = {PPW_API_MAGIC, PPW_API_VERSION, step, sessionMode, stageCreate, sessionPhase, sessionPads,
+const PpwMain API = {PPW_API_MAGIC, PPW_API_VERSION, MAIN_STEP, sessionMode, stageCreate, sessionPhase, sessionPads,
                      sessionMatchInfo, sessionHolds, poll, matchEnded, sessionVsSetup, sessionVsSetupDone,
                      sessionPadLayout, netState};
 
