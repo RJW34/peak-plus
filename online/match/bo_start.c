@@ -264,7 +264,7 @@ int bo_is_sim_start(const BoMem *m, uint32_t *fc)
 
 /* ---- substage and screen */
 
-int bo_pin_substage(const BoMem *m, uint32_t seed0, int *late)
+int bo_pin_substage(const BoMem *m, uint32_t seed0, int file_load, int *late)
 {
 	/* AgreedSubstage (GS:11608-11641), Network branch */
 	const uint8_t *stex = rp(m, STEX_STAGE, 0x80 + 0x17 + 1), *stage = 0, *file, *picked, *variant;
@@ -283,14 +283,14 @@ int bo_pin_substage(const BoMem *m, uint32_t seed0, int *late)
 	    operation == 0xFF || range == 0)
 		return -1;
 	agreed = (seed0 >> 8) % range;
-	/* PinSubstage, file_load false (GS:11644-11671) */
+	/* PinSubstage (GS:11644-11671) */
 	picked = rp(m, STEX_PICKED, 1);
 	variant = have_mm ? rp(m, mm + INIT_BLOCK_OFFSET + BO_INIT_BLOCK_VARIANT, 1) : 0;
 	if (!picked || !variant)
 		return -1;
 	was_picked = *picked;
 	was = *variant;
-	now = was_picked == 0xFF ? agreed : was_picked;
+	now = file_load || was_picked == 0xFF ? agreed : was_picked;
 	if (now != was_picked)
 		wr8(m, STEX_PICKED, (uint8_t)now);
 	if (now != was)

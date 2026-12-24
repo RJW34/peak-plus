@@ -62,13 +62,14 @@ int bo_merge_init_block(const uint8_t mine[BO_INIT_BLOCK_SIZE], const uint8_t ho
 
 /* ---- substage and screen (GS:11594-11671, 1176-1205) */
 
-/* PinSubstage(file_load = false) with the agreed pick from the match's first seed: where P+ picks
- * the match stage's substage at random, the one it already picked, else (seed0 >> 8) % range,
+/* PinSubstage with the agreed pick from the match's first seed: where P+ picks the match stage's
+ * substage at random, the agreed one, (seed0 >> 8) % range, when file_load (right before P+'s hook
+ * at the stage file's load picks: it then takes this one); else the one it already picked, if any,
  * written to STEX-0x7E and the init block's variant. The caller calls it only where upstream's
  * AgreedSubstage has a seed (a Network session, Connected, the host or with the host's seed).
  * Returns the substage, or -1 where P+ does not pick at random (nothing written). *late is set when
  * P+ had picked another one before the agreed one was known. */
-int bo_pin_substage(const BoMem *m, uint32_t seed0, int *late);
+int bo_pin_substage(const BoMem *m, uint32_t seed0, int file_load, int *late);
 /* The screen byte (gmGlobalRecord menu data +0x838): 0xC0 bits 16:9, 0 4:3; -1 without a record. */
 int bo_screen_setting(const BoMem *m);
 /* PinScreenSetting: the byte's 0xC0 bits set (16:9). The old byte, or -1 without a record. */

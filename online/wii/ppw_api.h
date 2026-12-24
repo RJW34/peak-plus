@@ -32,6 +32,9 @@
 // using a field added after 6. A release whose main module needs a newer PPS1 says so in its manifest
 // ("pps1", PPW_PPS1_NEEDED below): an older PPS1 does not load it, and the Wii asks for a manual install.
 #define PPW_API_VERSION 6u
+// The main module's own table (PpwMain::version): 7 adds stageFileLoad. PPS1 still needs only 6,
+// and calls what a newer table adds only when the module has it.
+#define PPW_MAIN_VERSION 7u
 // The oldest PPS1 (its PpwHost::version) this main module runs with: the manifest's "pps1"
 // (tools/sign_manifest.py reads it here). 6: an older PPS1 would not run the updater at boot.
 #define PPW_PPS1_NEEDED 6u
@@ -115,6 +118,9 @@ struct PpwMain {
     // started yet), -1 it will not come up (no account in ppw_net.json, or its start failed). PPS1's
     // boot confirmation waits for it (s1.cpp confirmStep).
     int (*netState)();
+    // (version 7, session mode) Right before P+'s hook at the stage file's load picks the stage's
+    // substage: the session's agreed one, where P+ would pick at random.
+    void (*stageFileLoad)();
 };
 
 // The updater's entry points (PPWUPD.rel, online/wii/update.cpp). Its _prolog(const PpwHost*) returns this table, or 0 when the host is older than 6. It

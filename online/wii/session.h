@@ -25,6 +25,7 @@ struct SessionConfig {
     unsigned delay;      // "delay": our input delay in frames, 0-9; absent (DELAY_AUTO): from each
                          // match's round trip, 2 or more (bo_auto_delay)
     bool testInput;      // "testInput": our player plays PPS1's generated input, not the controller
+    unsigned testStage;      // "testStage" (PPS3_DEBUG builds only): the host's random stage, when in the pool
     unsigned testLatencyMs;  // "testLatencyMs" (PPS3_DEBUG builds only): each datagram held this long
                              // each way, as a distant opponent's would be
     // The lobby glue (lobby.cpp): the match set up from P+'s Versus CSS and the session's lobby
@@ -45,6 +46,7 @@ struct SessionConfig {
 bool sessionStart(const SessionConfig* c, const PpwHost* host, char* why);
 void sessionLoopTop();
 void sessionStageCreate();
+void sessionStageFileLoad();
 void sessionPoll();
 void sessionMatchEnded();
 int sessionPhase();

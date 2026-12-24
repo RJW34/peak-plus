@@ -398,7 +398,7 @@ Eject the SD card safely and put it in the Wii's SD slot (front of the Wii, behi
 3. **The screen stays black for about 10 seconds.** That's Peak+ connecting and checking for
    updates. It's normal; don't turn the Wii off. (Without internet it waits up to about 15
    seconds, then starts anyway.)
-4. When you reach Project+'s menus, **wait about 25 seconds** before going online: Peak+ needs
+4. When you reach Project+'s menus, **wait about 5 seconds** before going online: Peak+ needs
    that long to start up.
 5. Plug your GameCube controller into **port 1**.
 6. From the main menu choose **ONLINE**, then **WITH FRIENDS > DIRECT 1V1**. The top of the screen
@@ -444,7 +444,7 @@ chat messages from Brawl Online).
 | Project+ starts plain Brawl (no Project+ menus) | Start Project+ from the Homebrew Channel, not from USB Loader GX, WiiFlow or the Wii Menu (part 11 step 2). Check the top of the SD card looks like part 6 step 4, and that it's on the SD card, not the USB drive. USB players: check slot 249 in part 8.1 went green. |
 | Project+ sends you back to the Homebrew Channel | Disc players: the disc isn't in, or it isn't the North American Brawl. USB players: the USB drive isn't found; check part 8 and the port. |
 | The game freezes or crashes when you go online | Disc players: check part 7 (`cios = 56`). USB players: check part 8.1 and 8.5. |
-| No ONLINE option, or it doesn't do anything | Wait the full 25 seconds after the menus appear (part 11 step 4). Check that all five Peak+ files are on the card: run `Install account.bat` again and read what it says. |
+| No ONLINE option, or it doesn't do anything | Wait 5 seconds after the menus appear (part 11 step 4). Check that all five Peak+ files are on the card: run `Install account.bat` again and read what it says. |
 | "Searching..." never finds your friend | Both of you must type each other's code exactly, including the `#` and number. Check your Wii's connection test (part 9). |
 | It says your version is too old, or you can't log in | Brawl Online's launcher updated: run `Install account.bat` again (part 12). |
 | The game gets out of sync | Use a GameCube controller (not a Wii Remote) and make sure the Wii is set to 16:9 (part 9). |

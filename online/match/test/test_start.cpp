@@ -841,14 +841,15 @@ void SubstageAndScreen()
     auto ti = std::make_unique<TestImage>();
     ti->CopyFrom(*img);
     Up up(*ti);
-    PinSubstage(up.sys, false, "test");
+    const bool file_load = seed % 2 == 0;  // as at the stage file's load (OnStageFileLoad) every other seed
+    PinSubstage(up.sys, file_load, "test");
     PinScreenSetting(up.sys);
     BoMem m = MemOf(*img);
     const int screen_before = bo_screen_setting(&m);
     uint32_t seeds[3];
     bo_match_seeds(sseed, match, seeds);
     int lt = 0;
-    const int sub = bo_pin_substage(&m, seeds[0], &lt);
+    const int sub = bo_pin_substage(&m, seeds[0], file_load ? 1 : 0, &lt);
     const int was = bo_pin_screen(&m);
     CHECK(was == screen_before);
     const std::string d = img->Diff(*ti);

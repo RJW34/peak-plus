@@ -29,7 +29,7 @@
 //      and /Project+/pps1_boot.txt after the first match.
 // tools/s1_compare.py compares two of those files (Wii and Dolphin).
 //
-// Since 0.3 (S3) this plugin also carries the network loader: 20 s
+// Since 0.3 (S3) this plugin also carries the network loader: 2 s
 // after boot it links /Project+/pf/ppwnet/PPWNET_main.rel (online/wii) into the Network heap and
 // calls it from these hooks through the table in online/wii/ppw_api.h, so PPS1 and the network
 // module are one install with one loop-top hook. What the module does depends on
@@ -165,6 +165,12 @@ const u32 SCENE_START_OFF = 0x16218;     // sora_scene: scMelee::start (Brawlbac
 const u32 SCENE_EXIT_OFF = 0x1BBE8;      // sora_scene: scMelee::exit (Brawlback's ExitSceneMelee)
 const int MODULE_SORA_SCENE = 1;
 const u32 CSS_LOADER_OFF = 0xD260;       // sora_scene: scSelctCharacter::process's `lwz r3,0x414(r3)` (hookCssUnstarted)
+// sora_melee's stage file load (Brawl Online's OnStageFileLoad at 0x80949C20). P+'s StageFiles.asm
+// branches from that instruction to its code, which picks the substage (randi where it picks at
+// random), and the code handler writes that branch again every frame, so the hook goes on P+'s
+// code's first instruction instead (its `lhz r0,0x1A(r3)`, checked).
+const u32 STAGE_FILE_LOAD = 0x80949C20;
+const u32 PP_STAGE_FILE_FIRST = 0xA003001A;
 const u32 STAGE_CTOR_OFF = 0x238BDC;     // sora_melee: __ct__7stMelee (0x809435F0, Brawl Online's GprbStageCreateHook)
 // sora_scene: sqVsMelee's match setup, fn(seq, stageKind) at 0x806DCE94 (Brawl Online's VS_SETUP,
 // online_match.cpp:183; its comment's "text+0x218E40" is a slip: 0x806F882C = text+0x3D2D8 there
@@ -297,8 +303,11 @@ struct State {
 
 bool hookOk[5];  // loop top, pad thread, pacing 1, pacing 2, OSGetTime
 
-// The main module (online/wii/loader.cpp's job before 0.3): linked into the Network heap 20 s after
-// boot, then called each loop top.
+// The main module (online/wii/loader.cpp's job before 0.3): linked into the Network heap 2 s after
+// the first loop top (on the title screen, before anyone can reach a search), then called each loop
+// top. Never in a match scene: PPOnline's search screen is one, so a player who reached it before the
+// link (it was 20 s until 0.4) had no network until they left it.
+const u32 LOAD_AFTER_PASSES = 120;
 const PpwMain* mainApi;
 u32 bootPasses;
 bool loadTried;
@@ -1143,6 +1152,7 @@ bool inMeleeScene()
 
 void loadMain();
 void confirmStep();
+void hookStageFileLoad();
 
 // /Project+/<name> holds `text` (replaced).
 void writeSdText(const char* name, const char* text)
@@ -1189,11 +1199,12 @@ void onLoopTopBody()
         u32 homeMenu = rd32(HOME_MENU);
         if (validAddr(homeMenu, 4))
             HOME_MENU_SET_BAN((void*)homeMenu, 1, 6);
+        hookStageFileLoad();
         mainApi->step();
         // One entered CSS panel may start while the session is in its menus (hookCssEntries).
         pps1_cssOneEntry = sessionOn() && mainApi->phase() == PPW_PH_CONNECTED;
         confirmStep();
-    } else if (!loadTried && ++bootPasses >= 1200 && !inMeleeScene()) {
+    } else if (!loadTried && ++bootPasses >= LOAD_AFTER_PASSES && !inMeleeScene()) {
         loadTried = true;
         loadMain();
     }
@@ -1411,6 +1422,43 @@ HOOK(onSceneExit)
 HOOK(onLoopTop)
 HOOK(onPadThread)
 HOOK(onStageCreate)
+
+// Right before P+ picks the stage's substage at the stage file's load: the session's agreed one
+// (main module version 7).
+void onStageFileLoadBody()
+{
+    if (sessionOn() && mainApi->version >= 7)
+        mainApi->stageFileLoad();
+}
+HOOK(onStageFileLoad)
+
+// Puts the hook on P+'s code at the stage file's load once the code handler has written P+'s branch
+// there (tried each loop top until it is, for 60 s). False while it is not hooked.
+CoreApi* installApi;  // sy_core's, kept from s1Install
+bool stageFileHooked;
+u32 stageFileTries;
+void hookStageFileLoad()
+{
+    if (stageFileHooked || stageFileTries > 3600 || !installApi)
+        return;
+    ++stageFileTries;
+    const u32 b = *(volatile u32*)STAGE_FILE_LOAD;
+    if (b >> 26 != 18 || (b & 3))
+        return;  // P+'s branch not written yet (or not P+'s: a link or absolute branch)
+    s32 off = (s32)(b & 0x03FFFFFC);
+    if (off & 0x02000000)
+        off -= 0x04000000;
+    const u32 at = STAGE_FILE_LOAD + (u32)off;
+    stageFileTries = 3601;  // one look at P+'s code: hooked or left alone for this boot
+    if (!validAddr(at, 4) || *(volatile u32*)at != PP_STAGE_FILE_FIRST) {
+        OSReport("[PPS1] stage file load: P+'s code at %08x is not the one expected (%08x): not hooked\n", at,
+                 validAddr(at, 4) ? *(volatile u32*)at : 0);
+        return;
+    }
+    installApi->syInlineHook(at, (void*)onStageFileLoad);
+    stageFileHooked = true;
+    OSReport("[PPS1] stage file load: hooked P+'s code at %08x\n", at);
+}
 
 // One logic step per loop pass (Brawl Online's GprbPacingElapsedHook at 0x800172D0 sets r20 = 1, the
 // VI fields elapsed; GprbPacingStepsHook at 0x8001730C also sets the accumulator gfApplication+0xFC
@@ -2585,6 +2633,7 @@ bool load(CoreApi* api)
 
 void s1Install(CoreApi* api)
 {
+    installApi = api;
     patchScratchAlloc();
     // PPOnline first: with it loaded, its own hooks replace PPS1's copies of them (below).
     const bool ppoOn = ppo::load(api);

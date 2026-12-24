@@ -110,7 +110,7 @@ void loadMain()
     }
     MainPrologFn prolog = (MainPrologFn)prologAt;
     const PpwMain* api = prolog(0);
-    mainStep = api && api->magic == PPW_API_MAGIC && api->version == PPW_API_VERSION ? api->step : 0;
+    mainStep = api && api->magic == PPW_API_MAGIC && api->version >= PPW_API_VERSION ? api->step : 0;
     sprintf(line, "loader: PPWNET_main.rel (%d bytes) linked at %08x, step %08x\n", n, (u32)*module, (u32)mainStep);
     note(line);
 }

@@ -447,6 +447,9 @@ static uint16_t draw_stage(BoSession *s, uint32_t game)
 	const uint32_t n = pool_filled(s, &list);
 	uint32_t i, count = 0, k;
 	int any_stage = 0;
+	for (i = 0; s->cfg.test_stage && i < n; ++i)
+		if (list[i] == s->cfg.test_stage)
+			return list[i];
 	for (i = 0; i < n; ++i)
 		count += in_pool(s, i) && list[i] != s->last_stage;
 	if (!count) {
@@ -1341,14 +1344,15 @@ void bo_session_poll(BoSession *s, uint64_t now)
 
 /* ---- the match start: ApplyMatchStart GS:11682-11797 */
 
-static void pin_substage(BoSession *s, uint32_t seed0)
+static void pin_substage(BoSession *s, uint32_t seed0, int file_load)
 {
 	int late = 0;
-	const int sub = bo_pin_substage(&s->env.mem, seed0, &late);
+	const int sub = bo_pin_substage(&s->env.mem, seed0, file_load, &late);
 	if (sub >= 0) {
 		Line l = {{0}, 0};
 		ls(&l, "bo_session: substage ");
 		lu(&l, (uint32_t)sub);
+		ls(&l, file_load ? " at the stage file's load" : "");
 		ls(&l, late ? " (P+ had picked another one)" : "");
 		emit(s, &l);
 	}
@@ -1402,7 +1406,7 @@ static int match_start(BoSession *s, uint64_t now)
 	}
 	bo_match_seeds(s->session_seed, s->match_index, seeds);
 	if (is_host(s)) {
-		pin_substage(s, seeds[0]);
+		pin_substage(s, seeds[0], 0);
 		s->has_init = bo_init_block(m, s->init_block) == 0;
 		s->init_match = s->match_index;
 	} else {
@@ -1415,7 +1419,7 @@ static int match_start(BoSession *s, uint64_t now)
 				say(s, "bo_session: joiner took the host's match init block", 0);
 			}
 		}
-		pin_substage(s, seeds[0]);
+		pin_substage(s, seeds[0], 0);
 	}
 	if (s->cfg.pin_screen)
 		bo_pin_screen(m);
@@ -2109,6 +2113,19 @@ int bo_session_loop_top(BoSession *s, uint64_t now)
 }
 
 /* OnStageCreate GS:13159-13216 */
+/* OnStageFileLoad (GS:13218-13222): right before P+'s hook at the stage file's load picks the
+ * substage, the agreed one, so both machines load the same file. P+ draws its own with randi there
+ * otherwise, from an RNG the match start has not seeded yet: the barrier's setup check then failed
+ * against a Dolphin ("init block +0x14", Metal Cavern on a Wii, 2026-12-23). */
+void bo_session_stage_file_load(BoSession *s)
+{
+	uint32_t seeds[3];
+	if (s->phase != BO_PH_CONNECTED || s->await_scene_exit || !(is_host(s) || s->have_seed))
+		return;
+	bo_match_seeds(s->session_seed, s->match_index, seeds);
+	pin_substage(s, seeds[0], 1);
+}
+
 int bo_session_stage_create(BoSession *s, uint64_t now)
 {
 	const BoMem *m = &s->env.mem;
@@ -2124,7 +2141,7 @@ int bo_session_stage_create(BoSession *s, uint64_t now)
 	bo_match_seeds(s->session_seed, s->match_index, seeds);
 	bo_write_seeds(m, seeds);
 	say(s, "bo_session: RNG seeded again at the stage's construction", 0);
-	pin_substage(s, seeds[0]);
+	pin_substage(s, seeds[0], 0);
 	return BO_RUN;
 }
 

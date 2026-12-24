@@ -140,7 +140,7 @@ server doesn't answer within 5 seconds, it stops sending for 8 seconds, or the w
 more than 90 seconds. Then the game runs the release you already have, and Peak+ tries again the
 next time you start Project+ (nothing half-downloaded is ever used). If a new release doesn't start
 properly twice in a row, the Wii goes back to the one before by itself. A start counts as failed only
-when the release never got going (Peak+'s client didn't load, about 20 seconds after the black
+when the release never got going (Peak+'s client didn't load a few seconds after the black
 screen), so turning the Wii off on the menus doesn't count against it.
 
 **Without the network** (no Internet, router off): the black screen lasts up to about 15 seconds,
@@ -168,7 +168,7 @@ the card is changed.
 
 ## Playing
 
-1. Start Project+ as usual and wait about 25 seconds after the title screen: Peak+'s client loads 20
+1. Start Project+ as usual and wait a few seconds after the title screen: Peak+'s client loads 2
    seconds after boot and starts the network then.
 2. From P+'s main menu choose **ONLINE**, then **WITH FRIENDS > DIRECT 1V1**. The header shows your
    name and connect code.

@@ -249,14 +249,16 @@ void flushJournal(const char* where)
 // ---- the session's environment
 
 #ifdef PPS3_DEBUG
-// testLatencyMs: datagrams both ways wait in one queue until due (a full queue sends at once)
+// testLatencyMs: datagrams both ways wait in one queue until due (a full queue, or a datagram over
+// 320 bytes, goes at once). Kept small: on a Wii the session's block has ~40 KB to spare, and the
+// match's datagrams are short; only the menus' setup pieces are longer.
 struct Held {
     u64 due;
     u32 ip;
     u16 port, n;
-    u8 out, d[1220];
+    u8 out, d[320];
 };
-const u32 HELD_MAX = 48;
+const u32 HELD_MAX = 64;
 Held* held;
 u32 heldHead, heldCount, heldFull;
 
@@ -264,9 +266,9 @@ void sendNow(uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n);
 
 bool hold(bool out, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 {
-    if (!held || !conf->testLatencyMs || n > sizeof(held[0].d))
+    if (!held || !conf->testLatencyMs)
         return false;
-    if (heldCount == HELD_MAX) {
+    if (heldCount == HELD_MAX || n > sizeof(held[0].d)) {
         ++heldFull;
         return false;
     }
@@ -711,6 +713,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     cfg.control_id = ppw_random();
     cfg.gekko_magic = (uint16_t)(ppw_random() % 0xFFFF + 1);
     cfg.input_delay = c->delay == DELAY_AUTO ? -1 : (int)c->delay;
+    cfg.test_stage = (uint16_t)c->testStage;
     cfg.local_pad = (uint8_t)(c->pad & 7);
     cfg.advertise_sp = 0;  // peers send us 1200-byte pieces
     // Set the screen byte to 16:9 (0xC0) at each match start, as upstream's PinScreenSetting does
@@ -793,6 +796,14 @@ void sessionStageCreate()
         waitLoop(true);
 }
 
+void sessionStageFileLoad()
+{
+    if (!S)
+        return;
+    bo_session_stage_file_load(S);
+    flushJournal("stage file load");
+}
+
 void sessionPoll()
 {
     if (!S)
@@ -815,6 +826,13 @@ void sessionMatchEnded()
     flushJournal("match end");
     noteState();
     statsLine("after the match");
+#ifdef PPS3_DEBUG
+    if (conf->testLatencyMs) {
+        sprintf(line, "test latency: %u datagrams went at once (queue full or over 320 bytes)", heldFull);
+        logLine(line);
+        heldFull = 0;
+    }
+#endif
     for (int i = 0; i < 8; ++i)
         maxGap[i] = 0;
     longHolds = 0;

@@ -179,7 +179,10 @@ bool readConfig()
         json_bool(v, &testInput);
     cfg.sc.testInput = testInput != 0;
     cfg.sc.testLatencyMs = 0;
+    cfg.sc.testStage = 0;
 #ifdef PPS3_DEBUG
+    if (json_get(obj, "testStage", &v) == 0)
+        json_u32(v, &cfg.sc.testStage);
     if (json_get(obj, "testLatencyMs", &v) == 0)
         json_u32(v, &cfg.sc.testLatencyMs);
     if (cfg.sc.testLatencyMs > 500)
@@ -945,6 +948,11 @@ void poll()
     if (phase == SESSION || phase == PPO)
         sessionPoll();
 }
+void stageFileLoad()
+{
+    if (phase == SESSION || phase == PPO)
+        sessionStageFileLoad();
+}
 void matchEnded()
 {
     if (phase == SESSION || phase == PPO)
@@ -959,9 +967,9 @@ int netState()
     return ppw_wii_net_state();
 }
 
-const PpwMain API = {PPW_API_MAGIC, PPW_API_VERSION, step, sessionMode, stageCreate, sessionPhase, sessionPads,
+const PpwMain API = {PPW_API_MAGIC, PPW_MAIN_VERSION, step, sessionMode, stageCreate, sessionPhase, sessionPads,
                      sessionMatchInfo, sessionHolds, poll, matchEnded, sessionVsSetup, sessionVsSetupDone,
-                     sessionPadLayout, netState};
+                     sessionPadLayout, netState, stageFileLoad};
 
 }  // namespace
 

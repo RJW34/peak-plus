@@ -134,6 +134,7 @@ typedef struct {
 			         timeout's; Brawl Online's default is 2. Negative: chosen at each match start
 			         from the round trip (bo_auto_delay) */
 	uint8_t local_pad;    /* the controller (0-3 GameCube, 4-7 Wii Remote) whose buttons are the hold */
+	uint16_t test_stage;  /* tests: the host's random stage for every game when it is in the pool (0: drawn) */
 	uint8_t advertise_sp; /* 1: "sp" in our state (peers then send us 548-byte pieces); 0 (the Wii):
 			         left out, peers send 1200-byte pieces (S3 step 4 on a Wii: 548-byte pieces
 			         lost ~1%, 1200-byte ones none). We send 548-byte pieces to a peer with "sp". */
@@ -384,6 +385,8 @@ void bo_session_recv(BoSession *s, uint32_t ip, uint16_t port, const uint8_t *da
 void bo_session_poll(BoSession *s, uint64_t now);
 int bo_session_loop_top(BoSession *s, uint64_t now);
 int bo_session_stage_create(BoSession *s, uint64_t now);
+/* From the hook at the stage file's load (before P+ picks a random substage): the agreed one. */
+void bo_session_stage_file_load(BoSession *s);
 void bo_session_end_match(BoSession *s, const char *reason);
 /* Stop (GS:10563-10589): leave the session (CLEANUP_CONNECTION): a leave to the peer (with the
  * error of a session that gave up), the session ENDED. */
