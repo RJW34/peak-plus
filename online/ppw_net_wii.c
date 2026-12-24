@@ -83,6 +83,7 @@ typedef struct Block {
 	uint32_t used;
 } Block;
 static uint8_t *arena; /* from the game's Network heap (setup()), as PPS1 takes its buffers */
+static uint32_t arena_used, arena_peak, arena_fails; /* bytes with block headers; refused allocations */
 static int arena_ready;
 
 static volatile int net_state; /* 0 starting / not started, 1 up, -1 failed */
@@ -125,6 +126,15 @@ static int setup(void)
 	log_buf[0] = '\0';
 	done = 1;
 	return 1;
+}
+
+/* The online arena's use: now and its peak in bytes (with block headers), its size, refused allocations. */
+void ppw_wii_arena(uint32_t out[4])
+{
+	out[0] = arena_used;
+	out[1] = arena_peak;
+	out[2] = ARENA_SIZE;
+	out[3] = arena_fails;
 }
 
 const char *ppw_wii_log(uint32_t *len)
@@ -262,8 +272,12 @@ void *ppw_malloc(size_t size)
 			b->size = need;
 		}
 		b->used = 1;
+		arena_used += b->size + (uint32_t)sizeof(Block);
+		if (arena_used > arena_peak)
+			arena_peak = arena_used;
 		return b + 1;
 	}
+	++arena_fails;
 	ppw_log("arena full");
 	return NULL;
 }
@@ -275,6 +289,7 @@ void ppw_free(void *p)
 		return;
 	end = (Block *)(arena + ARENA_SIZE);
 	((Block *)p - 1)->used = 0;
+	arena_used -= ((Block *)p - 1)->size + (uint32_t)sizeof(Block);
 	/* merge every run of free blocks */
 	for (b = (Block *)arena; b < end; b = (Block *)((uint8_t *)(b + 1) + b->size)) {
 		if (b->used)

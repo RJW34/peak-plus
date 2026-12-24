@@ -48,6 +48,7 @@ void OSReport(const char* fmt, ...);
 uint32_t OSGetTick(void);
 void VIWaitForRetrace(void);
 const char* ppw_wii_log(u32* len);
+void ppw_wii_arena(u32 out[4]);
 extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 }
 #include "ppw_api.h"
@@ -700,7 +701,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
                   "(largest free block %u before, %u after)",
             (u32)sizeof(BoSession), SCRATCH_WORDS * 4, LOG_SIZE, JOURNAL_MAX * (u32)sizeof(JEntry), need, (u32)block, freeBefore,
             HEAP_MAX_FREE(HEAP_NETWORK));
-    logLine(line);
+    crumb(line);
 
     BoSessionConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -829,6 +830,14 @@ void sessionMatchEnded()
     flushJournal("match end");
     noteState();
     statsLine("after the match");
+    {
+        u32 a[4];
+        ppw_wii_arena(a);
+        sprintf(line, "memory after the match: online arena %u of %u bytes in use, peak %u, %u refused; Network heap "
+                      "largest free block %u",
+                a[0], a[2], a[1], a[3], HEAP_MAX_FREE(HEAP_NETWORK));
+        crumb(line);
+    }
 #ifdef PPS3_DEBUG
     if (conf->testLatencyMs) {
         sprintf(line, "test latency: %u datagrams went at once (queue full or over 320 bytes)", heldFull);
