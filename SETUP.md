@@ -323,7 +323,7 @@ makes the two players' games disagree):
 
 1. Go to **[the latest Peak+ release](https://github.com/RJW34/peak-plus/releases/latest)**
    (newer releases may show up there; take the newest).
-2. Under **Assets**, click the zip named like **`peak-plus-v0.4.0.zip`** (not the one ending in
+2. Under **Assets**, click the zip named like **`peak-plus-v0.5.0.zip`** (not the one ending in
    `-source.zip`) to download it.
 3. Right-click the zip and choose **Extract All**. You'll get a folder with an `SD` folder,
    `Install account.bat` and a few other files inside.
