@@ -42,6 +42,12 @@ difference with rollback, as it does against any PC. On a close connection the W
 added input delay, the same as offline; on a far one (over about 120 ms) it adds a frame or more.
 Set `"lead": false` in `ppw_net.json` to go back to the Wii waiting with a fixed input delay.
 
+`"lowLatency": 3` in `ppw_net.json` is a test setting for online matches. The Wii reads the
+controller right before each frame takes its input, and shows each picture one screen refresh
+sooner, which takes up to about 33 ms (two frames) off the time from a button press to the screen.
+It is off unless set (1 is the controller part alone, 2 the picture part alone). If the Wii falls
+behind with it, the picture part turns itself off for the rest of the match.
+
 <!-- release:start -->
 ## Installing Peak+
 

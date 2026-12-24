@@ -48,6 +48,7 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "session.h"
 #include "lobby.h"
 #include "ppo_backend.h"
+#include "lowlat.h"
 #include "chat_load.h"
 
 namespace {
@@ -185,6 +186,10 @@ bool readConfig()
         if (json_get(obj, "lead", &v) == 0)
             json_bool(v, &lead);
         cfg.sc.noLead = lead == 0;
+    }
+    {
+        u32 n = 0;
+        llConfig(json_get(obj, "lowLatency", &v) == 0 && json_u32(v, &n) == 0 && n <= 3 ? n : 0);
     }
     cfg.sc.testLocalDelay = -1;
     cfg.sc.testLead = -128;
@@ -1007,7 +1012,10 @@ void hookStageFileLoad()
 //   - the main loop's render call (0x80017404);
 //   - the frame buffer's draw-sync callback (0x80023DD4, r3 the token: 0xFFE0 at the end of a frame's
 //     draws, 0xF000 once the next frame's render start has copied the picture to the XFB);
-//   - the frame buffer's VI post-retrace callback (0x80023CA8), which shows a copied picture.
+//   - the frame buffer's VI callback (0x80023CA8, before the retrace's register flush), which shows a
+//     copied picture: the slot after the one shown, when its copy is done (state 2).
+// Which pass's picture each slot holds: set at 0xF000 (the render start's copy), or with low latency's
+// early copies at the loop top (lowlat.h). The sample's age is taken where the session takes our input.
 // The loop top is step() itself. Fixed-size counters only; the results go to the card after the match
 // (/Project+/ppw_timing_<n>.txt, n the match's number since boot) and to OSReport.
 typedef int (*IrqOffFn)();
@@ -1028,29 +1036,34 @@ struct Hist {
     unsigned short b[PB];
     u32 n, sum, min, max;  // us
 };
-enum { H_AGE, H_PADPH, H_TOPPH, H_HOLD, H_WORK, H_GPU, H_READY, H_LOST, H_E2E, H_COUNT };
+enum { H_AGE, H_PADPH, H_TOPPH, H_HOLD, H_WORK, H_GPU, H_READY, H_LOST, H_E2E, H_COPY, H_IDLE, H_COUNT };
 const char* const HNAMES[H_COUNT] = {
-    "age    pad copy -> loop top (the sample the frame plays)",
+    "age    pad copy -> the frame takes our input (the sample the frame plays)",
     "padph  retrace -> pad copy",
     "topph  retrace -> loop top",
     "hold   loop top -> loop top done (the session's wait)",
     "work   loop top done -> render call",
-    "gpu    render call -> GPU done with the frame (FFE0)",
-    "ready  GPU done -> next retrace",
-    "lost   that retrace -> retrace that shows it (the copy's wait)",
+    "gpu    render call -> GPU done with the frame (FFE0; includes the render start's wait for a slot)",
+    "ready  GPU done -> next retrace (the GPU's margin)",
+    "lost   frame end (the next loop top) -> retrace that shows it",
     "e2e    pad copy -> retrace that shows it",
+    "copy   render start's copy issued -> done (F000: the XFB copy and the GPU work queued before it)",
+    "idle   render start's wait for a free slot (the frame buffer's own count)",
 };
 Hist hist[H_COUNT];
-const u32 HWIDTH[H_COUNT] = {1, 1, 1, 1, 1, 1, 1, 1, 4};  // ms a bucket
+const u32 HWIDTH[H_COUNT] = {1, 1, 1, 1, 1, 1, 1, 1, 4, 1, 1};  // ms a bucket
 
 struct Pass {
     u32 id, pad, top, rend, done, ready;  // ticks
+    u32 vi;                               // retraces seen before its loop top
 };
 Pass ring[8];
 u32 renderIds[8];  // the pass of each render, by render count
 volatile u32 prArmed, prLastPad, prLastVi;
-volatile u32 prRenders, prFfe0, prF000, prPicture;
+volatile u32 prRenders, prFfe0, prF000;
+volatile u32 prSlotPass[4];  // the pass whose picture each XFB slot holds
 u32 prPass, prRun, prMatch, prPadPasses, prVis, prOtherTok, prNoRegs, prShows, prShowMiss, prReplaced, prLateGpu;
+u32 prLastWs, prLastRetrace, prSpan2, prTaken, prOnTime, prLater;
 int prDelay = -1, prLead;
 u32 prAt[4], prSyrBefore, prSyrAfter;
 bool prTried;
@@ -1132,17 +1145,30 @@ void prOnSync(unsigned* regs)
         if (prF000 >= prRenders)
             return;
         const u32 n = prF000++;
-        if (n) {
-            if (prPicture)
-                ++prReplaced;  // two copies in one field: the older picture is never shown
-            prPicture = renderIds[(n - 1) & 7];
+        const unsigned char* fb = llFrameBuffer();
+        if (fb)
+            prAdd(H_COPY, t - *(const u32*)(fb + 0x44));
+        // stock: the copy went to the slot sync just queued (+6); with early copies it was only the clear
+        if (n && fb && !(llMode() & 2) && fb[6] < 4) {
+            if (prSlotPass[fb[6]])
+                ++prReplaced;  // copied over before it was shown
+            prSlotPass[fb[6]] = renderIds[(n - 1) & 7];
         }
     } else {
         ++prOtherTok;
     }
 }
 
-// Interrupt context (the VI retrace). The callback shows the picture copied since the last retrace.
+void prOnCopy(unsigned slot)
+{
+    if (prArmed && slot < 4) {
+        if (prSlotPass[slot])
+            ++prReplaced;
+        prSlotPass[slot] = prPass;  // the loop top's copy: the pass that just ended
+    }
+}
+
+// Interrupt context (the VI retrace), before the callback's own work: the slot it is about to show.
 void prOnRetrace(unsigned*)
 {
     const u32 t = OSGetTick();
@@ -1155,18 +1181,31 @@ void prOnRetrace(unsigned*)
                 prAdd(H_READY, t - r.done);
             }
         }
-        if (prPicture) {
-            Pass* r = prFind(prPicture);
-            if (r) {
-                ++prShows;
-                if (r->ready)
-                    prAdd(H_LOST, t - r->ready);
-                if (r->pad)
-                    prAdd(H_E2E, t - r->pad);
-            } else {
-                ++prShowMiss;
+        const unsigned char* fb = llFrameBuffer();
+        const u32 n = fb ? fb[4] : 0;
+        if (n >= 2 && n <= 4) {
+            const u32 next = fb[5] == 0xF0 ? 0 : (fb[5] + 1u) % n;
+            const u32 state = *(const u32*)(fb + 0xC + 8 * next);
+            const u32 id = prSlotPass[next];
+            if (state == 2 && id) {
+                prSlotPass[next] = 0;
+                Pass* r = prFind(id);
+                const Pass* end = prFind(id + 1);
+                if (r) {
+                    ++prShows;
+                    if (end) {
+                        prAdd(H_LOST, t - end->top);
+                        if (prVis == end->vi + 1)
+                            ++prOnTime;  // the first retrace after the frame ended
+                        else
+                            ++prLater;
+                    }
+                    if (r->pad)
+                        prAdd(H_E2E, t - r->pad);
+                } else {
+                    ++prShowMiss;
+                }
             }
-            prPicture = 0;
         }
     }
     prLastVi = t;
@@ -1212,6 +1251,7 @@ void prInstall()
     }
     static const u32 PAD[2] = {0x8002BA88, 0x8002BA8C}, REND[2] = {0x80017404, 0x80017400},
                      SYNC[1] = {0x80023DD4}, VI[1] = {0x80023CA8};
+    llCopyHook = prOnCopy;
     prSyrBefore = PR_HEAP_FREE(PR_HEAP_SYRINGE);
     prAt[0] = prHook(PAD, 2, prOnPad);
     prAt[1] = prHook(REND, 2, prOnRender);
@@ -1246,9 +1286,16 @@ void prWrite()
     prLine(f, line);
     sprintf(line, "counts: loop passes %u, pad thread passes %u, retraces %u, renders %u, GPU done (FFE0) %u, copies "
                   "(F000) %u, other tokens %u, tokens unread %u, pictures shown %u, shown but unmatched %u, copied but "
-                  "never shown %u, renders that found the last frame's draws unfinished %u",
+                  "never shown %u, renders that found the last frame's draws unfinished %u, passes over two retraces %u",
             prPass, prPadPasses, prVis, prRenders, prFfe0, prF000, prOtherTok, prNoRegs, prShows, prShowMiss,
-            prReplaced, prLateGpu);
+            prReplaced, prLateGpu, prSpan2);
+    prLine(f, line);
+    sprintf(line, "pictures shown at the first retrace after their frame ended %u, later %u (GPU done, gpu and ready "
+                  "pair each FFE0 with a render by count: when FFE0 is under renders they drift)",
+            prOnTime, prLater);
+    prLine(f, line);
+    sprintf(line, "low latency in use at the end: %u (0 off, 1 controller at the loop top, 2 early picture, 3 both)",
+            llMode());
     prLine(f, line);
     prLine(f, "histograms: name, samples, average / min / max ms, then count per bucket, by its first ms (\"5:12\" = 12 "
               "samples from 5 to 6 ms; e2e's buckets are 4 ms; the last, \"34+\" or \"136+\", everything above)");
@@ -1292,7 +1339,10 @@ void prTop()
         memset(hist, 0, sizeof(hist));
         memset(ring, 0, sizeof(ring));
         prPass = prRun = prPadPasses = prVis = prOtherTok = prNoRegs = prShows = prShowMiss = prReplaced = prLateGpu = 0;
-        prRenders = prFfe0 = prF000 = prPicture = 0;
+        prRenders = prFfe0 = prF000 = 0;
+        prLastWs = prLastRetrace = prSpan2 = prOnTime = prLater = 0;
+        for (u32 i = 0; i < 4; ++i)
+            prSlotPass[i] = 0;
         prDelay = -1;
         prLead = 0;
         ++prMatch;
@@ -1309,11 +1359,24 @@ void prTop()
     r.pad = prLastPad;
     r.top = t;
     r.rend = r.done = r.ready = 0;
+    r.vi = prVis;
     r.id = id;
-    if (prLastPad)
-        prAdd(H_AGE, t - prLastPad);
+    prTaken = 0;
     if (prLastVi)
         prAdd(H_TOPPH, t - prLastVi);
+    const u32 rc = llRetraces();
+    if (prLastRetrace && rc - prLastRetrace >= 2)
+        ++prSpan2;
+    prLastRetrace = rc;
+    const unsigned char* fb = llFrameBuffer();
+    if (fb) {
+        const u32 ws = *(const u32*)(fb + 0x5C);
+        if (ws != prLastWs) {
+            if (prLastWs)
+                prAdd(H_IDLE, *(const u32*)(fb + 0x6C));
+            prLastWs = ws;
+        }
+    }
     const BoSession* s = sessionHandle();
     if (s && s->phase == BO_PH_RUNNING) {
         prDelay = s->run.delay;
@@ -1327,19 +1390,41 @@ void prTopDone()
     if (!prArmed)
         return;
     prRun = OSGetTick();
-    prAdd(H_HOLD, prRun - ring[prPass & 7].top);
+    Pass& r = ring[prPass & 7];
+    prAdd(H_HOLD, prRun - r.top);
+    if (!prTaken && r.pad)
+        prAdd(H_AGE, r.top - r.pad);  // no session input this pass (offline): the loop top's sample
 }
+}  // namespace
 
-void probedStep()
+// The session takes our input (giveLocalInput): the sample this frame plays.
+void probeTake()
 {
+    if (!prArmed || prTaken)
+        return;
+    const u32 t = OSGetTick();
+    Pass& r = ring[prPass & 7];
+    r.pad = prLastPad;
+    prTaken = 1;
+    if (prLastPad)
+        prAdd(H_AGE, t - prLastPad);
+}
+namespace {
+
+#endif
+// Each pass of the main loop: low latency on while the session's match runs (lowlat.h), then step().
+void mainStep()
+{
+    const BoSession* s = phase == SESSION || phase == PPO ? sessionHandle() : 0;
+    llLoopTop(s && s->phase == BO_PH_RUNNING);
+#ifdef PPS3_DEBUG
     prTop();
     step();
     prTopDone();
-}
-#define MAIN_STEP probedStep
 #else
-#define MAIN_STEP step
+    step();
 #endif
+}
 void matchEnded()
 {
     if (phase == SESSION || phase == PPO)
@@ -1354,7 +1439,7 @@ int netState()
     return ppw_wii_net_state();
 }
 
-const PpwMain API = {PPW_API_MAGIC, PPW_API_VERSION, MAIN_STEP, sessionMode, stageCreate, sessionPhase, sessionPads,
+const PpwMain API = {PPW_API_MAGIC, PPW_API_VERSION, mainStep, sessionMode, stageCreate, sessionPhase, sessionPads,
                      sessionMatchInfo, sessionHolds, poll, matchEnded, sessionVsSetup, sessionVsSetupDone,
                      sessionPadLayout, netState};
 

@@ -54,7 +54,11 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "ppw_api.h"
 #include "session.h"
 #include "lobby.h"
+#include "lowlat.h"
 
+#ifdef PPS3_DEBUG
+void probeTake();  // netprobe.cpp's timing probe
+#endif
 namespace {
 
 typedef void* (*AllocFn)(int heap, u32 size);
@@ -467,8 +471,12 @@ void giveLocalInput()
         return;
     u8 pad[BO_PAD_SIZE];
     // our controller: the one that locked in (the glue's lockIn, PPOnline's LOCAL lock-in), else the config's
-    if (host->localPad(conf->testInput ? -1 : (int)S->cfg.local_pad, S->local_slot, pad))
+    if (host->localPad(conf->testInput ? -1 : (int)S->cfg.local_pad, S->local_slot, pad)) {
+#ifdef PPS3_DEBUG
+        probeTake();
+#endif
         bo_session_set_local_input(S, pad);
+    }
 }
 
 // The game held at the loop top (or in the stage constructor) until the session says BO_RUN. In the
@@ -487,7 +495,10 @@ void waitLoop(bool stage)
                 phaseName(startPhase), gameFrame());
         crumb(line);
     }
+    if (running)
+        llNoteWait();
     for (;;) {
+        llWaitTick();
         const u32 tk = OSGetTick();
         // running: the peer's input is what we wait for, so poll every 0.5 ms
         do
@@ -776,6 +787,7 @@ void sessionLoopTop()
     now = nowUs();
     if (conf->lobby)
         lobbyStep();
+    llPadPass();
     giveLocalInput();
     const int r = bo_session_loop_top(S, now);
     flushJournal("loop top");
@@ -838,6 +850,8 @@ void sessionMatchEnded()
                 a[0], a[2], a[1], a[3], HEAP_MAX_FREE(HEAP_NETWORK));
         crumb(line);
     }
+    if (llMatchLine(line))
+        crumb(line);
 #ifdef PPS3_DEBUG
     if (conf->testLatencyMs) {
         sprintf(line, "test latency: %u datagrams went at once (queue full or over 320 bytes)", heldFull);

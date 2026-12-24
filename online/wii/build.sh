@@ -70,6 +70,7 @@ done
 CXX="-x c++ -fno-rtti -fno-c++-static-destructors -fno-use-cxa-atexit"
 "$LLVM/clang" $CXX $GCS $FLAGS netprobe.cpp -o "$OUT/netprobe.o"
 "$LLVM/clang" $CXX $GCS $FLAGS session.cpp -o "$OUT/session.o"
+"$LLVM/clang" $CXX $GCS $FLAGS lowlat.cpp -o "$OUT/lowlat.o"
 "$LLVM/clang" $CXX $GCS $FLAGS lobby.cpp -o "$OUT/lobby.o"
 "$LLVM/clang" $CXX $GCS $FLAGS ppo_backend.cpp -o "$OUT/ppo_backend.o"
 "$LLVM/clang" $CXX $GCS $FLAGS chat_load.cpp -o "$OUT/chat_load.o"
@@ -100,7 +101,7 @@ gc_discard()
 }
 
 # PPWNET_main.rel: the network code, linked into the Network heap by the loader (Project+/pf/ppwnet/).
-MOBJS="$OBJS $OUT/netprobe.o $OUT/session.o $OUT/lobby.o $OUT/ppo_backend.o $OUT/chat_load.o"
+MOBJS="$OBJS $OUT/netprobe.o $OUT/session.o $OUT/lowlat.o $OUT/lobby.o $OUT/ppo_backend.o $OUT/chat_load.o"
 gc_discard PPWNET_main $MOBJS
 "$LLVM/ld.lld" $MOBJS -T "$OUT/PPWNET_main_discard.ld" -T "$GC/test.ld" --unresolved-symbols=ignore-all -e _prolog -r \
   -Map "$OUT/PPWNET_main.map" -o "$OUT/PPWNET_main.elf"
