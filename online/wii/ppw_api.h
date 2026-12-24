@@ -31,10 +31,11 @@
 // accepts a main table of its own version or newer, and the main module reads PpwHost::version before
 // using a field added after 6. A release whose main module needs a newer PPS1 says so in its manifest
 // ("pps1", PPW_PPS1_NEEDED below): an older PPS1 does not load it, and the Wii asks for a manual install.
-#define PPW_API_VERSION 6u
-// The main module's own table (PpwMain::version): 7 adds stageFileLoad. PPS1 still needs only 6,
-// and calls what a newer table adds only when the module has it.
-#define PPW_MAIN_VERSION 7u
+#define PPW_API_VERSION 7u
+// The oldest main module table PPS1 runs (6: no new entry points were added since).
+#define PPW_MAIN_MIN 6u
+// PpwHost::hookAt's limit: hooks the main module may have at once.
+#define PPW_HOOKS_MAX 8
 // The oldest PPS1 (its PpwHost::version) this main module runs with: the manifest's "pps1"
 // (tools/sign_manifest.py reads it here). 6: an older PPS1 would not run the updater at boot.
 #define PPW_PPS1_NEEDED 6u
@@ -75,6 +76,17 @@ struct PpwHost {
     // PPW_UPD_MANUAL the release's version in `version` (at most 23 characters and a NUL): the main
     // module's lines for PPOnline's CSS when mm refuses this build (ppo_serve.c fail_refused).
     int (*update)(char version[24]);
+    // (version 7) Hooks, so that a release changes what it hooks without a new PPS1.rel. hookAt: from
+    // now on, right before the instruction at `addr` runs, fn(regs) is called, regs pointing at that
+    // moment's r3..r31 (regs[0] is r3), which fn may change (0 when the stub is not the one expected:
+    // nothing to read). The instruction then runs as it would have. One hook an address: a second
+    // hookAt there only changes fn. 1: hooked, 0: refused (a relative branch there, an address not in
+    // MEM1/MEM2, or PPW_HOOKS_MAX in use). fn runs on whatever thread runs the code: keep it short.
+    int (*hookAt)(unsigned addr, void (*fn)(unsigned* regs));
+    // replaceFunc: calls to the function at `addr` go to fn; *orig (if not 0) gets a callable original.
+    int (*replaceFunc)(unsigned addr, void* fn, void** orig);
+    // writeCode: the instruction word at `addr`, with the caches made to see it. 1: written.
+    int (*writeCode)(unsigned addr, unsigned word);
 };
 
 // The main module's entry points. Every function is called on the game's main thread.
@@ -118,9 +130,6 @@ struct PpwMain {
     // started yet), -1 it will not come up (no account in ppw_net.json, or its start failed). PPS1's
     // boot confirmation waits for it (s1.cpp confirmStep).
     int (*netState)();
-    // (version 7, session mode) Right before P+'s hook at the stage file's load picks the stage's
-    // substage: the session's agreed one, where P+ would pick at random.
-    void (*stageFileLoad)();
 };
 
 // The updater's entry points (PPWUPD.rel, online/wii/update.cpp). Its _prolog(const PpwHost*) returns this table, or 0 when the host is older than 6. It

@@ -165,12 +165,6 @@ const u32 SCENE_START_OFF = 0x16218;     // sora_scene: scMelee::start (Brawlbac
 const u32 SCENE_EXIT_OFF = 0x1BBE8;      // sora_scene: scMelee::exit (Brawlback's ExitSceneMelee)
 const int MODULE_SORA_SCENE = 1;
 const u32 CSS_LOADER_OFF = 0xD260;       // sora_scene: scSelctCharacter::process's `lwz r3,0x414(r3)` (hookCssUnstarted)
-// sora_melee's stage file load (Brawl Online's OnStageFileLoad at 0x80949C20). P+'s StageFiles.asm
-// branches from that instruction to its code, which picks the substage (randi where it picks at
-// random), and the code handler writes that branch again every frame, so the hook goes on P+'s
-// code's first instruction instead (its `lhz r0,0x1A(r3)`, checked).
-const u32 STAGE_FILE_LOAD = 0x80949C20;
-const u32 PP_STAGE_FILE_FIRST = 0xA003001A;
 const u32 STAGE_CTOR_OFF = 0x238BDC;     // sora_melee: __ct__7stMelee (0x809435F0, Brawl Online's GprbStageCreateHook)
 // sora_scene: sqVsMelee's match setup, fn(seq, stageKind) at 0x806DCE94 (Brawl Online's VS_SETUP,
 // online_match.cpp:183; its comment's "text+0x218E40" is a slip: 0x806F882C = text+0x3D2D8 there
@@ -1152,7 +1146,6 @@ bool inMeleeScene()
 
 void loadMain();
 void confirmStep();
-void hookStageFileLoad();
 
 // /Project+/<name> holds `text` (replaced).
 void writeSdText(const char* name, const char* text)
@@ -1199,7 +1192,6 @@ void onLoopTopBody()
         u32 homeMenu = rd32(HOME_MENU);
         if (validAddr(homeMenu, 4))
             HOME_MENU_SET_BAN((void*)homeMenu, 1, 6);
-        hookStageFileLoad();
         mainApi->step();
         // One entered CSS panel may start while the session is in its menus (hookCssEntries).
         pps1_cssOneEntry = sessionOn() && mainApi->phase() == PPW_PH_CONNECTED;
@@ -1423,41 +1415,77 @@ HOOK(onLoopTop)
 HOOK(onPadThread)
 HOOK(onStageCreate)
 
-// Right before P+ picks the stage's substage at the stage file's load: the session's agreed one
-// (main module version 7).
-void onStageFileLoadBody()
-{
-    if (sessionOn() && mainApi->version >= 7)
-        mainApi->stageFileLoad();
-}
-HOOK(onStageFileLoad)
-
-// Puts the hook on P+'s code at the stage file's load once the code handler has written P+'s branch
-// there (tried each loop top until it is, for 60 s). False while it is not hooked.
 CoreApi* installApi;  // sy_core's, kept from s1Install
-bool stageFileHooked;
-u32 stageFileTries;
-void hookStageFileLoad()
+
+// ppw_api.h PpwHost::hookAt: PPW_HOOKS_MAX inline hooks the main module fills, each calling its fn
+// with the r3..r31 the stub saved (sy_core 0.6.0's stub: stwu r1,-0x90(r1) ... stmw r3,0xC(r1), bl;
+// see pacing below), and saving what the stub does not (as HOOK does).
+typedef void (*ModHookFn)(unsigned* regs);
+ModHookFn modHookFn[PPW_HOOKS_MAX];
+u32 modHookAt[PPW_HOOKS_MAX];
+// One body for every slot. The stub saved neither CR, CTR, XER nor the FPRs: nothing between the
+// stub's bl and here touches them (a call and a frame do not). ret is the slot's return address (in
+// the stub), stubSp the stub's r1.
+__attribute__((noinline)) void modHook(u32 i, u32* ret, u32* stubSp)
 {
-    if (stageFileHooked || stageFileTries > 3600 || !installApi)
-        return;
-    ++stageFileTries;
-    const u32 b = *(volatile u32*)STAGE_FILE_LOAD;
-    if (b >> 26 != 18 || (b & 3))
-        return;  // P+'s branch not written yet (or not P+'s: a link or absolute branch)
-    s32 off = (s32)(b & 0x03FFFFFC);
-    if (off & 0x02000000)
-        off -= 0x04000000;
-    const u32 at = STAGE_FILE_LOAD + (u32)off;
-    stageFileTries = 3601;  // one look at P+'s code: hooked or left alone for this boot
-    if (!validAddr(at, 4) || *(volatile u32*)at != PP_STAGE_FILE_FIRST) {
-        OSReport("[PPS1] stage file load: P+'s code at %08x is not the one expected (%08x): not hooked\n", at,
-                 validAddr(at, 4) ? *(volatile u32*)at : 0);
-        return;
+    u32 cr, ctr, xer;
+    double fprs[14];
+    asm volatile("mfcr %0; mfctr %1; mfxer %2" : "=r"(cr), "=r"(ctr), "=r"(xer)::"memory");
+    fixStub(ret);
+    saveFprs(fprs);
+    unsigned* regs = ret[-6] == 0x9421FF70 && ret[-4] == 0xBC61000C ? (unsigned*)(stubSp + 0xC / 4) : 0;
+    if (modHookFn[i])
+        modHookFn[i](regs);
+    restoreFprs(fprs);
+    asm volatile("mtcrf 0xff, %0; mtctr %1; mtxer %2" ::"r"(cr), "r"(ctr), "r"(xer) : "memory");
+}
+// A slot: its own frame (the asm after the call keeps it from being a tail call), whose back chain is
+// the stub's r1.
+#define MOD_HOOK(n)                                                                                    \
+    __attribute__((noinline)) void modHook##n()                                                        \
+    {                                                                                                  \
+        modHook(n, (u32*)__builtin_return_address(0), *(u32**)__builtin_frame_address(0));             \
+        asm volatile("" ::: "memory");                                                                 \
     }
-    installApi->syInlineHook(at, (void*)onStageFileLoad);
-    stageFileHooked = true;
-    OSReport("[PPS1] stage file load: hooked P+'s code at %08x\n", at);
+MOD_HOOK(0) MOD_HOOK(1) MOD_HOOK(2) MOD_HOOK(3) MOD_HOOK(4) MOD_HOOK(5) MOD_HOOK(6) MOD_HOOK(7)
+void (*const MOD_HOOKS[PPW_HOOKS_MAX])() = {modHook0, modHook1, modHook2, modHook3,
+                                            modHook4, modHook5, modHook6, modHook7};
+bool hookable(u32 addr);
+int hookAtFn(unsigned addr, void (*fn)(unsigned* regs))
+{
+    u32 i, free = PPW_HOOKS_MAX;
+    for (i = 0; i < PPW_HOOKS_MAX; i++) {
+        if (modHookAt[i] == addr) {
+            modHookFn[i] = fn;
+            return 1;
+        }
+        if (!modHookAt[i] && free == PPW_HOOKS_MAX)
+            free = i;
+    }
+    if (!installApi || !fn || free == PPW_HOOKS_MAX || !validAddr(addr, 4) || !hookable(addr))
+        return 0;
+    modHookFn[free] = fn;
+    modHookAt[free] = addr;
+    installApi->syInlineHook(addr, (const void*)MOD_HOOKS[free]);
+    OSReport("[PPS1] the main module hooked %08x (%u in use)\n", addr, free + 1);
+    return 1;
+}
+int replaceFuncFn(unsigned addr, void* fn, void** orig)
+{
+    if (!installApi || !fn || !validAddr(addr, 4))
+        return 0;
+    installApi->syReplaceFunc(addr, fn, orig);
+    OSReport("[PPS1] the main module replaced the function at %08x\n", addr);
+    return 1;
+}
+int writeCodeFn(unsigned addr, unsigned word)
+{
+    if ((addr & 3) || !validAddr(addr, 4))
+        return 0;
+    *(volatile u32*)addr = word;
+    ((void (*)(void*, u32))0x801D76E8)((void*)addr, 4);  // DCFlushRange
+    ICInvalidateRange((void*)addr, 4);
+    return 1;
 }
 
 // One logic step per loop pass (Brawl Online's GprbPacingElapsedHook at 0x800172D0 sets r20 = 1, the
@@ -1526,7 +1554,8 @@ int hostUpdate(char version[24])
     copy(version, updVersion, sizeof(updVersion));
     return updKind;
 }
-const PpwHost HOST = {PPW_API_MAGIC, PPW_API_VERSION, ioStep, paceOnceFn, localPadFn, hostUpdate};
+const PpwHost HOST = {PPW_API_MAGIC, PPW_API_VERSION, ioStep, paceOnceFn, localPadFn, hostUpdate, hookAtFn,
+                      replaceFuncFn, writeCodeFn};
 
 void loaderNote(const char* text)
 {
@@ -1794,7 +1823,7 @@ void loadMain()
     MainPrologFn prolog = (MainPrologFn)prologAt;
     const PpwMain* api = prolog(&HOST);
     // A newer main module than this PPS1 is fine: the table only grows (ppw_api.h).
-    if (!api || api->magic != PPW_API_MAGIC || api->version < PPW_API_VERSION) {
+    if (!api || api->magic != PPW_API_MAGIC || api->version < PPW_MAIN_MIN) {
         sprintf(line, "PPS1 loader: %sPPWNET_main.rel (%d bytes) is not the version this plugin calls (table %08x): "
                       "record mode only. Install the PPS1.rel and PPWNET_main.rel of one build.", ppo::dir, n, (u32)api);
         loaderNote(line);

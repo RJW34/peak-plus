@@ -25,6 +25,9 @@ struct SessionConfig {
     unsigned delay;      // "delay": our input delay in frames, 0-9; absent (DELAY_AUTO): from each
                          // match's round trip, 2 or more (bo_auto_delay)
     bool testInput;      // "testInput": our player plays PPS1's generated input, not the controller
+    unsigned noLead;         // "lead": false (the Wii waits for the other player's inputs itself)
+    int testLocalDelay;      // "testLocalDelay" (PPS3_DEBUG builds only): -1 off
+    int testLead;            // "testLead" (+ "testLeadNeg"), -128 when not given
     unsigned testStage;      // "testStage" (PPS3_DEBUG builds only): the host's random stage, when in the pool
     unsigned testLatencyMs;  // "testLatencyMs" (PPS3_DEBUG builds only): each datagram held this long
                              // each way, as a distant opponent's would be

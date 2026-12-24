@@ -482,6 +482,27 @@ void AutoDelay()
               bo_auto_delay(5000000));
 }
 
+void AutoLead()
+{
+  auto at = [](int32_t rtt, int want_delay, int want_lead) {
+    int d = -9, l = -9;
+    bo_auto_lead(rtt, &d, &l);
+    CHECKF(d == want_delay && l == want_lead, "rtt %d: delay %d lead %d", rtt, d, l);
+  };
+  at(-1, 0, 2);
+  at(0, 0, 2);
+  at(20000, 0, 2);
+  at(45000, 0, 2);
+  at(60000, 0, 3);
+  at(116000, 0, 6);
+  at(130000, 1, 6);
+  at(200000, 5, 6);
+  at(5000000, 9, 6);
+  int d, l;
+  bo_auto_lead(130000, &d, &l);
+  std::printf("   auto lead: LAN -> delay 0 lead 2, 130 ms -> delay %d lead %d\n", d, l);
+}
+
 // Our give-up (the Wii's hold for a setup that never comes): we end in Error and report the
 // disconnect, and the peer hears why at once.
 void WeGiveUpInMenus()
@@ -1357,6 +1378,7 @@ void test_bo_session()
   PeerGaveUpInMenus();
   WeGiveUpInMenus();
   AutoDelay();
+  AutoLead();
   WeStopInMenus();
   StartBarrierTimeout();
   LeftSceneInCountdown();

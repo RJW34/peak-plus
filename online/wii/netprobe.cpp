@@ -3,7 +3,7 @@
 //
 // PPWNET main: the online client on a real Wii. Not a plugin itself: the plugin (PPS1.rel,
 // s1/source/s1.cpp, which also carries PPS1's hooks; or the old standalone loader.cpp) links this
-// into the game's Network heap 20 s after boot, calls _prolog(host) once and from then on uses the
+// into the game's Network heap 2 s after boot, calls _prolog(host) once and from then on uses the
 // table it returns (ppw_api.h): step() each pass of the main loop, and the session entry points
 // from PPS1's hooks. It:
 //   1. reads /Project+/ppw_net.json,
@@ -180,7 +180,25 @@ bool readConfig()
     cfg.sc.testInput = testInput != 0;
     cfg.sc.testLatencyMs = 0;
     cfg.sc.testStage = 0;
+    {
+        int lead = 1;
+        if (json_get(obj, "lead", &v) == 0)
+            json_bool(v, &lead);
+        cfg.sc.noLead = lead == 0;
+    }
+    cfg.sc.testLocalDelay = -1;
+    cfg.sc.testLead = -128;
 #ifdef PPS3_DEBUG
+    {
+        u32 n = 0;
+        int neg = 0;
+        if (json_get(obj, "testLocalDelay", &v) == 0 && json_u32(v, &n) == 0 && n <= 9)
+            cfg.sc.testLocalDelay = (int)n;
+        if (json_get(obj, "testLeadNeg", &v) == 0)
+            json_bool(v, &neg);
+        if (json_get(obj, "testLead", &v) == 0 && json_u32(v, &n) == 0 && n <= 20)
+            cfg.sc.testLead = neg ? -(int)n : (int)n;
+    }
     if (json_get(obj, "testStage", &v) == 0)
         json_u32(v, &cfg.sc.testStage);
     if (json_get(obj, "testLatencyMs", &v) == 0)
@@ -753,9 +771,12 @@ void begin()
     enter(NET_STARTING, "waiting for the network (DHCP can take a while)");
 }
 
+void hookStageFileLoad();
+
 void step()
 {
     char line[256];
+    hookStageFileLoad();
     ppoStep();  // PPOnline's mailbox (nothing unless ppoStart ran)
     switch (phase) {
     case NO_CONFIG:
@@ -948,10 +969,35 @@ void poll()
     if (phase == SESSION || phase == PPO)
         sessionPoll();
 }
-void stageFileLoad()
+// Right before P+ picks the stage's substage at the stage file's load (sora_melee 0x80949C20, as
+// Brawl Online's OnStageFileLoad): the session's agreed one, where P+ would pick at random. P+'s
+// StageFiles.asm branches from that instruction to its code, and the code handler writes that branch
+// again every frame, so the hook goes on P+'s code's first instruction instead (`lhz r0,0x1A(r3)`,
+// checked). With PPS1's hooks (PpwHost version 7); tried each step until P+'s branch is there.
+const u32 STAGE_FILE_LOAD = 0x80949C20;
+const u32 PP_STAGE_FILE_FIRST = 0xA003001A;
+void onStageFileLoad(unsigned*)
 {
     if (phase == SESSION || phase == PPO)
         sessionStageFileLoad();
+}
+u32 stageFileTries;
+void hookStageFileLoad()
+{
+    if (stageFileTries > 3600 || !plugHost || plugHost->version < 7)
+        return;
+    ++stageFileTries;
+    const u32 b = *(volatile u32*)STAGE_FILE_LOAD;
+    if (b >> 26 != 18 || (b & 3))
+        return;  // P+'s branch not written yet
+    int off = (int)(b & 0x03FFFFFC);
+    if (off & 0x02000000)
+        off -= 0x04000000;
+    const u32 at = STAGE_FILE_LOAD + (u32)off;
+    stageFileTries = 3601;  // one look at P+'s code: hooked or left alone for this boot
+    const bool ok = at >= 0x80000000 && at < 0x81800000 && *(volatile u32*)at == PP_STAGE_FILE_FIRST &&
+                    plugHost->hookAt(at, onStageFileLoad);
+    OSReport("[PPWNET] stage file load: %s P+'s code at %08x\n", ok ? "hooked" : "did not hook", at);
 }
 void matchEnded()
 {
@@ -967,9 +1013,9 @@ int netState()
     return ppw_wii_net_state();
 }
 
-const PpwMain API = {PPW_API_MAGIC, PPW_MAIN_VERSION, step, sessionMode, stageCreate, sessionPhase, sessionPads,
+const PpwMain API = {PPW_API_MAGIC, PPW_API_VERSION, step, sessionMode, stageCreate, sessionPhase, sessionPads,
                      sessionMatchInfo, sessionHolds, poll, matchEnded, sessionVsSetup, sessionVsSetupDone,
-                     sessionPadLayout, netState, stageFileLoad};
+                     sessionPadLayout, netState};
 
 }  // namespace
 

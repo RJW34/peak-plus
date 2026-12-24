@@ -263,7 +263,7 @@ int bo_ls_poll(BoLockstep *ls, uint32_t now_ms)
 	if (!ls->started || !ls->link.connected)
 		return ls->state;
 	if (ls->ack_due) {
-		int32_t adv = ls->frame - ls->remote_have + ls->delay;
+		int32_t adv = ls->frame - ls->remote_have + ls->delay + ls->adv_bias;
 		m = out_msg(ls, BO_G_INPUT_ACK);
 		if (m) {
 			m->u.ack.ack_frame = ls->remote_have;

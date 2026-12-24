@@ -714,6 +714,9 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     cfg.gekko_magic = (uint16_t)(ppw_random() % 0xFFFF + 1);
     cfg.input_delay = c->delay == DELAY_AUTO ? -1 : (int)c->delay;
     cfg.test_stage = (uint16_t)c->testStage;
+    cfg.test_local_delay = (int8_t)(c->testLocalDelay + 1);
+    cfg.no_lead = c->noLead ? 1 : 0;
+    cfg.test_lead = (int8_t)c->testLead;
     cfg.local_pad = (uint8_t)(c->pad & 7);
     cfg.advertise_sp = 0;  // peers send us 1200-byte pieces
     // Set the screen byte to 16:9 (0xC0) at each match start, as upstream's PinScreenSetting does

@@ -134,6 +134,9 @@ typedef struct {
 			         timeout's; Brawl Online's default is 2. Negative: chosen at each match start
 			         from the round trip (bo_auto_delay) */
 	uint8_t local_pad;    /* the controller (0-3 GameCube, 4-7 Wii Remote) whose buttons are the hold */
+	uint8_t no_lead;         /* 1: the Wii waits for the Dolphin's inputs itself (the old rule, no lead) */
+	int8_t test_local_delay; /* tests: 1 + our own input delay at most, the rest as lead (0: off) */
+	int8_t test_lead;        /* tests: the lead with test_local_delay, frames (-128: what it saves) */
 	uint16_t test_stage;  /* tests: the host's random stage for every game when it is in the pool (0: drawn) */
 	uint8_t advertise_sp; /* 1: "sp" in our state (peers then send us 548-byte pieces); 0 (the Wii):
 			         left out, peers send 1200-byte pieces (S3 step 4 on a Wii: 548-byte pieces
@@ -395,6 +398,9 @@ void bo_session_stop(BoSession *s);
 void bo_session_give_up(BoSession *s, const char *why);
 /* The input delay a negative input_delay picks for a round trip (us; negative: none measured yet). */
 int bo_auto_delay(int32_t rtt_us);
+/* The automatic delay with a lead (the default): see bo_session.c. */
+#define BO_LEAD_MAX 6
+void bo_auto_lead(int32_t rtt_us, int *delay, int *lead);
 
 /* SetLocalLock (GS:10283-10306): our lock-in (sent in every state message; its port values cut as
  * the peer cuts them), then the host's decision if both are locked in. `game` is the lobby's next

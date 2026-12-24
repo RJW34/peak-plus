@@ -50,6 +50,7 @@ enum {
 typedef struct {
 	BoGekkoLink link;
 	int32_t delay;
+	int32_t adv_bias;        /* added to the frame advantage we report (0: GekkoNet's own) */
 	uint32_t silence_ms;     /* GekkoNet's disconnect timeout for this session */
 	/* local inputs: frames local_first..local_last are in the ring */
 	int32_t local_last, acked; /* newest local input frame, newest the remote acked */

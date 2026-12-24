@@ -1254,6 +1254,20 @@ static void end_running(BoSession *s, const char *reason)
  * one-way trip (bo_lockstep.h). Half the round trip to the nearest frame, never under Brawl Online's
  * 2. At 45 ms that is 2; at 132 ms, 4: delay 2 there showed ~2 frames a second twice, waiting for the
  * remote's input, and 4 none. */
+/* The frames our input waits (delay) and the frames the Dolphin is steered ahead of us (lead): the
+ * Dolphin rolls back for our late inputs, so we need not wait for its: together about the round trip
+ * in frames less one (at least 2), the lead taking up to BO_LEAD_MAX of it (Brawl Online rolls back
+ * at most MAX_ROLLBACK_FRAMES, 7). Measured against a Dolphin (test latency, 2026-12-23): LAN, delay 0
+ * lead 2, no waits, 1 rollback a game; ~130 ms, delay 1 lead 6, no waits, rollbacks 4 frames deep. */
+void bo_auto_lead(int32_t rtt_us, int *delay, int *lead)
+{
+	int cover = rtt_us < 0 ? 2 : (int)(((uint32_t)rtt_us + FRAME_US / 2u) / FRAME_US) - 1;
+	if (cover < 2)
+		cover = 2;
+	*lead = cover > BO_LEAD_MAX ? BO_LEAD_MAX : cover;
+	*delay = cover - *lead > BO_LS_MAX_DELAY ? BO_LS_MAX_DELAY : cover - *lead;
+}
+
 int bo_auto_delay(int32_t rtt_us)
 {
 	int d;
@@ -1575,11 +1589,25 @@ static int barrier(BoSession *s, uint64_t now)
 		s->phase = BO_PH_COUNTDOWN;
 		s->gekko = 1; /* CreateGekko: its handshake runs in the countdown */
 		{
-			const int delay = s->cfg.input_delay >= 0 ? s->cfg.input_delay : bo_auto_delay(clamp_rtt(p));
+			int delay = s->cfg.input_delay, lead = 0;
 			Line l = {{0}, 0};
+			if (delay < 0 && s->cfg.no_lead)
+				delay = bo_auto_delay(clamp_rtt(p));
+			else if (delay < 0)
+				bo_auto_lead(clamp_rtt(p), &delay, &lead);
+			if (s->cfg.test_local_delay > 0 && s->cfg.test_local_delay - 1 < delay) {
+				const int total = s->cfg.no_lead || s->cfg.input_delay >= 0 ? delay : delay + lead;
+				lead = s->cfg.test_lead != -128 ? s->cfg.test_lead : total - (s->cfg.test_local_delay - 1);
+				delay = s->cfg.test_local_delay - 1;
+			}
 			bo_ls_init(&s->run, s->cfg.gekko_magic, delay, (uint32_t)s->silence_us / 1000u);
+			s->run.adv_bias = lead;
 			ls(&l, "bo_session: input delay ");
 			lu(&l, (uint32_t)delay);
+			if (lead) {
+				ls(&l, lead > 0 ? " lead +" : " lead -");
+				lu(&l, (uint32_t)(lead > 0 ? lead : -lead));
+			}
 			ls(&l, s->cfg.input_delay >= 0 ? " (set), round trip " : " (auto), round trip ");
 			lu(&l, (uint32_t)clamp_rtt(p) / 1000u);
 			ls(&l, " ms");
