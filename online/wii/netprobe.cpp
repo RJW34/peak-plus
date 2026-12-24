@@ -1023,7 +1023,7 @@ const int PR_HEAP_SYRINGE = 0x3C;
 // Each hook is a sy_core stub in the Syringe heap: none is added below this much free.
 const u32 PR_SYRINGE_FLOOR = 1536;
 
-const u32 PB = 35;  // 1 ms buckets: 0-1, 1-2, ... 33-34, and 34 ms or more
+const u32 PB = 35;  // buckets of 1 ms (e2e: 4 ms): 0-1, 1-2, ... 33-34, and 34 ms or more (e2e 136)
 struct Hist {
     unsigned short b[PB];
     u32 n, sum, min, max;  // us
@@ -1041,6 +1041,7 @@ const char* const HNAMES[H_COUNT] = {
     "e2e    pad copy -> retrace that shows it",
 };
 Hist hist[H_COUNT];
+const u32 HWIDTH[H_COUNT] = {1, 1, 1, 1, 1, 1, 1, 1, 4};  // ms a bucket
 
 struct Pass {
     u32 id, pad, top, rend, done, ready;  // ticks
@@ -1058,11 +1059,11 @@ void prAdd(int h, u32 ticks)
 {
     Hist& x = hist[h];
     const u32 us = ticks / 243 * 4;
-    u32 ms = ticks / TICKS_PER_MS;
-    if (ms >= PB)
-        ms = PB - 1;
-    if (x.b[ms] != 0xFFFF)
-        ++x.b[ms];
+    u32 k = ticks / (TICKS_PER_MS * HWIDTH[h]);
+    if (k >= PB)
+        k = PB - 1;
+    if (x.b[k] != 0xFFFF)
+        ++x.b[k];
     if (!x.n || us < x.min)
         x.min = us;
     if (us > x.max)
@@ -1249,8 +1250,8 @@ void prWrite()
             prPass, prPadPasses, prVis, prRenders, prFfe0, prF000, prOtherTok, prNoRegs, prShows, prShowMiss,
             prReplaced, prLateGpu);
     prLine(f, line);
-    prLine(f, "histograms: name, samples, average / min / max ms, then count per 1 ms bucket (\"5:12\" = 12 samples "
-              "from 5 to 6 ms, \"34+\" = 34 ms or more)");
+    prLine(f, "histograms: name, samples, average / min / max ms, then count per bucket, by its first ms (\"5:12\" = 12 "
+              "samples from 5 to 6 ms; e2e's buckets are 4 ms; the last, \"34+\" or \"136+\", everything above)");
     for (int h = 0; h < H_COUNT; ++h) {
         const Hist& x = hist[h];
         const u32 avg = x.n ? x.sum / x.n : 0;
@@ -1258,7 +1259,7 @@ void prWrite()
                                  avg % 1000 / 10, x.min / 1000, x.min % 1000 / 10, x.max / 1000, x.max % 1000 / 10);
         for (u32 i = 0; i < PB; ++i)
             if (x.b[i])
-                o += sprintf(o, i == PB - 1 ? " %u+:%u" : " %u:%u", i, x.b[i]);
+                o += sprintf(o, i == PB - 1 ? " %u+:%u" : " %u:%u", i * HWIDTH[h], x.b[i]);
         prLine(f, line);
     }
     if (f)
