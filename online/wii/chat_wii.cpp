@@ -781,8 +781,6 @@ extern "C" void ppwchat_draw()
     const ChatQcPads* qc = chat_member_quick();
     // Every other member ignored: no lines (Brawl Online folds its window).
     const bool lines = chat_line_count(st) && !chat_all_others_hidden(st);
-    if (!lines && !qc->menu.open)
-        return;
     const u32 t0 = OSGetTick();
     begin2D();
     const float aspect = aspectX();
@@ -790,6 +788,28 @@ extern "C" void ppwchat_draw()
         fontSetup();
         layout(st, aspect);
         qcKey = 0xFFFFFFFF;
+    }
+    // Small unobtrusive version tag in the bottom-right of the online CSS so players can see at a
+    // glance that an auto-update took effect without pulling the SD card.
+    {
+        static const char tag[] = "Peak+ v0.5.2";
+        const float ts = SCALE * 0.72f;
+        cw[0x42] = 0x99;  // subtle semi-transparent
+        cw[0x43] = 0;
+        setF32(0x24, ts * aspect);
+        setF32(0x28, ts);
+        setF32(0x50, 1.0f);
+        setF32(0x5C, 1.0f);
+        setU32(0x60, 0x00000099);
+        CW_SETUP_GX(cw);
+        GX_Z_MODE(0, 7, 0);
+        GX_CULL_MODE(0);
+        setF32(0x2C, SCREEN_W - 16.0f - 86.0f * aspect);
+        setF32(0x30, SCREEN_H - 20.0f);
+        setF32(0x34, 0);
+        colour(0xFFFFFFFF);
+        for (const char* p = tag; *p; ++p)
+            CW_PRINT(cw, (u16)(u8)*p);
     }
     if (lines && rowCount) {
         quadSetup();

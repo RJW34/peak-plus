@@ -73,6 +73,7 @@ struct Config {
     bool ranked;   // "ranked" (default true): PPOnline may search Ranked
     bool chat;     // "chat" (default true) and no "disableChat": true (Brawl Online's Disable Chat, copied by the
                    // installer): the chat module (PPWCHAT.rel, chat_load.cpp)
+    bool lowLatOffline;  // "lowLatencyOffline" (default false): run lowLatency in offline matches too
     char accounts[96];  // "accounts": the accounts server for Ranked's reports (default BO's with BO's mm)
     SessionConfig sc;
 } cfg;
@@ -190,6 +191,10 @@ bool readConfig()
     {
         u32 n = 7;
         llConfig(json_get(obj, "lowLatency", &v) == 0 && json_u32(v, &n) == 0 && n <= 7 ? n : 7);
+        int off = 0;
+        if (json_get(obj, "lowLatencyOffline", &v) == 0)
+            json_bool(v, &off);
+        cfg.lowLatOffline = off != 0;
     }
     cfg.sc.testLocalDelay = -1;
     cfg.sc.testLead = -128;
@@ -680,7 +685,7 @@ void begin()
     if (!configured) {
         // Record mode: nothing is logged through ppw_log (its first line takes 68 KB of the Network
         // heap), the network is not started, and PPS1 records as v5 does.
-        static const char text[] = "PPWNET 0.5.1: record mode (\"mode\": \"record\", or no session, test or account in "
+        static const char text[] = "PPWNET 0.5.2: record mode (\"mode\": \"record\", or no session, test or account in "
                                    "/Project+/ppw_net.json): the network is not started; PPS1 records as v5 does\n";
         char path[64];
         OSReport("[PPWNET] %s", text);
@@ -698,16 +703,16 @@ void begin()
     if (cfg.session && cfg.sc.lobby)
         lobbyReadDefaults();
     if (cfg.session)
-        sprintf(line, "PPWNET 0.5.1: config read (Direct session as %s, peer %s, local port %u, delay %d (-1: auto)%s), starting the network",
+        sprintf(line, "PPWNET 0.5.2: config read (Direct session as %s, peer %s, local port %u, delay %d (-1: auto)%s), starting the network",
                 cfg.sc.host ? "host" : "joiner", cfg.sc.peer[0] ? cfg.sc.peer : "-", cfg.sc.localPort,
                 cfg.sc.delay == DELAY_AUTO ? -1 : (int)cfg.sc.delay,
                 cfg.sc.testInput ? ", generated test input" : "");
     else if (cfg.cap[0])
-        sprintf(line, "PPWNET 0.5.1: config read (S3 capacity test with %s), starting the network", cfg.cap);
+        sprintf(line, "PPWNET 0.5.2: config read (S3 capacity test with %s), starting the network", cfg.cap);
     else if (cfg.echo[0])
-        sprintf(line, "PPWNET 0.5.1: config read (S1 echo test to %s), starting the network", cfg.echo);
+        sprintf(line, "PPWNET 0.5.2: config read (S1 echo test to %s), starting the network", cfg.echo);
     else
-        sprintf(line, "PPWNET 0.5.1: config read (server %s:%u, %s), starting the network", cfg.server, cfg.port,
+        sprintf(line, "PPWNET 0.5.2: config read (server %s:%u, %s), starting the network", cfg.server, cfg.port,
                 cfg.connectCode[0] ? cfg.connectCode : cfg.uid);
     logLine(line);
     // The IOS the game runs on (OS globals: 0x80003140 the running IOS, 0x80003188 the one the
@@ -1412,11 +1417,16 @@ void probeTake()
 namespace {
 
 #endif
-// Each pass of the main loop: low latency on while the session's match runs (lowlat.h), then step().
+// Each pass of the main loop: low latency on while the session's match runs (and optionally offline
+// matches when "lowLatencyOffline": true), then step().
 void mainStep()
 {
     const BoSession* s = phase == SESSION || phase == PPO ? sessionHandle() : 0;
-    llLoopTop(s && s->phase == BO_PH_RUNNING);
+    const bool onlineRunning = s && s->phase == BO_PH_RUNNING;
+    const bool offlineRunning = !onlineRunning && cfg.lowLatOffline && inMatch();
+    llLoopTop(onlineRunning || offlineRunning);
+    if (offlineRunning)
+        llPadPass();
 #ifdef PPS3_DEBUG
     prTop();
     step();

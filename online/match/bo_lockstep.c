@@ -5,7 +5,7 @@
  */
 #include "bo_lockstep.h"
 
-#define INPUT_RETRY_MS 40u    /* NetStats::INPUT_RETRY_INTERVAL */
+#define INPUT_RETRY_MS 20u    /* faster than GekkoLib's 40 ms: recovers from packet loss during a Wii stall in ~1 frame */
 #define NET_CHECK_MS 500u     /* NetStats::NET_CHECK_DELAY */
 #define DISCONNECT_MS 5000u   /* NetStats::DISCONNECT_TIMEOUT */
 #define LOCAL_STALL_MS 1000u  /* MessageSystem::LOCAL_STALL_GRACE */

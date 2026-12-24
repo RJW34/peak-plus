@@ -47,7 +47,8 @@ polls GameCube controllers at 240–480 Hz in hardware (bit 4), reads the contro
 frame takes its input (bit 1), and shows each finished picture one screen refresh sooner (bit 2),
 taking up to ~2 frames (about 33 ms) off controller-to-screen latency. If the Wii falls behind, the
 picture part turns itself off automatically for the rest of the match. Set `"lowLatency": 0` in
-`ppw_net.json` to turn it off (or any combination of bits 1, 2, and 4).
+`ppw_net.json` to turn it off (or any combination of bits 1, 2, and 4), or `"lowLatencyOffline": true`
+to use the same timing in offline matches too.
 
 <!-- release:start -->
 ## Installing Peak+
