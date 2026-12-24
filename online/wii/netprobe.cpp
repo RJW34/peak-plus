@@ -1268,13 +1268,25 @@ void prWrite()
     logLine(line);
 }
 
+// A match: scMelee, but not the online waiting room (PPOnline's training room while it searches).
+const uint8_t* prRead(void*, uint32_t a, uint32_t n) { return okAddr(a) && okAddr(a + n - 1) ? (const uint8_t*)a : 0; }
+bool prInMatch()
+{
+    if (!inMatch())
+        return false;
+    BoMem m;
+    memset(&m, 0, sizeof(m));
+    m.r.ptr = prRead;
+    return !bo_waiting_room(&m);
+}
+
 // Every loop top, before anything else: the probe's start and end with the match scene, and the pass.
 void prTop()
 {
     if (!prTried)
         prInstall();
     const u32 t = OSGetTick();
-    const bool match = inMatch();
+    const bool match = prInMatch();
     if (match && !prArmed) {
         memset(hist, 0, sizeof(hist));
         memset(ring, 0, sizeof(ring));
