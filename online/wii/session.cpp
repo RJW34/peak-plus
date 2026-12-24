@@ -958,6 +958,13 @@ int sessionVsSetup(int stageKind)
                 noteState();
                 break;
             }
+            // The game is frozen while this holds: never longer than 90 s, even when a lock-in was
+            // never heard (the peer's connection alive but its lobby stuck).
+            if (ppw_time_ms() - t0 > 90000) {
+                bo_session_give_up(S, "the game's setup never came (90 s)");
+                noteState();
+                break;
+            }
             if ((int)(ppw_time_ms() - noteAt) >= 0) {
                 sprintf(line, "lobby: still holding for game %u's setup after %u ms (peer locked in: %u)", lb.game,
                         ppw_time_ms() - t0, lb.remote_ready);
