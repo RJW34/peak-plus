@@ -33,11 +33,12 @@ cp "$UP/game-code/PPOnline/Makefile" "$UP/game-code/PPOnline/EXTRA.lst" "$SRC/PP
 # Newer upstreams (76cd2fd on) include rank_badge_art.h, the Ranked rank badges, which is not in git:
 # upstream's game-code/build.sh fetches the badge images from brawlonline.net, then writes the header
 # with tools/gamecode/rank_badge_art.py. We never contact brawlonline.net: the script run from a copy
-# beside the sources finds no images and writes transparent placeholders (Peak+ has no Ranked).
+# beside the sources finds no images and writes transparent placeholders, which draw nothing. At its
+# own --size 4 they take 1 KB of the Network heap instead of 175 KB at the default 48.
 if [ -f "$UP/tools/gamecode/rank_badge_art.py" ]; then
   mkdir -p "$OUT/tools/gamecode"
   cp "$UP/tools/gamecode/rank_badge_art.py" "$OUT/tools/gamecode/"
-  "$PY" -I "$OUT/tools/gamecode/rank_badge_art.py" >/dev/null
+  "$PY" -I "$OUT/tools/gamecode/rank_badge_art.py" --size 4 >/dev/null
   rm -rf "$OUT/tools"
 fi
 
