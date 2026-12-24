@@ -244,8 +244,9 @@ They contain your connect code, display name and network addresses, but never yo
   refused this release as outdated, and this start's update check failed (no network, the server
   didn't answer, or the download was cut). Restart Project+ so it checks again; `ppw_update.txt` says
   why it failed.
-- **"Brawl Online changed and Peak+ is not updated yet."** There's no Peak+ for Brawl Online's new
-  version yet. The Wii checks again by itself; try later.
+- **"Brawl Online changed and Peak+ is not updated yet."** Brawl Online just released a new
+  version. Peak+ follows each one by itself, usually within the hour; restart Project+ after that
+  so the Wii picks up the update at boot.
 - **"... must be installed by hand."** That release needs a new `PPS1.rel`: install the whole
   release from the zip, and delete `pf/ppwnet/slot1` and `slot2`.
 - **An update never arrives.** Read `ppw_update.txt`: it says where it looked and why it stopped

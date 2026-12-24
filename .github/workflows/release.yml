@@ -5,7 +5,8 @@
 # PC suite (online/match/test) passes on Windows, signs the four updatable files (the main module,
 # the updater, PPOnline, the chat module; tools/sign_manifest.py), keeps the release zips and the
 # update folder as the run's artifacts, and pushes the update folder to the gh-pages branch: the mirror at
-# http://peakplus.walterfam.xyz that every Wii checks (plan 3.1). It makes no GitHub release or tag.
+# http://peakplus.walterfam.xyz that every Wii checks. It makes no GitHub release or tag. Each new
+# Brawl Online release after it is followed by follow-brawl-online.yml.
 #
 # The signing key is the secret UPDATE_SIGNING_KEY in the GitHub Environment named like the channel
 # (beta, stable; stable waits for the owner's approval). The manifest is signed inside a checkout of
@@ -93,6 +94,8 @@ jobs:
           SERIAL: ${{ inputs.serial }}
         run: |
           cd .build/pages
+          # the Peak+ commit this channel serves: .github/workflows/follow-brawl-online.yml rebuilds it
+          echo "$GITHUB_SHA" > "$CHANNEL/source"
           git add -A
           git -c user.name=RJW34 -c user.email=RJW34@users.noreply.github.com commit -q -m "$VERSION on $CHANNEL (serial $SERIAL)"
           git push origin HEAD:gh-pages

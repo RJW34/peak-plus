@@ -1,0 +1,152 @@
+# Follow Brawl Online's releases, so a new Brawl Online version never locks Wiis out for long.
+#
+# Brawl Online's mm only lets a game play online when its appVersion is the newest launcher release,
+# the one in https://brawlonline.net/updates/launcher/latest.yml. Each Peak+ release names the Brawl
+# Online release it was built from (the manifest's brawlOnline), so every Brawl Online release turns
+# Wiis away ("Brawl Online changed and Peak+ is not updated yet") until a matching Peak+ is on the
+# update mirror. Every 15 minutes this reads the feed. When it names a newer version than the stable
+# manifest, it rebuilds the Peak+ release that is on stable (the commit in stable/source on gh-pages)
+# against Brawl Online's newest commit from before that release's time, runs the PC suite, and
+# publishes it to stable under the same Peak+ version with a new serial. Wiis take it at their next
+# boot; nobody touches their SD card.
+#
+# It publishes nothing, and opens an issue for a person, when Brawl Online's netcode or PPOnline
+# protocol version is not the one the stable release plays, when PPS1.rel would change (only a hand
+# install can deliver that), or when a build or the PC suite fails.
+#
+# Publishing signs with UPDATE_SIGNING_KEY from the stable environment, so a run waits there for the
+# environment's required reviewers, if it has any.
+name: Follow Brawl Online
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      new: ${{ steps.feed.outputs.new }}
+      bo_version: ${{ steps.feed.outputs.bo_version }}
+      bo_commit: ${{ steps.feed.outputs.bo_commit }}
+      source: ${{ steps.feed.outputs.source }}
+      version: ${{ steps.feed.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Brawl Online's newest release against the stable manifest
+        id: feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          feed=$(curl -sfL --max-time 30 https://brawlonline.net/updates/launcher/latest.yml)
+          bo=$(printf '%s\n' "$feed" | sed -n 's/^version: *//p' | tr -d "\r'\"")
+          when=$(printf '%s\n' "$feed" | sed -n 's/^releaseDate: *//p' | tr -d "\r'\"")
+          echo "$bo" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "feed version '$bo' is not a version"; exit 1; }
+          echo "$when" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' || { echo "feed releaseDate '$when' is not a time"; exit 1; }
+          git fetch -q --depth 1 origin gh-pages
+          man=$(git show FETCH_HEAD:stable/manifest.json)
+          have=$(printf '%s' "$man" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("brawlOnline",""))')
+          version=$(printf '%s' "$man" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+          echo "Brawl Online $bo (released $when); stable is Peak+ $version for Brawl Online $have"
+          newest=$(printf '%s\n%s\n' "$have" "$bo" | sort -V | tail -1)
+          if [ "$bo" = "$have" ] || [ "$newest" != "$bo" ]; then echo "new=0" >> "$GITHUB_OUTPUT"; exit 0; fi
+          source=$(git show FETCH_HEAD:stable/source 2>/dev/null | tr -d '\r\n')
+          echo "$source" | grep -Eq '^[0-9a-f]{40}$' || { echo "gh-pages has no stable/source: publish one release with release.yml first"; exit 1; }
+          commit=$(gh api "repos/sarahkittyy/brawlonline.net/commits?sha=main&until=$when&per_page=1" --jq '.[0].sha')
+          echo "$commit" | grep -Eq '^[0-9a-f]{40}$' || { echo "no Brawl Online commit before $when"; exit 1; }
+          echo "Building Peak+ $version ($source) against Brawl Online $commit"
+          { echo "new=1"; echo "bo_version=$bo"; echo "bo_commit=$commit"; echo "source=$source"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: check
+    if: needs.check.outputs.new == '1'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.source }}
+      - name: Fetch Brawl Online at its release
+        shell: bash
+        run: sh tools/fetch_upstream.sh "${{ needs.check.outputs.bo_commit }}"
+      - name: PC suite (online/match/test)
+        shell: cmd
+        env:
+          RS_SETS: "5000"
+        run: online\match\test\build_tests.cmd
+
+  release:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    environment: stable
+    permissions:
+      contents: write  # the push to gh-pages
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.source }}
+      - name: Build, compare and sign
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          BO_VERSION: ${{ needs.check.outputs.bo_version }}
+          BO_COMMIT: ${{ needs.check.outputs.bo_commit }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          [ -n "$UPDATE_SIGNING_KEY" ] || { echo "no UPDATE_SIGNING_KEY in the stable environment"; exit 1; }
+          python3 -m pip install --quiet cryptography
+          git fetch -q --depth 1 origin gh-pages
+          git worktree add --detach .build/pages FETCH_HEAD
+          old=$(python3 -c 'import json; m=json.load(open(".build/pages/stable/manifest.json")); print(m["brawlOnlineCommit"], m["netcode"], m["ppom"])')
+          set -- $old
+          oldcommit=$1 netcode=$2 ppom=$3
+          # PPS1 built against the stable release's Brawl Online, then against the new one
+          sh tools/fetch_upstream.sh "$oldcommit"
+          sh s1/build.sh && cp s1/build/PPS1.rel /tmp/PPS1.old.rel
+          sh tools/fetch_upstream.sh "$BO_COMMIT"
+          sh s1/build.sh
+          cmp -s /tmp/PPS1.old.rel s1/build/PPS1.rel || { echo "PPS1.rel changes against Brawl Online $BO_VERSION: it needs a hand install"; exit 1; }
+          up=upstream/brawlonline.net
+          n=$(sed -n 's/.*constexpr u32 NETCODE_VERSION = \([0-9]*\);.*/\1/p' $up/core/include/BrawlOnline/Engine.h)
+          p=$(sed -n 's/.*const u16 VERSION = \([0-9]*\);.*/\1/p' $up/game-code/PPOnline/include/ppom.h)
+          [ "$n" = "$netcode" ] || { echo "Brawl Online's netcode is $n, the stable release plays $netcode"; exit 1; }
+          [ "$p" = "$ppom" ] || { echo "PPOnline's protocol is $p, the stable release speaks $ppom"; exit 1; }
+          echo "$BO_COMMIT" > upstream.lock
+          sh tools/package_release.sh "$VERSION"
+          python3 -I tools/sign_manifest.py --out .build/pages --version "$VERSION" --channel stable \
+            --main .build/wii/PPWNET_main.rel --upd .build/wii/PPWUPD.rel --ppo .build/ppo/PPOnlineMain.rel \
+            --chat .build/wii/PPWCHAT.rel --brawl-online "$BO_VERSION" --netcode "$netcode"
+      - name: Publish to the update mirror (gh-pages)
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          BO_VERSION: ${{ needs.check.outputs.bo_version }}
+        run: |
+          cd .build/pages
+          serial=$(python3 -c 'import json; print(json.load(open("stable/manifest.json"))["serial"])')
+          git add -A
+          git -c user.name=RJW34 -c user.email=RJW34@users.noreply.github.com commit -q -m "$VERSION for Brawl Online $BO_VERSION on stable (serial $serial)"
+          git push origin HEAD:gh-pages
+
+  report:
+    needs: [check, test, release]
+    if: failure() && needs.check.outputs.new == '1'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Ask a person
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BO_VERSION: ${{ needs.check.outputs.bo_version }}
+        run: |
+          title="Brawl Online $BO_VERSION needs a Peak+ release by hand"
+          body="The automatic rebuild for Brawl Online $BO_VERSION stopped: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. Until a release for it is published, Wiis can't play online."
+          num=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          [ -n "$num" ] || gh issue create --title "$title" --body "$body"
