@@ -51,12 +51,14 @@ const Patch P_B[3] = {
     {0x80023C24, 0x481CCD75, 0x60000000},  // sync: no GXSetDrawDone
 };
 const Patch P_NOCLEAR = {0x80023FD0, 0x38800001, 0x38800000};  // the copy without its EFB clear
+volatile u32* const SI_POLL = (volatile u32*)0xCC006430;       // Wii Serial Interface poll register (X/Y/EN/VBCPY)
 
-u32 want_;      // ppw_net.json's bits
+u32 want_ = 7;  // ppw_net.json's bits (default: A + B + C)
 u32 mode_;      // in use now
-bool running_, aOff, bOff, everOn;
+bool running_, aOff, bOff, cOff, everOn;
 bool waited;    // the session waited for the peer in this pass
 u32 lastRetrace, passes, copies, skips, skipRun, late, lateAt[3], stepDown, padPasses, padNotRun, refused;
+u32 siSavedXY, siTargetXY, siOrig, siNew, siReapply;
 
 u32 sda()
 {
@@ -121,6 +123,46 @@ bool setB(bool on)
     return ok;
 }
 
+// C: raise the Wii's SI hardware auto-poll rate (0xCC006430: bits 25..16 = X lines between polls,
+// bits 15..8 = Y polls/frame, bits 7..0 = EN/VBCPY). Stock is ~1 poll/frame (0-16.7 ms old when
+// PADRead runs); 4-8 polls/frame (240-480 Hz) keeps the hardware buffer <=2-4 ms old while keeping
+// X >= 32 lines (well above the ~8-line 4-port transfer time) and preserving EN/VBCPY bits.
+bool setC(bool on)
+{
+    if (on) {
+        const int level = IRQ_OFF();
+        const u32 cur = *SI_POLL;
+        const u32 x = (cur >> 16) & 0x3FFu;
+        const u32 y = (cur >> 8) & 0xFFu;
+        bool ok = false;
+        if ((cur & 0xFC000000u) == 0 && (cur & 0xF0u) != 0 && y >= 1 && y < 4 && x >= 100 && x <= 600) {
+            const u32 total = x * y;
+            const u32 newY = total >= 256 ? 8u : 4u;
+            const u32 newX = total / newY;
+            if (newX >= 32) {
+                siSavedXY = cur & 0x03FFFF00u;
+                siTargetXY = (newX << 16) | (newY << 8);
+                siOrig = cur;
+                siNew = siTargetXY | (cur & 0xFFu);
+                *SI_POLL = siNew;
+                ok = true;
+            }
+        }
+        IRQ_RESTORE(level);
+        if (!ok)
+            OSReport("[LOWLAT] SIPOLL %08x left alone\n", cur);
+        return ok;
+    }
+    if (siSavedXY) {
+        const int level = IRQ_OFF();
+        const u32 cur = *SI_POLL;
+        *SI_POLL = siSavedXY | (cur & 0xFFu);
+        siSavedXY = siTargetXY = 0;
+        IRQ_RESTORE(level);
+    }
+    return true;
+}
+
 // B at the loop top: the frame that just ended goes to the free slot now, as sync would have done
 // at the next render.
 void earlyCopy()
@@ -174,7 +216,7 @@ void stepDownCheck()
 }  // namespace
 
 void (*llCopyHook)(unsigned slot);
-void llConfig(unsigned bits) { want_ = bits & 3; }
+void llConfig(unsigned bits) { want_ = bits & 7; }
 unsigned llMode() { return mode_; }
 unsigned char* llFrameBuffer() { return frameBuffer(); }
 unsigned llRetraces() { return retraces(); }
@@ -183,12 +225,13 @@ void llNoteWait() { waited = true; }
 void llLoopTop(bool running)
 {
     if (running && !running_) {
-        aOff = bOff = false;
+        aOff = bOff = cOff = false;
         lastRetrace = passes = copies = skips = skipRun = late = stepDown = padPasses = padNotRun = 0;
+        siOrig = siNew = siReapply = 0;
         everOn = false;
     }
     running_ = running;
-    const u32 want = running ? want_ & ~((aOff ? 1u : 0u) | (bOff ? 2u : 0u)) : 0;
+    const u32 want = running ? want_ & ~((aOff ? 1u : 0u) | (bOff ? 2u : 0u) | (cOff ? 4u : 0u)) : 0;
     if (running)
         ++passes;
     if (want != mode_) {
@@ -206,11 +249,23 @@ void llLoopTop(bool running)
             else if (want & 2)
                 bOff = true;
         }
+        if ((want ^ mode_) & 4) {
+            if (setC(want & 4))
+                now ^= 4;
+            else if (want & 4)
+                cOff = true;
+        }
         mode_ = now;
         everOn = everOn || now;
         lastRetrace = 0;
         waited = false;
         return;
+    }
+    if ((mode_ & 4) && siTargetXY && (*SI_POLL & 0x03FFFF00u) != siTargetXY) {
+        const int level = IRQ_OFF();
+        *SI_POLL = siTargetXY | (*SI_POLL & 0xFFu);
+        IRQ_RESTORE(level);
+        ++siReapply;
     }
     if (mode_ & 2) {
         stepDownCheck();
@@ -256,9 +311,9 @@ bool llMatchLine(char* out)
     if (!everOn && !want_)
         return false;
     sprintf(out,
-            "low latency: asked %u, in use at the end %u; early copies %u, skipped %u, late passes %u%s%u; "
-            "controller passes %u, not run %u; loop passes %u; patches refused %u",
-            want_, mode_, copies, skips, late, stepDown ? ", early copies off from pass " : ", step-down ", stepDown,
-            padPasses, padNotRun, passes, refused);
+            "low latency: asked %u, end %u; copies %u, skip %u, late %u%s%u; pad %u, miss %u; "
+            "SI %08x->%08x (re %u); passes %u; ref %u",
+            want_, mode_, copies, skips, late, stepDown ? ", off@" : ", sd ", stepDown,
+            padPasses, padNotRun, siOrig, siNew, siReapply, passes, refused);
     return true;
 }
