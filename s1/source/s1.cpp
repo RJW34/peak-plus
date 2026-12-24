@@ -119,7 +119,7 @@ void* pps1_origGetTime = 0;
 extern u8 pps1_cssOneEntry;  // hookCssEntries' gate
 }
 namespace ppo {
-extern char note[2048];  // the PPOnline loader's result (below), written out at the first loop top
+extern char note[1280];  // the PPOnline loader's result (below), written out at the first loop top
 void crumb(const char* step);  // a boot breadcrumb on the card (ppo_loader.txt)
 extern bool loaded;     // PPOnline linked at boot: its matches are the session's or its own
 // The release this boot runs (ppo::chooseSlot): its folder under
@@ -326,7 +326,7 @@ bool recordWanted()
         return wanted;
     wanted = 0;
     char path[64];
-    static char text[2048];
+    static char text[1024];  // the file is about 400 bytes
     sprintf(path, "%sppw_net.json", MOD_PATCH_DIR);
     void* f = FAFopen(path, "r");
     if (!f)
@@ -2135,7 +2135,7 @@ u32* fixStubCopy = 0;
 int used = 0;
 bool outOfThunks = false;
 CoreApi* coreApi = 0;
-char note[2048];  // the loader's result, written to /Project+/ppo_loader.txt at the first loop top
+char note[1280];  // the loader's result (about 720 bytes at most), written to /Project+/ppo_loader.txt at the first loop top
 bool loaded = false;
 char dir[24] = "pf/ppwnet/";
 int slot = 0;
