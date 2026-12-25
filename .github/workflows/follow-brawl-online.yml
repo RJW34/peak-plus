@@ -119,9 +119,16 @@ jobs:
           [ "$p" = "$ppom" ] || { echo "PPOnline's protocol is $p, the stable release speaks $ppom"; exit 1; }
           echo "$BO_COMMIT" > upstream.lock
           sh tools/package_release.sh "$VERSION"
+          # the launcher and its news line, as the stable release carries them (a source from before the
+          # launcher has none)
+          set --
+          if [ -f .build/launcher/boot.dol ]; then
+            news=$(python3 -c 'import json; m=json.load(open(".build/pages/stable/manifest.json")); c=m.get("card"); print(json.load(open(".build/pages/"+c["url"]))["news"] if c else "")')
+            set -- --launcher .build/launcher --pps1 s1/build/PPS1.rel --news "$news"
+          fi
           python3 -I tools/sign_manifest.py --out .build/pages --version "$VERSION" --channel stable \
             --main .build/wii/PPWNET_main.rel --upd .build/wii/PPWUPD.rel --ppo .build/ppo/PPOnlineMain.rel \
-            --chat .build/wii/PPWCHAT.rel --brawl-online "$BO_VERSION" --netcode "$netcode"
+            --chat .build/wii/PPWCHAT.rel --brawl-online "$BO_VERSION" --netcode "$netcode" "$@"
       - name: Publish to the update mirror (gh-pages)
         env:
           VERSION: ${{ needs.check.outputs.version }}

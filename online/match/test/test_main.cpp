@@ -31,6 +31,7 @@ int main(int argc, char** argv)
       {"S4 lobby: decisions and game winner against upstream", test_lobby},
       {"S4 lobby: our session against upstream's, both roles, Direct and Unranked", test_lobby_peer},
       {"auto-update: SHA-256, Ed25519, the signed manifest, HTTP, the SD slots", test_update},
+      {"card files: card.json, the paths each group may write, the settings editor", test_card},
   };
   for (const auto& t : tests)
   {

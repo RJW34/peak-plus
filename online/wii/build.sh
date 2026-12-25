@@ -7,7 +7,7 @@
 #                    vendored BearSSL in online/third_party/bearssl, and update_tcp.c's TCP socket, a copy
 #                    of the updater's); linked at run time into the Network heap by PPS1.rel
 #                    (s1/build.sh), and there for the whole session.
-#   PPWUPD.rel       the updater (update.cpp, update_tcp.c, the updater's online/update*.c, online/crypto,
+#   PPWUPD.rel       the updater (update.cpp, update_tcp.c, the updater's online/update*.c, card.c, online/crypto,
 #                    json.c): linked by PPS1 during the plugin load at boot, before PPOnline and the main
 #                    module, run until its check is over and unlinked again. It starts the network itself and links against the game's symbols
 #                    only: it needs nothing of the main module, which is not linked yet.
@@ -76,7 +76,7 @@ CXX="-x c++ -fno-rtti -fno-c++-static-destructors -fno-use-cxa-atexit"
 "$LLVM/clang" $CXX $GCS $FLAGS chat_load.cpp -o "$OUT/chat_load.o"
 # The updater's own objects (prefixed upd_ so they never mix with the main module's json.o and libc.o).
 UOBJS=""
-for f in update_tcp.c ../update.c ../update_slots.c ../crypto/sha256.c ../crypto/monocypher.c ../json.c libc.c; do
+for f in update_tcp.c ../update.c ../update_slots.c ../card.c ../crypto/sha256.c ../crypto/monocypher.c ../json.c libc.c; do
   o="$OUT/upd_$(basename "$f" .c).o"
   "$LLVM/clang" -x c -std=c99 $MAIN $FLAGS -DPPW_UPD "$f" -o "$o"
   UOBJS="$UOBJS $o"

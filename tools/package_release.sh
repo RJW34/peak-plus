@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RJW34
 #
-# Builds the five files a Wii needs and packs them as a release, laid out like the SD card:
+# Builds the five files a Wii needs and the Peak+ launcher, and packs them as a release, laid out like
+# the SD card:
 #   sh tools/package_release.sh [name]   ->   .build/release/peak-plus-<name>.zip
 #                                             .build/release/peak-plus-<name>-source.zip
 # <name> defaults to the short commit (with -dirty when the tree has uncommitted changes). Nothing is
@@ -15,11 +16,13 @@
 # "updateUrl". <name> is then the release's version (v plus three numbers, like v0.4.1). The key is
 # UPDATE_KEY (a PEM file; default .build/keys/update_release_ed25519.pem, the release key) or the
 # UPDATE_SIGNING_KEY environment variable; it must match online/update_key.h. BRAWL_ONLINE_VERSION
-# (like 0.2.64) goes into the manifest when set.
+# (like 0.2.64) goes into the manifest when set, LAUNCHER_NEWS the line the launcher's home screen shows.
 #
 # The zip holds SD/Project+/pf/plugins/PPS1.rel, SD/Project+/pf/ppwnet/PPWNET_main.rel,
 # SD/Project+/pf/ppwnet/PPWUPD.rel (the updater, in memory at boot only),
-# SD/Project+/pf/ppwnet/PPOnlineMain.rel and SD/Project+/pf/ppwnet/PPWCHAT.rel (the chat module), the
+# SD/Project+/pf/ppwnet/PPOnlineMain.rel and SD/Project+/pf/ppwnet/PPWCHAT.rel (the chat module),
+# SD/apps/project+online/ (the launcher: boot.dol, meta.xml, icon.png; launcher/build.sh, which needs
+# devkitPPC or Docker), the
 # player's part of README.md, an example ppw_net.json,
 # the licences (ours, Brawl Online's game code, Syriinge, ENet, xxHash, Monocypher, BearSSL, liblzma's
 # SHA-256), BUILD_INFO.txt and SHA256SUMS.txt. No Nintendo or Project+ file is in it, and no account:
@@ -47,14 +50,16 @@ echo "== building (ours $COMMIT$DIRTY, Brawl Online $UPHEAD)"
 sh s1/build.sh
 sh online/wii/build.sh
 sh online/ppo/build.sh
+sh launcher/build.sh "$NAME"
 
 REL="$ROOT/.build/release"
 STAGE="$REL/peak-plus-$NAME"
 rm -rf "$STAGE" "$STAGE.zip" "$STAGE-source.zip"
-mkdir -p "$STAGE/SD/Project+/pf/plugins" "$STAGE/SD/Project+/pf/ppwnet" "$STAGE/licenses"
+mkdir -p "$STAGE/SD/Project+/pf/plugins" "$STAGE/SD/Project+/pf/ppwnet" "$STAGE/SD/apps/project+online" "$STAGE/licenses"
 cp s1/build/PPS1.rel "$STAGE/SD/Project+/pf/plugins/"
 cp .build/wii/PPWNET_main.rel .build/wii/PPWUPD.rel .build/ppo/PPOnlineMain.rel .build/wii/PPWCHAT.rel \
   "$STAGE/SD/Project+/pf/ppwnet/"
+cp .build/launcher/boot.dol .build/launcher/meta.xml .build/launcher/icon.png "$STAGE/SD/apps/project+online/"
 
 cp LICENSE NOTICE "$STAGE/"
 cp online/enet/LICENSE "$STAGE/licenses/ENet-MIT.txt"
@@ -129,6 +134,7 @@ if [ -n "$UPDATE_CHANNEL" ]; then
   "$PY" -I tools/sign_manifest.py --out "$REL/update" --version "$NAME" --channel "$UPDATE_CHANNEL" \
     --main .build/wii/PPWNET_main.rel --upd .build/wii/PPWUPD.rel --ppo .build/ppo/PPOnlineMain.rel \
     --chat .build/wii/PPWCHAT.rel \
+    --launcher .build/launcher --pps1 s1/build/PPS1.rel --news "${LAUNCHER_NEWS:-}" \
     --key "${UPDATE_KEY:-$ROOT/.build/keys/update_release_ed25519.pem}" --brawl-online "${BRAWL_ONLINE_VERSION:-}"
 fi
 git archive --format=zip --prefix="peak-plus-$NAME-source/" -o "$STAGE-source.zip" HEAD

@@ -331,10 +331,12 @@ makes the two players' games disagree):
 ### 10.2 Copy Peak+ to the SD card
 
 1. Put the Wii's SD card in your PC.
-2. Open the extracted folder, then the `SD` folder inside it. You'll see a `Project+` folder.
-3. Copy that `Project+` folder to the **root of the SD card**. Windows asks about merging and
-   replacing: choose **Replace the files in the destination**. This only adds Peak+'s five files
-   to the Project+ that's already there.
+2. Open the extracted folder, then the `SD` folder inside it. You'll see a `Project+` folder and
+   an `apps` folder.
+3. Copy **both** folders to the **root of the SD card**. Windows asks about merging and replacing:
+   choose **Replace the files in the destination**. This adds Peak+'s five files to the Project+
+   that's already there, and the Peak+ app (`apps/project+online`) next to Project+'s own app in
+   the Homebrew Channel.
 
 ### 10.3 If you ever installed Brawl Online's Wii files, remove them
 
@@ -392,9 +394,11 @@ Eject the SD card safely and put it in the Wii's SD slot (front of the Wii, behi
 
 1. **Disc players:** put the Brawl disc in the Wii. **USB players:** make sure the USB drive is
    plugged in and there's no disc.
-2. Turn the Wii on, open the **Homebrew Channel**, choose **Project+**, then **Load**, and choose
-   **Play** in the Project+ launcher. **USB players:** don't start Brawl from USB Loader GX,
-   WiiFlow or another loader's game list. That starts plain Brawl, without Project+ or Peak+.
+2. Turn the Wii on, open the **Homebrew Channel**, choose **Peak+**, then **Load**. The Peak+
+   launcher shows your Peak+ and Project+ versions and checks for updates. Choose **Play**: the
+   Project+ launcher opens, and you choose **Play** there too. **USB players:** don't start Brawl
+   from USB Loader GX, WiiFlow or another loader's game list. That starts plain Brawl, without
+   Project+ or Peak+.
 3. **The screen stays black for about 10 seconds.** That's Peak+ connecting and checking for
    updates. It's normal; don't turn the Wii off. (Without internet it waits up to about 15
    seconds, then starts anyway.)
@@ -429,7 +433,12 @@ chat messages from Brawl Online).
 ## 12. Keeping it working
 
 - **Peak+ updates itself.** Every time you start Project+, it checks for a new version during
-  the black screen and installs it automatically. You don't need to do anything.
+  the black screen and installs it automatically. You don't need to do anything. The Peak+
+  launcher is updated the same way.
+- **The Peak+ launcher** (Peak+ in the Homebrew Channel) also has **Updates** (check and install
+  now, including a new `PPS1.rel` when a release needs one), **Settings** (automatic updates,
+  ranked, chat, low latency) and **Collect logs**, which puts every log in
+  `SD:/peakplus_logs/` with your account details blanked out, ready to send when you ask for help.
 - **When Brawl Online's launcher on your PC updates**, run `Install account.bat` again with the SD
   card in the PC (Mac: change `appVersion` to the new version). Brawl Online's server only lets in
   players on its newest version, and this tells it which one your Wii should count as.

@@ -3,7 +3,8 @@
 # Manual only: it never runs on a push or a schedule. It builds the five files at the commit it is
 # started on, against the Brawl Online commit in upstream.lock (tools/package_release.sh), after the
 # PC suite (online/match/test) passes on Windows, signs the four updatable files (the main module,
-# the updater, PPOnline, the chat module; tools/sign_manifest.py), keeps the release zips and the
+# the updater, PPOnline, the chat module; tools/sign_manifest.py) and the launcher's card.json (the
+# launcher, PPS1.rel, the news line), keeps the release zips and the
 # update folder as the run's artifacts, and pushes the update folder to the gh-pages branch: the mirror at
 # http://peakplus.walterfam.xyz that every Wii checks. It makes no GitHub release or tag. Each new
 # Brawl Online release after it is followed by follow-brawl-online.yml.
@@ -32,6 +33,10 @@ on:
       brawl_online:
         description: "The Brawl Online release it was built and tested against (like 0.2.64): the appVersion Wiis running it claim to mm"
         required: true
+      news:
+        description: "One line for the Peak+ launcher's home screen (optional)"
+        required: false
+        default: ""
       create_release:
         description: "Also tag and publish a GitHub Release with the built zips (stable channel)"
         required: false
@@ -74,6 +79,7 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
           SERIAL: ${{ inputs.serial }}
           BRAWL_ONLINE: ${{ inputs.brawl_online }}
+          NEWS: ${{ inputs.news }}
         run: |
           echo "$BRAWL_ONLINE" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "brawl_online must be a version like 0.2.64"; exit 1; }
           [ -n "$UPDATE_SIGNING_KEY" ] || { echo "no UPDATE_SIGNING_KEY in the $CHANNEL environment"; exit 1; }
@@ -84,6 +90,7 @@ jobs:
           python3 -I tools/sign_manifest.py --out .build/pages --version "$VERSION" --channel "$CHANNEL" \
             --serial "$SERIAL" --main .build/wii/PPWNET_main.rel --upd .build/wii/PPWUPD.rel --ppo .build/ppo/PPOnlineMain.rel \
             --chat .build/wii/PPWCHAT.rel \
+            --launcher .build/launcher --pps1 s1/build/PPS1.rel --news "$NEWS" \
             --brawl-online "$BRAWL_ONLINE"
       - uses: actions/upload-artifact@v4
         with:

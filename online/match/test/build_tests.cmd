@@ -42,9 +42,9 @@ rem Brawl Online's GekkoNet (static, without its asio adapter)
 rem Brawl Online's PeerData.cpp (the extracted session functions are compiled inside test_upstream.cpp)
 %CXX% %INC% "%S2UP%\core\src\Rollback\PeerData.cpp" /Fo"%S2OUT%\obj\\" || exit /b 1
 rem Ours, as C
-cl /nologo /c /std:c11 /O2 /MT /W4 /wd4127 /D_CRT_SECURE_NO_WARNINGS "%S2MATCH%\bo_gekko.c" "%S2MATCH%\bo_frame.c" "%S2MATCH%\bo_control.c" "%S2MATCH%\bo_setup_hash.c" "%S2MATCH%\bo_start.c" "%S2MATCH%\bo_lockstep.c" "%S2MATCH%\bo_session.c" "%S2ONLINE%\json.c" "%S2ONLINE%\update.c" "%S2ONLINE%\update_slots.c" "%S2ONLINE%\crypto\sha256.c" "%S2ONLINE%\crypto\monocypher.c" /Fo"%S2OUT%\obj\\" || exit /b 1
+cl /nologo /c /std:c11 /O2 /MT /W4 /wd4127 /D_CRT_SECURE_NO_WARNINGS "%S2MATCH%\bo_gekko.c" "%S2MATCH%\bo_frame.c" "%S2MATCH%\bo_control.c" "%S2MATCH%\bo_setup_hash.c" "%S2MATCH%\bo_start.c" "%S2MATCH%\bo_lockstep.c" "%S2MATCH%\bo_session.c" "%S2ONLINE%\json.c" "%S2ONLINE%\update.c" "%S2ONLINE%\update_slots.c" "%S2ONLINE%\card.c" "%S2ONLINE%\crypto\sha256.c" "%S2ONLINE%\crypto\monocypher.c" /Fo"%S2OUT%\obj\\" || exit /b 1
 rem The tests
-%CXX% /DGEKKONET_STATIC /DGEKKONET_NO_ASIO %INC% /I"%S2OUT%\gen" "%S2TEST%test_main.cpp" "%S2TEST%test_gekko.cpp" "%S2TEST%test_session.cpp" "%S2TEST%test_frame.cpp" "%S2TEST%test_upstream.cpp" "%S2TEST%test_start.cpp" "%S2TEST%test_bo_session.cpp" "%S2TEST%test_lockstep.cpp" "%S2TEST%test_update.cpp" /Fo"%S2OUT%\obj\\" || exit /b 1
+%CXX% /DGEKKONET_STATIC /DGEKKONET_NO_ASIO %INC% /I"%S2OUT%\gen" "%S2TEST%test_main.cpp" "%S2TEST%test_gekko.cpp" "%S2TEST%test_session.cpp" "%S2TEST%test_frame.cpp" "%S2TEST%test_upstream.cpp" "%S2TEST%test_start.cpp" "%S2TEST%test_bo_session.cpp" "%S2TEST%test_lockstep.cpp" "%S2TEST%test_update.cpp" "%S2TEST%test_card.cpp" /Fo"%S2OUT%\obj\\" || exit /b 1
 link /nologo /OUT:"%S2OUT%\s2_tests.exe" "%S2OUT%\obj\*.obj" || exit /b 1
 
 rem R2: upstream's GameSetup.cpp and SetFormat.cpp whole (shim_setup first: its Log.h gives them the

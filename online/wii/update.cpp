@@ -19,6 +19,14 @@
 // the manifest is its release, the chat module is added to it the same way (decide).
 // The network stays up in IOS afterwards; the main module's own start finds it so.
 //
+// Then the Peak+ launcher (launcherNext): when the signed manifest pins a card.json, its "launcher"
+// files (apps/project+online/) are compared with the card's, and each that differs is streamed to
+// <path>.new, checked and read back like a release file, and copied over the old one, which is read back
+// again. The first time, the boot.dol it replaces (Project+'s launcher, as the setup guide copied it)
+// is kept as pplus_launcher.dol, which the launcher's Play starts. A copy cut short leaves <path>.new:
+// the next boot copies it again without the network (Project+'s own Homebrew Channel entry still
+// starts the game in between). Nothing in this part changes what the check reports to PPS1.
+//
 // Every wait is bounded: no updateUrl, "update": false or no account means no network start at all;
 // the network must have an address within NET_MS of the first step, a server must accept the
 // connection within CONNECT_MS and never go SILENT_MS without sending, and PPS1 cuts the whole check
@@ -38,6 +46,7 @@ extern "C" {
 #include "../json.h"
 #include "../update.h"
 #include "../update_slots.h"
+#include "../card.h"
 #include "../crypto/sha256.h"
 #include "../update_key.h"
 #include "update_tcp.h"
@@ -78,7 +87,7 @@ const u32 ADDR_POLL_MS = 16;  // how often to ask IOS for the address (the main 
 const u32 CHUNK = 8192;
 
 enum Step { S_START, S_NET_OPEN, S_NET_NWC24, S_NET_SO, S_NET_ADDR, S_MANIFEST, S_SIG, S_FILE, S_READBACK, S_FINISH,
-            S_DONE };
+            S_CARD, S_DONE };
 
 u32 hostVersion;  // PPS1's PPW_API_VERSION: the newest "pps1" a release may need
 struct Config {
@@ -111,6 +120,16 @@ int target, fileIdx;
 void* fh;
 PpwSha256 sha;
 u32 chunkLen, fileBytes;
+u32 wantSize;            // the file streaming in: its size and hash (the manifest's, or card.json's)
+u8 wantSha[32];
+char filePath[CARD_PATH_MAX + 16];  // and where it goes
+
+// The launcher's part: card.json, and the entry being looked at.
+bool lphase;
+CardRef cardRef;
+char cardText[CARD_JSON_MAX];
+u32 cardIdx;
+CardFile cf;
 
 // The clock: ms since the first call, from OSGetTick (60.75 MHz, wraps every 70 s: summed in steps).
 u32 lastTick, msNow, tickRem;
@@ -343,7 +362,8 @@ void end(const char* why)
 // checks again (the main module's line for the CSS says so when mm refuses this build).
 void fail(const char* why)
 {
-    kind = PPW_UPD_FAILED;
+    if (!lphase)
+        kind = PPW_UPD_FAILED;
     end(why);
 }
 
@@ -383,7 +403,7 @@ bool bodyIn(const u8* data, u32 n)
         return true;
     }
     get.body += n;
-    if (get.body > man.size[fileIdx]) {
+    if (get.body > wantSize) {
         fail("the file is larger than the manifest says");
         return false;
     }
@@ -634,13 +654,12 @@ void netStep()
     }
 }
 
-void openFile()
+// Streams url to filePath, checked against wantSize and wantSha (S_FILE, then S_READBACK).
+void streamFile(const char* url)
 {
-    char path[96];
-    slotPath(path, target, upd_file_name(fileIdx));
-    if (!startGet(man.url[fileIdx], 0, 0, true))
+    if (!startGet(url, 0, 0, true))
         return;
-    fh = FAFopen(path, "w");
+    fh = FAFopen(filePath, "w");
     if (!fh) {
         fail("could not create a file on the SD card");
         return;
@@ -648,6 +667,206 @@ void openFile()
     ppw_sha256_init(&sha);
     chunkLen = 0;
     st = S_FILE;
+}
+
+void openFile()
+{
+    slotPath(filePath, target, upd_file_name(fileIdx));
+    wantSize = man.size[fileIdx];
+    memcpy(wantSha, man.sha256[fileIdx], 32);
+    streamFile(man.url[fileIdx]);
+}
+
+// ---- the launcher (card.json's "launcher" files)
+
+// A file's size and SHA-256 (false when it is not there), and whether it holds the launcher's mark.
+bool hashFile(const char* path, u32& size, u8 digest[32], bool* marked)
+{
+    void* f = FAFopen(path, "r");
+    if (!f)
+        return false;
+    const u32 m = sizeof(LAUNCHER_MARK) - 1;
+    u8 tail[2 * (sizeof(LAUNCHER_MARK) - 1)];
+    u32 tailLen = 0;
+    int n;
+    ppw_sha256_init(&sha);
+    size = 0;
+    if (marked)
+        *marked = false;
+    while ((n = FAFread(chunk, 1, CHUNK, f)) > 0) {
+        ppw_sha256_update(&sha, chunk, (u32)n);
+        size += (u32)n;
+        if (marked && !*marked) {
+            for (u32 i = 0; i + m <= (u32)n && !*marked; i++)
+                *marked = memcmp(chunk + i, LAUNCHER_MARK, m) == 0;
+            // across the chunks' seam: the last m-1 bytes before, the first m-1 after
+            const u32 head = (u32)n < m - 1 ? (u32)n : m - 1;
+            memcpy(tail + tailLen, chunk, head);
+            for (u32 i = 0; i + m <= tailLen + head && !*marked; i++)
+                *marked = memcmp(tail + i, LAUNCHER_MARK, m) == 0;
+            tailLen = (u32)n < m - 1 ? 0 : m - 1;
+            memcpy(tail, chunk + n - tailLen, tailLen);
+        }
+        if (n < (int)CHUNK)
+            break;
+    }
+    FAFclose(f);
+    ppw_sha256_final(&sha, digest);
+    return true;
+}
+
+// from copied to to, then to read back: its bytes must hash as from's did.
+bool copyFile(const char* from, const char* to)
+{
+    u8 a[32], b[32];
+    u32 sizeA = 0, sizeB;
+    void* in = FAFopen(from, "r");
+    if (!in)
+        return false;
+    void* out = FAFopen(to, "w");
+    bool ok = out != 0;
+    int n;
+    ppw_sha256_init(&sha);
+    while (ok && (n = FAFread(chunk, 1, CHUNK, in)) > 0) {
+        ppw_sha256_update(&sha, chunk, (u32)n);
+        sizeA += (u32)n;
+        ok = FAFwrite(chunk, 1, (u32)n, out) == n;
+        if (n < (int)CHUNK)
+            break;
+    }
+    FAFclose(in);
+    if (out)
+        ok = FAFclose(out) == 0 && ok;
+    ppw_sha256_final(&sha, a);
+    return ok && hashFile(to, sizeB, b, 0) && sizeB == sizeA && upd_same(a, b, 32);
+}
+
+// The folders above a card path ("/apps", "/apps/project+online").
+void makeDirs(const char* path)
+{
+    char dir[CARD_PATH_MAX + 16];
+    for (u32 i = 1; path[i] && i < sizeof(dir); i++)
+        if (path[i] == '/') {
+            memcpy(dir, path, i);
+            dir[i] = 0;
+            CREATE_DIR(dir);
+        }
+}
+
+bool endsWith(const char* s, const char* end)
+{
+    const u32 a = strlen(s), b = strlen(end);
+    return a >= b && strcmp(s + a - b, end) == 0;
+}
+
+void launcherNext();
+
+// cf's file is in filePath (<path>.new), whole and checked: over the old one it goes.
+void launcherPlace()
+{
+    char path[CARD_PATH_MAX + 8], line[240];
+    sprintf(path, "/%s", cf.path);
+    if (endsWith(cf.path, "/boot.dol")) {
+        // The boot.dol there before the first launcher (Project+'s launcher): kept, once, for Play.
+        char keep[CARD_PATH_MAX + 16];
+        u32 size;
+        u8 digest[32];
+        bool marked = false;
+        sprintf(keep, "%.*spplus_launcher.dol", (int)(strlen(path) - 8), path);
+        if (hashFile(path, size, digest, &marked) && !marked && !hashFile(keep, size, digest, 0)) {
+            if (!copyFile(path, keep)) {
+                FARemove(keep);
+                fail("launcher: could not keep the old boot.dol as pplus_launcher.dol: launcher not installed");
+                return;
+            }
+            sprintf(line, "launcher: the old %s kept as pplus_launcher.dol", cf.path);
+            say(line);
+        }
+    }
+    if (!copyFile(filePath, path)) {
+        sprintf(line, "launcher: %s could not be written (it is left as %s.new for the next boot)", cf.path,
+                cf.path);
+        fail(line);
+        return;
+    }
+    FARemove(filePath);
+    sprintf(line, "launcher: %s installed (%u bytes, read back)", cf.path, cf.size);
+    say(line);
+    launcherNext();
+}
+
+// The next "launcher" entry of card.json that differs from the card: placed from a checked .new left
+// by an earlier boot, else streamed in. Past the last, the check ends.
+void launcherNext()
+{
+    char path[CARD_PATH_MAX + 8], line[240];
+    for (;;) {
+        const int r = card_entry(cardText, strlen(cardText), cardIdx++, 0, &cf);
+        if (r == 1) {
+            end("launcher: up to date");
+            return;
+        }
+        if (r != 0) {
+            fail("launcher: card.json names a file it may not write: launcher not installed");
+            return;
+        }
+        if (cf.group != CARD_LAUNCHER)
+            continue;  // PPS1.rel is the launcher's to replace (it is running now)
+        u32 size;
+        u8 digest[32];
+        sprintf(path, "/%s", cf.path);
+        if (hashFile(path, size, digest, 0) && size == cf.size && upd_same(digest, cf.sha256, 32))
+            continue;
+        sprintf(filePath, "/%s.new", cf.path);
+        if (hashFile(filePath, size, digest, 0) && size == cf.size && upd_same(digest, cf.sha256, 32)) {
+            sprintf(line, "launcher: %s.new from an earlier boot is whole", cf.path);
+            say(line);
+            launcherPlace();
+            return;
+        }
+        sprintf(line, "launcher: downloading %s (%u bytes)", cf.path, cf.size);
+        say(line);
+        makeDirs(path);
+        wantSize = cf.size;
+        memcpy(wantSha, cf.sha256, 32);
+        streamFile(cf.url);
+        return;
+    }
+}
+
+// The release's part is over (why says how): the launcher's part next, when the manifest pins a
+// card.json, else the end.
+void after(const char* why)
+{
+    JsonSpan obj = {manifest, manifestLen};
+    if (card_ref(obj, "card", &cardRef) != 0 || cardRef.size >= sizeof(cardText)) {
+        end(why);
+        return;
+    }
+    say(why);
+    lphase = true;
+    if (startGet(cardRef.url, (u8*)cardText, sizeof(cardText) - 1, false))
+        st = S_CARD;
+}
+
+void cardIn()
+{
+    u8 digest[32];
+    CardInfo info;
+    cardText[get.body] = 0;
+    ppw_sha256_init(&sha);
+    ppw_sha256_update(&sha, (const u8*)cardText, get.body);
+    ppw_sha256_final(&sha, digest);
+    if (get.body != cardRef.size || !upd_same(digest, cardRef.sha256, 32)) {
+        fail("launcher: card.json is not the file the manifest names");
+        return;
+    }
+    if (card_info(cardText, get.body, &info) != 0) {
+        fail("launcher: card.json is not one this updater reads");
+        return;
+    }
+    cardIdx = 0;
+    launcherNext();
 }
 
 // The manifest and its signature are in: check them, and either stop or start on the files.
@@ -669,7 +888,7 @@ void decide()
     if (r == UPD_NEEDS_PPS1) {
         kind = PPW_UPD_MANUAL;
         memcpy(kindVersion, man.version, sizeof(kindVersion));
-        end("this release needs a newer PPS1.rel: it is not installed");
+        after("this release needs a newer PPS1.rel: it is not installed");
         return;
     }
     if (r == UPD_BAD_SIGNATURE || r == UPD_BAD_MANIFEST) {
@@ -690,7 +909,10 @@ void decide()
         return;
     }
     if (r != UPD_TAKE) {
-        end("nothing to do");
+        if (r == UPD_NOT_NEWER || r == UPD_MARKED_BAD)
+            after("nothing to do");
+        else
+            end("nothing to do");
         return;
     }
     // The slot that is not running (the factory files: an empty slot, else the older one).
@@ -714,7 +936,7 @@ void decide()
 // A file is on the card: its size and hash as it streamed in, then read back.
 void fileDone()
 {
-    char line[200], path[96];
+    char line[200];
     u8 digest[32];
     if (chunkLen && FAFwrite(chunk, 1, chunkLen, fh) != (int)chunkLen) {
         fail("the SD card refused a write (full, locked or removed)");
@@ -727,14 +949,13 @@ void fileDone()
         fail("the SD card refused to close the file");
         return;
     }
-    if (get.body != man.size[fileIdx] || !upd_same(digest, man.sha256[fileIdx], 32)) {
-        sprintf(line, "%s: %u bytes, %s: not the file the manifest names", upd_file_name(fileIdx), get.body,
-                get.body != man.size[fileIdx] ? "wrong size" : "wrong SHA-256");
+    if (get.body != wantSize || !upd_same(digest, wantSha, 32)) {
+        sprintf(line, "%s: %u bytes, %s: not the file the manifest names", filePath, get.body,
+                get.body != wantSize ? "wrong size" : "wrong SHA-256");
         fail(line);
         return;
     }
-    slotPath(path, target, upd_file_name(fileIdx));
-    fh = FAFopen(path, "r");
+    fh = FAFopen(filePath, "r");
     if (!fh) {
         fail("could not read back a file just written");
         return;
@@ -751,22 +972,24 @@ void readbackStep()
     if (n > 0) {
         ppw_sha256_update(&sha, chunk, (u32)n);
         fileBytes += (u32)n;
-        if (n == (int)CHUNK && fileBytes < man.size[fileIdx] + 1)
+        if (n == (int)CHUNK && fileBytes < wantSize + 1)
             return;  // more at the next step
     }
     u8 digest[32];
     FAFclose(fh);
     fh = 0;
     ppw_sha256_final(&sha, digest);
-    if (fileBytes != man.size[fileIdx] || !upd_same(digest, man.sha256[fileIdx], 32)) {
-        sprintf(line, "the SD card did not keep %s (read back %u bytes, %s)", upd_file_name(fileIdx), fileBytes,
-                fileBytes != man.size[fileIdx] ? "wrong size" : "wrong SHA-256");
+    if (fileBytes != wantSize || !upd_same(digest, wantSha, 32)) {
+        sprintf(line, "the SD card did not keep %s (read back %u bytes, %s)", filePath, fileBytes,
+                fileBytes != wantSize ? "wrong size" : "wrong SHA-256");
         fail(line);
         return;
     }
-    sprintf(line, "%s: %u bytes written and read back, SHA-256 matches", upd_file_name(fileIdx), fileBytes);
+    sprintf(line, "%s: %u bytes written and read back, SHA-256 matches", filePath, fileBytes);
     say(line);
-    if (++fileIdx < UPD_ALL)
+    if (lphase)
+        launcherPlace();
+    else if (++fileIdx < UPD_ALL)
         openFile();
     else
         st = S_FINISH;
@@ -798,13 +1021,13 @@ void finish()
     }
     if (adding) {  // the release PPS1 chose is unchanged: nothing new to choose
         sprintf(line, "slot %d has its chat module now", target);
-        end(line);
+        after(line);
         return;
     }
     kind = PPW_UPD_INSTALLED;
     memcpy(kindVersion, man.version, sizeof(kindVersion));
     sprintf(line, "Peak+ %s is in slot %d: PPS1 runs it in this boot", man.version, target);
-    end(line);
+    after(line);
 }
 
 int step()
@@ -848,6 +1071,10 @@ int step()
         break;
     case S_FINISH:
         finish();
+        break;
+    case S_CARD:
+        if ((r = getStep()) > 0)
+            cardIn();
         break;
     default:
         break;

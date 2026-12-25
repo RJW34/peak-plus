@@ -81,3 +81,4 @@ void test_lockstep();
 void test_lobby();
 void test_lobby_peer();
 void test_update();
+void test_card();
