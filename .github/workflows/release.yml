@@ -32,6 +32,11 @@ on:
       brawl_online:
         description: "The Brawl Online release it was built and tested against (like 0.2.64): the appVersion Wiis running it claim to mm"
         required: true
+      create_release:
+        description: "Also tag and publish a GitHub Release with the built zips (stable channel)"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -99,3 +104,19 @@ jobs:
           git add -A
           git -c user.name=RJW34 -c user.email=RJW34@users.noreply.github.com commit -q -m "$VERSION on $CHANNEL (serial $SERIAL)"
           git push origin HEAD:gh-pages
+      - name: Publish GitHub Release
+        if: inputs.channel == 'stable' && inputs.create_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          BRAWL_ONLINE: ${{ inputs.brawl_online }}
+        run: |
+          ZIP=".build/release/peak-plus-${VERSION}.zip"
+          SRC=".build/release/peak-plus-${VERSION}-source.zip"
+          COMMIT=$(cat upstream.lock | tr -d '\r\n' | cut -c1-7)
+          NOTES=$(printf "Play Project+ online on a real Wii against Brawl Online players.\n\n**First time? Follow [SETUP.md](https://github.com/%s/blob/main/SETUP.md).** It's also in the zip.\n\nBuilt against Brawl Online %s (%s). Checksums are in \`SHA256SUMS.txt\` inside the zip." "$GITHUB_REPOSITORY" "$COMMIT" "$BRAWL_ONLINE")
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "$ZIP" "$SRC" --clobber
+          else
+            gh release create "$VERSION" "$ZIP" "$SRC" --target "$GITHUB_SHA" --title "Peak+ $VERSION" --notes "$NOTES"
+          fi

@@ -11,7 +11,7 @@
 #define P2P_CHANNELS 3
 #define P2P_MAX_REMOTES (MM_MAX_PLAYERS - 1)
 #define P2P_RELEASE_LINGER_MS 1000 /* P2PLink::Release's default */
-#define P2P_PUNCH_EVERY_MS 1000
+#define P2P_PUNCH_EVERY_MS 250 /* 4 punches/s during the 8 s connect window: opens strict NAT pinholes faster */
 /* Matchmaking.cpp P2P_SETTLE_MS: after we connected, the peer's side of the handshake may still be
  * finishing; our disconnect must not overtake it. */
 #define P2P_SETTLE_MS 500

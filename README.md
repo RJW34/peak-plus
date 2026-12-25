@@ -108,8 +108,9 @@ It never shows your `playKey`. Do it again whenever you sign in to Brawl Online 
 and **whenever Brawl Online's launcher updates itself**: until you do, the Wii reports the old
 version and Brawl Online's server may turn it away.
 
-**By hand** (on a Mac or Linux PC, or if you'd rather), the file looks like this; copy the four
-values from your `user.json`:
+**On macOS or Linux**, run `sh install_account.sh` from the release zip (it reads Brawl Online's
+`user.json` and writes `ppw_net.json`, `chat-identity.key`, and chat settings onto the SD card).
+**By hand**, the file looks like this; copy the four values from your `user.json`:
 
 ```json
 {
@@ -213,7 +214,9 @@ B+1+2+PLUS to quit and adds MINUS for the runback, but see above.)
 ## Troubleshooting
 
 Peak+ writes what it does to text files in `SD:/Project+/`. It only writes them outside matches, so
-logging never slows a game down. After a problem, power off and copy these off the card:
+logging never slows a game down. On Windows, you can double-click `Collect logs.bat` from the
+release zip to check your SD card install and save a share-safe zip of all logs (with `playKey` and
+`uid` redacted) to your Desktop. Or, after a problem, power off and copy these off the card:
 
 | File | What's in it |
 |---|---|
