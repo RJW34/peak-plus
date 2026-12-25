@@ -1,10 +1,10 @@
 {
  "format": 1,
- "serial": 16,
+ "serial": 17,
  "channel": "stable",
  "version": "v0.5.3",
- "brawlOnline": "0.2.69",
- "brawlOnlineCommit": "b48342ff4f751c359f11ee2b31cd75b67c0bca78",
+ "brawlOnline": "0.2.74",
+ "brawlOnlineCommit": "7ba262c1d4f7c8ed31139db08ec95dd8e6fa7839",
  "netcode": 2,
  "ppom": 15,
  "api": 7,
@@ -24,9 +24,9 @@
   },
   {
    "name": "PPOnlineMain.rel",
-   "size": 397152,
-   "sha256": "cd29d4410787603a0f43d96676f7edab1e7623d5112f83cf46e7583d76eac436",
-   "url": "f/cd29d4410787603a0f43d96676f7edab1e7623d5112f83cf46e7583d76eac436.rel"
+   "size": 408152,
+   "sha256": "b8cb00dd358700a186ec11ecadd27602367595376f63847d4fd86ddc26866eee",
+   "url": "f/b8cb00dd358700a186ec11ecadd27602367595376f63847d4fd86ddc26866eee.rel"
   }
  ],
  "extraFiles": [
