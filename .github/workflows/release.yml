@@ -114,7 +114,7 @@ jobs:
           ZIP=".build/release/peak-plus-${VERSION}.zip"
           SRC=".build/release/peak-plus-${VERSION}-source.zip"
           COMMIT=$(cat upstream.lock | tr -d '\r\n' | cut -c1-7)
-          NOTES=$(printf "Play Project+ online on a real Wii against Brawl Online players.\n\n**First time? Follow [SETUP.md](https://github.com/%s/blob/main/SETUP.md).** It's also in the zip.\n\nBuilt against Brawl Online %s (%s). Checksums are in \`SHA256SUMS.txt\` inside the zip." "$GITHUB_REPOSITORY" "$COMMIT" "$BRAWL_ONLINE")
+          NOTES=$(printf "Play Project+ online on a real Wii against Brawl Online players.\n\n**First time? Follow [SETUP.md](https://github.com/%s/blob/main/SETUP.md).** It's also in the zip.\n\nBuilt against Brawl Online %s (%s). Checksums are in \`SHA256SUMS.txt\` inside the zip." "$GITHUB_REPOSITORY" "$BRAWL_ONLINE" "$COMMIT")
           if gh release view "$VERSION" >/dev/null 2>&1; then
             gh release upload "$VERSION" "$ZIP" "$SRC" --clobber
           else

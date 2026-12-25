@@ -158,7 +158,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $stage "ppw_net.redacted.json"), $redactedJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
     }
 
-    $logNames = @("ppo_loader.txt", "ppo_log.txt", "ppw_net_log.txt", "ppw_update.txt", "ppwupd_loader.txt", "pps1_log.txt", "pps3_log.txt")
+    $logNames = @("ppo_loader.txt", "ppo_log.txt", "ppwnet_loader.txt", "ppw_net_log.txt", "ppw_update.txt", "ppwupd_loader.txt", "pps1_log.txt", "pps3_log.txt")
     $copied = @()
     foreach ($n in $logNames) {
         $src = "$pp\$n"
