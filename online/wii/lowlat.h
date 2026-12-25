@@ -1,4 +1,4 @@
-// lowlat.h: lower controller-to-picture latency in online matches ("lowLatency" in ppw_net.json, default 7).
+// lowlat.h: lower controller-to-picture latency in online matches ("lowLatency" in ppw_net.json, default 3).
 //   bit 1 (A): the controller is read at the loop top, right before the frame takes its input, not on
 //              the pad thread's own 60 Hz alarm (whose phase against the picture drifts: 0-16.7 ms old).
 //   bit 2 (B): each frame's picture is copied to the TV's frame buffer as soon as the frame ends, not at
@@ -10,7 +10,7 @@
 #ifndef PPW_LOWLAT_H
 #define PPW_LOWLAT_H
 
-void llConfig(unsigned bits);           // 0-7, from ppw_net.json (default 7)
+void llConfig(unsigned bits);           // 0-7, from ppw_net.json (default 3)
 void llLoopTop(bool running);           // the very start of each loop pass (the previous frame's end)
 void llPadPass();                       // right before the session takes our controller (A)
 void llWaitTick();                      // in the session's waits, about every 16 ms (A keeps the pad thread going)

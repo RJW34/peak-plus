@@ -501,36 +501,6 @@ void AutoLead()
   int d, l;
   bo_auto_lead(130000, &d, &l);
   std::printf("   auto lead: LAN -> delay 0 lead 2, 130 ms -> delay %d lead %d\n", d, l);
-
-  // Mid-match dynamic lead adaptation: bump on jitter/RTT, slow decay on clean windows, Wii-vs-Wii guard.
-  BoSession s;
-  std::memset(&s, 0, sizeof(s));
-  s.lead_auto = 1;
-  s.lead_base = 2;
-  s.lead_last_bump = -60;
-  s.run.adv_bias = 2;
-  s.run.rtt_ms = 35;
-  s.run.adv_min = 0;
-  // 2 waits in a window bumps lead from 2 -> 3
-  s.lead_win_waits = 2;
-  bo_lead_adapt(&s, 30);
-  CHECK(s.run.adv_bias == 3 && s.lead_bumps == 1 && s.lead_win_waits == 0);
-  // 10 clean 60-frame windows decays lead back 3 -> 2
-  for (int w = 1; w <= 10; ++w)
-    bo_lead_adapt(&s, 60 * (w + 1));
-  CHECK(s.run.adv_bias == 2 && s.lead_drops == 1);
-  // Live RTT jump to 90 ms bumps lead up toward 4
-  s.run.rtt_ms = 90;
-  bo_lead_adapt(&s, 720);
-  CHECK(s.run.adv_bias == 3);
-  bo_lead_adapt(&s, 780);
-  CHECK(s.run.adv_bias == 4);
-  // Wii-to-Wii guard: peer consistently reports adv_min >= 2 while we stall -> lead off
-  s.run.adv_n = 30;
-  s.run.adv_min = 2;
-  s.run_waits = 6;
-  bo_lead_adapt(&s, 800);
-  CHECK(s.run.adv_bias == 0 && s.lead_auto == 0);
 }
 
 // Our give-up (the Wii's hold for a setup that never comes): we end in Error and report the

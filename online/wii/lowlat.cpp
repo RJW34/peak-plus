@@ -53,7 +53,7 @@ const Patch P_B[3] = {
 const Patch P_NOCLEAR = {0x80023FD0, 0x38800001, 0x38800000};  // the copy without its EFB clear
 volatile u32* const SI_POLL = (volatile u32*)0xCC006430;       // Wii Serial Interface poll register (X/Y/EN/VBCPY)
 
-u32 want_ = 7;  // ppw_net.json's bits (default: A + B + C)
+u32 want_ = 3;  // ppw_net.json's bits (default: A + B)
 u32 mode_;      // in use now
 bool running_, aOff, bOff, cOff, everOn;
 bool waited;    // the session waited for the peer in this pass

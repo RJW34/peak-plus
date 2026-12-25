@@ -1602,12 +1602,6 @@ static int barrier(BoSession *s, uint64_t now)
 			}
 			bo_ls_init(&s->run, s->cfg.gekko_magic, delay, (uint32_t)s->silence_us / 1000u);
 			s->run.adv_bias = lead;
-			s->lead_auto = (s->cfg.input_delay < 0 && !s->cfg.no_lead && s->cfg.test_lead == -128 && lead > 0) ? 1 : 0;
-			s->lead_base = (int8_t)lead;
-			s->lead_last_bump = -60;
-			s->lead_win_waits = 0;
-			s->lead_clean_wins = 0;
-			s->lead_bumps = s->lead_drops = 0;
 			ls(&l, "bo_session: input delay ");
 			lu(&l, (uint32_t)delay);
 			if (lead) {
@@ -1927,48 +1921,6 @@ static void match_quality(BoSession *s, int32_t frame, uint64_t now)
 	copy_str(s->peer_left_reason, sizeof(s->peer_left_reason), QUALITY_ABORT_REASON);
 }
 
-void bo_lead_adapt(BoSession *s, int32_t frame)
-{
-	BoLockstep *r = &s->run;
-	int want_d = 0, want_l = s->lead_base;
-	if (!s->lead_auto || r->adv_bias <= 0)
-		return;
-	/* Wii-to-Wii guard: if the peer is also consistently reporting positive frame advantage (>= 2)
-	 * after 2 s while we are stalling, it is not rolling back ahead of us; turn lead off so neither
-	 * side fights the other. */
-	if (frame >= 120 && r->adv_n >= 30 && r->adv_min >= 2 && s->run_waits >= 6) {
-		r->adv_bias = 0;
-		s->lead_auto = 0;
-		say(s, "bo_session: peer is not running ahead (Wii-to-Wii?): lead off", 0);
-		return;
-	}
-	if (r->rtt_ms >= 0)
-		bo_auto_lead(r->rtt_ms * 1000, &want_d, &want_l);
-	/* Fast bump on jitter/ping spike: >= 2 waits in this window, or live RTT needs more lead */
-	if (r->adv_bias < BO_LEAD_MAX && frame - s->lead_last_bump >= 60 &&
-	    (s->lead_win_waits >= 2 || want_l > r->adv_bias)) {
-		++r->adv_bias;
-		s->lead_last_bump = frame;
-		s->lead_win_waits = 0;
-		s->lead_clean_wins = 0;
-		++s->lead_bumps;
-		return;
-	}
-	/* Every 60 frames (~1 s): decay slowly after 10 clean seconds back toward live RTT's lead */
-	if (frame > 0 && (frame % 60) == 0) {
-		if (s->lead_win_waits == 0) {
-			if (++s->lead_clean_wins >= 10 && r->adv_bias > want_l && r->adv_bias > 2) {
-				--r->adv_bias;
-				s->lead_clean_wins = 0;
-				++s->lead_drops;
-			}
-		} else {
-			s->lead_clean_wins = 0;
-		}
-		s->lead_win_waits = 0;
-	}
-}
-
 static int running(BoSession *s, uint64_t now)
 {
 	const BoMem *m = &s->env.mem;
@@ -2114,13 +2066,11 @@ static int running(BoSession *s, uint64_t now)
 		if (ms > s->wait_ms_max)
 			s->wait_ms_max = ms;
 		++s->wait_hist[us <= 2000u ? 0 : us <= 8000u ? 1 : us <= FRAME_US ? 2 : us <= 2 * FRAME_US ? 3 : 4];
-		++s->lead_win_waits;
 	}
 	running_pads(s, local, remote, frame);
 	bo_ls_advance(r);
 	++s->run_frames;
 	match_quality(s, frame, now);
-	bo_lead_adapt(s, frame);
 	/* our input for the frame went with this poll's messages already, or goes with the next */
 	return BO_RUN;
 }

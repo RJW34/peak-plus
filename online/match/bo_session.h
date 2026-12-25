@@ -378,12 +378,6 @@ typedef struct {
 	int32_t q_debt, q_cause_debt[3];
 	BoGameResult result;
 	uint32_t result_seq;
-	uint8_t lead_auto;             /* 1: dynamically adapt run.adv_bias during the match */
-	int8_t lead_base;              /* initial lead from bo_auto_lead */
-	int32_t lead_last_bump;        /* frame of last lead bump */
-	uint32_t lead_win_waits;       /* waits in the current 60-frame window */
-	uint32_t lead_clean_wins;      /* consecutive 60-frame windows with 0 waits */
-	uint32_t lead_bumps, lead_drops;
 	uint32_t test_bad_crc;         /* tests: 1 + a frame whose checksum is sent wrong once (0: none) */
 } BoSession;
 
@@ -407,8 +401,6 @@ int bo_auto_delay(int32_t rtt_us);
 /* The automatic delay with a lead (the default): see bo_session.c. */
 #define BO_LEAD_MAX 6
 void bo_auto_lead(int32_t rtt_us, int *delay, int *lead);
-/* Mid-match lead adaptation and Wii-to-Wii guard (called each running frame; exposed for tests). */
-void bo_lead_adapt(BoSession *s, int32_t frame);
 
 /* SetLocalLock (GS:10283-10306): our lock-in (sent in every state message; its port values cut as
  * the peer cuts them), then the host's decision if both are locked in. `game` is the lobby's next

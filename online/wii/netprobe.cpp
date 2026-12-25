@@ -189,8 +189,8 @@ bool readConfig()
         cfg.sc.noLead = lead == 0;
     }
     {
-        u32 n = 7;
-        llConfig(json_get(obj, "lowLatency", &v) == 0 && json_u32(v, &n) == 0 && n <= 7 ? n : 7);
+        u32 n = 3;
+        llConfig(json_get(obj, "lowLatency", &v) == 0 && json_u32(v, &n) == 0 && n <= 7 ? n : 3);
         int off = 0;
         if (json_get(obj, "lowLatencyOffline", &v) == 0)
             json_bool(v, &off);
@@ -685,7 +685,7 @@ void begin()
     if (!configured) {
         // Record mode: nothing is logged through ppw_log (its first line takes 68 KB of the Network
         // heap), the network is not started, and PPS1 records as v5 does.
-        static const char text[] = "PPWNET 0.5.2: record mode (\"mode\": \"record\", or no session, test or account in "
+        static const char text[] = "PPWNET 0.5.3: record mode (\"mode\": \"record\", or no session, test or account in "
                                    "/Project+/ppw_net.json): the network is not started; PPS1 records as v5 does\n";
         char path[64];
         OSReport("[PPWNET] %s", text);
@@ -703,16 +703,16 @@ void begin()
     if (cfg.session && cfg.sc.lobby)
         lobbyReadDefaults();
     if (cfg.session)
-        sprintf(line, "PPWNET 0.5.2: config read (Direct session as %s, peer %s, local port %u, delay %d (-1: auto)%s), starting the network",
+        sprintf(line, "PPWNET 0.5.3: config read (Direct session as %s, peer %s, local port %u, delay %d (-1: auto)%s), starting the network",
                 cfg.sc.host ? "host" : "joiner", cfg.sc.peer[0] ? cfg.sc.peer : "-", cfg.sc.localPort,
                 cfg.sc.delay == DELAY_AUTO ? -1 : (int)cfg.sc.delay,
                 cfg.sc.testInput ? ", generated test input" : "");
     else if (cfg.cap[0])
-        sprintf(line, "PPWNET 0.5.2: config read (S3 capacity test with %s), starting the network", cfg.cap);
+        sprintf(line, "PPWNET 0.5.3: config read (S3 capacity test with %s), starting the network", cfg.cap);
     else if (cfg.echo[0])
-        sprintf(line, "PPWNET 0.5.2: config read (S1 echo test to %s), starting the network", cfg.echo);
+        sprintf(line, "PPWNET 0.5.3: config read (S1 echo test to %s), starting the network", cfg.echo);
     else
-        sprintf(line, "PPWNET 0.5.2: config read (server %s:%u, %s), starting the network", cfg.server, cfg.port,
+        sprintf(line, "PPWNET 0.5.3: config read (server %s:%u, %s), starting the network", cfg.server, cfg.port,
                 cfg.connectCode[0] ? cfg.connectCode : cfg.uid);
     logLine(line);
     // The IOS the game runs on (OS globals: 0x80003140 the running IOS, 0x80003188 the one the
