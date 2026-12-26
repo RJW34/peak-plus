@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<app version="2.1">
+	<name>Peak+</name>
+	<coder>RJW34, on Project+'s launcher by iGlitch</coder>
+	<version>v0.7.0</version>
+	<release_date>20261225000000</release_date>
+	<short_description>Project+ online against Brawl Online players</short_description>
+	<long_description>Peak+ plays Project+ online from a real Wii against Brawl Online players. This is Project+'s launcher with Peak+ built in: it starts Project+ from disc or USB, updates Peak+ and Project+, holds Peak+'s settings next to Project+'s, and collects Peak+'s logs.</long_description>
+	<arguments>
+		<arg>codespath=sd:/project+</arg>
+	</arguments>
+	<ahb_access/>
+</app>
