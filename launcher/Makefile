@@ -1,74 +1,193 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
-# Copyright (C) 2026 RJW34
-#
-# The Peak+ launcher (a Homebrew Channel app) with devkitPPC and libogc. Run through build.sh, which
-# uses devkitPro's own Docker image when devkitPPC is not installed:
-#   sh launcher/build.sh   ->   .build/launcher/boot.dol (+ the stub that Play starts Project+ with)
+#---------------------------------------------------------------------------------
+# Clear the implicit built in rules
+#---------------------------------------------------------------------------------
+.SUFFIXES:
+#---------------------------------------------------------------------------------
 ifeq ($(strip $(DEVKITPPC)),)
-$(error DEVKITPPC is not set: run launcher/build.sh)
+$(error "Please set DEVKITPPC in your environment. export DEVKITPPC=<path to>devkitPPC")
 endif
-PREFIX  := $(DEVKITPPC)/bin/powerpc-eabi-
-CC      := $(PREFIX)gcc
-OBJCOPY := $(PREFIX)objcopy
-ELF2DOL := $(DEVKITPRO)/tools/bin/elf2dol
-OUT     ?= ../.build/launcher
-VERSION ?= dev
-MACHDEP := -DGEKKO -mrvl -mcpu=750 -meabi -mhard-float
-INC     := $(if $(KEYINC),-I$(KEYINC)) -I$(DEVKITPRO)/libogc/include -I$(DEVKITPRO)/portlibs/ppc/include -I$(DEVKITPRO)/portlibs/wii/include \
-           -I../online -Isource -I$(OUT)
-CFLAGS  := -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -ffunction-sections -fdata-sections \
-           $(MACHDEP) $(INC) -DLAUNCHER_VERSION=\"$(VERSION)\"
-LDFLAGS := $(MACHDEP) -Wl,--gc-sections -Wl,-Map,$(OUT)/boot.map
-LIBS    := -L$(DEVKITPRO)/portlibs/ppc/lib -L$(DEVKITPRO)/libogc/lib/wii -lgd -lfat -lwiiuse -lbte -logc -lm
 
-SRC     := source/main.c source/gfx.c source/sd.c source/net.c source/install.c source/chain.c source/logs.c \
-           ../online/card.c ../online/json.c ../online/update.c ../online/update_slots.c \
-           ../online/crypto/sha256.c ../online/crypto/monocypher.c
-ifeq ($(TESTSCRIPT),1)
-# a test build: sd:/peakplus_test.txt drives it (source/testscript.c); never released
-SRC     += source/testscript.c
-CFLAGS  += -DLAUNCHER_TESTSCRIPT
+include $(DEVKITPPC)/wii_rules
+
+#---------------------------------------------------------------------------------
+# TARGET is the name of the output
+# BUILD is the directory where object files & intermediate files will be placed
+# SOURCES is a list of directories containing source code
+# INCLUDES is a list of directories containing extra header files
+#---------------------------------------------------------------------------------
+TARGET		:=	boot
+BUILD		:=	build
+SOURCES		:=	source source/Audio source/Patching/7z source/Patching source/Graphics source/Network source/IOSLoader source/USB source/PeakPlus
+# Peak+: the update, card and settings code shared with the Wii modules (../online), and the release
+# signing key (../online/update_key.h, or KEYINC's for a test build)
+PEAKSHARED	:=	../online ../online/crypto
+PEAKCFILES	:=	card.c json.c update.c update_slots.c sha256.c monocypher.c
+VERSION		?=	dev
+DATA		:=	data
+TEXTURES	:=	textures
+INCLUDES	:= 
+
+#---------------------------------------------------------------------------------
+# options for code generation
+#---------------------------------------------------------------------------------
+CFLAGS	=-g -O3 -mrvl -Wall $(MACHDEP) $(INCLUDE) -fpermissive -DWOLFSSL_USER_SETTINGS -DPEAKPLUS_VERSION=\"$(VERSION)\" $(if $(TESTSCRIPT),-DPEAK_TESTSCRIPT)
+CXXFLAGS	=	$(CFLAGS) -std=gnu++0x -w
+
+LDFLAGS	= -g	$(MACHDEP) -mrvl -Wl,-Map,$(notdir $@).map,-s,--section-start,.init=0x80A00000
+#---------------------------------------------------------------------------------
+# any extra libraries we wish to link with the project
+#---------------------------------------------------------------------------------
+LIBS	:=	 -lwolfssl -ldb -lsevenzip -lfat -lntfs -lwiiuse -lbte -lasnd -logc -lm -ldi -lfreetype -lmetaphrasis -lz
+
+#---------------------------------------------------------------------------------
+# list of directories containing libraries, this must be the top level containing
+# include and lib
+#---------------------------------------------------------------------------------
+LIBDIRS	:=	$(CURDIR)/portlibs
+
+#---------------------------------------------------------------------------------
+# no real need to edit anything past this point unless you need to add additional
+# rules for different file extensions
+#---------------------------------------------------------------------------------
+ifneq ($(BUILD),$(notdir $(CURDIR)))
+#---------------------------------------------------------------------------------
+
+export OUTPUT	:=	$(CURDIR)/$(TARGET)
+export TEXSRCDIR	:=	$(CURDIR)/textures
+
+export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
+					$(foreach dir,$(DATA),$(CURDIR)/$(dir)) \
+					$(foreach dir,$(TEXTURES),$(CURDIR)/$(dir)) \
+					$(foreach dir,$(PEAKSHARED),$(CURDIR)/$(dir))
+
+export DEPSDIR	:=	$(CURDIR)/$(BUILD)
+
+#---------------------------------------------------------------------------------
+# automatically build a list of object files for our project
+#---------------------------------------------------------------------------------
+# Note: Disc loading code moved to unused/ folder (handled by loader.dol)
+CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))) $(PEAKCFILES)
+CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
+sFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
+SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S)))
+BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+DOLFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.dol)))
+ELFFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.elf)))
+
+#---------------------------------------------------------------------------------
+# use CXX for linking C++ projects, CC for standard C
+#---------------------------------------------------------------------------------
+ifeq ($(strip $(CPPFILES)),)
+	export LD	:=	$(CC)
+else
+	export LD	:=	$(CXX)
 endif
-OBJ     := $(patsubst %.c,$(OUT)/obj/%.o,$(subst ../online/,online/,$(SRC))) $(OUT)/obj/logo_plg.o $(OUT)/obj/stub_bin.o
 
-all: $(OUT)/boot.dol
+export OFILES	:=	$(addsuffix .o,$(BINFILES)) \
+					$(CPPFILES:.cpp=.o) $(CFILES:.c=.o) \
+					$(sFILES:.s=.o) $(SFILES:.S=.o)
 
-$(OUT)/obj/source/%.o: source/%.c $(OUT)/stub.h
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/obj/online/%.o: ../online/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+#---------------------------------------------------------------------------------
+# build a list of include paths
+#---------------------------------------------------------------------------------
+export INCLUDE	:=	$(if $(KEYINC),-I$(KEYINC)) -I$(CURDIR)/../online \
+					$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+					$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
+					-I$(CURDIR)/$(BUILD) -I$(LIBOGC_INC) \
+					#-I$(PORTLIBS)/include
 
-# The logo, as bytes in the program (data/logo.plg, made by data/make_logo.py)
-$(OUT)/obj/logo_plg.o: data/logo.plg
-	@mkdir -p $(dir $@)
-	cd data && $(OBJCOPY) -I binary -O elf32-powerpc -B powerpc --rename-section .data=.rodata,alloc,load,readonly,data,contents \
-	  --redefine-sym _binary_logo_plg_start=logo_plg --redefine-sym _binary_logo_plg_end=logo_plg_end \
-	  logo.plg $(abspath $@)
+#---------------------------------------------------------------------------------
+# build a list of library paths
+#---------------------------------------------------------------------------------
+export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib) \
+					-L$(LIBOGC_LIB) \
+					#-L$(PORTLIBS)/lib
 
-# Play's stub: linked to run at STUB_ADDR, out of the way of the program it loads (chain.c)
-STUB_ADDR := 0x81600000
-$(OUT)/stub.elf: stub/stub.c stub/stub.ld Makefile
-	@mkdir -p $(OUT)
-	$(CC) -Os -mcpu=750 -meabi -mhard-float -ffreestanding -nostdlib -nostartfiles -fno-builtin -G0 -fno-tree-loop-distribute-patterns -Wl,-T,stub/stub.ld \
-	  -Wl,--defsym,STUB_ADDR=$(STUB_ADDR) stub/stub.c -o $@
-$(OUT)/stub.bin: $(OUT)/stub.elf
-	$(OBJCOPY) -O binary $< $@
-$(OUT)/obj/stub_bin.o: $(OUT)/stub.bin
-	@mkdir -p $(dir $@)
-	cd $(OUT) && $(OBJCOPY) -I binary -O elf32-powerpc -B powerpc --rename-section .data=.rodata,alloc,load,readonly,data,contents \
-	  --redefine-sym _binary_stub_bin_start=stub_bin --redefine-sym _binary_stub_bin_end=stub_bin_end \
-	  stub.bin obj/stub_bin.o
-$(OUT)/stub.h:
-	@mkdir -p $(OUT)
-	echo '#define STUB_ADDR $(STUB_ADDR)' > $@
+export OUTPUT	:=	$(CURDIR)/$(TARGET)
+.PHONY: $(BUILD) clean run textures
 
-$(OUT)/boot.elf: $(OBJ)
-	$(CC) $(LDFLAGS) $(OBJ) $(LIBS) -o $@
-$(OUT)/boot.dol: $(OUT)/boot.elf
-	$(ELF2DOL) $< $@
+#---------------------------------------------------------------------------------
+$(BUILD):
+	@[ -d $@ ] || mkdir -p $@
+	@make --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+	@echo "Note: To regenerate textures.tpl from PNG sources, use 'make textures'"
 
+#---------------------------------------------------------------------------------
 clean:
-	rm -rf $(OUT)
-.PHONY: all clean
+	@echo clean ...
+	@rm -fr $(BUILD) $(OUTPUT).elf $(OUTPUT).dol
+
+#---------------------------------------------------------------------------------
+run:
+	wiiload $(TARGET).dol
+
+#---------------------------------------------------------------------------------
+textures:
+	@echo "=========================================="
+	@echo "WARNING: gxtexconv pads textures to power-of-2 dimensions!"
+	@echo "After generation, you must manually edit textures.tpl to"
+	@echo "replace padded dimensions with actual dimensions."
+	@echo "=========================================="
+	@[ -d $(BUILD) ] || mkdir -p $(BUILD)
+	@gxtexconv -s $(TEXSRCDIR)/textures.scf -o $(CURDIR)/textures.tpl
+	@[ -f textures.h ] && mv textures.h $(TEXSRCDIR)/textures.h || true
+	@echo ""
+	@echo "Generated: textures.tpl"
+	@echo "Remember to manually fix the padded dimensions!"
+
+#---------------------------------------------------------------------------------
+else
+
+DEPENDS	:=	$(OFILES:.o=.d)
+
+#---------------------------------------------------------------------------------
+# main targets
+#---------------------------------------------------------------------------------
+$(OUTPUT).dol: $(OUTPUT).elf
+$(OUTPUT).elf: $(OFILES)
+
+#---------------------------------------------------------------------------------
+# This rule links in binary data with the .jpg extension
+#---------------------------------------------------------------------------------
+
+%.jpg.o	:	%.jpg
+	@echo $(notdir $<)
+	$(bin2o)
+
+%.brstm.o : %.brstm
+	@echo $(notdir $<)
+	$(bin2o)
+
+%.bin.o : %.bin
+	@echo $(notdir $<)
+	$(bin2o)
+
+#%.bin.o : %.bin
+#	@echo $(notdir $<)
+#	@bin2s -a 32 $< | $(AS) -o $(@)
+
+%.dol.o : %.dol
+	@echo $(notdir $<)
+	$(bin2o)
+
+%.pcm.o : %.pcm
+	@echo $(notdir $<)
+	$(bin2o)
+
+%.ttf.o	:	%.ttf
+	@echo $(notdir $<)
+	$(bin2o)
+
+-include $(DEPENDS)
+
+#---------------------------------------------------------------------------------
+%.tpl.o	:	%.tpl
+#---------------------------------------------------------------------------------
+	@echo $(notdir $<)
+	@$(bin2o)
+
+-include $(DEPSDIR)/*.d
+
+#---------------------------------------------------------------------------------
+endif
+#---------------------------------------------------------------------------------

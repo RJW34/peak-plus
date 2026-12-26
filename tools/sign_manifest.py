@@ -19,10 +19,10 @@ DIR becomes the folder a Wii's "updateUrl" (ppw_net.json) points at, ready to be
                                   channels; the manifest names them relative to updateUrl
 
 With --launcher (the folder launcher/build.sh fills) the manifest also pins card.json, the Peak+
-launcher's list (launcher/source/install.c reads it; online/card.h has the rules):
+launcher's list (launcher/source/PeakPlus/install.c reads it; online/card.h has the rules):
 
     DIR/f/<sha256>.json           card.json: the launcher's files (apps/project+online/boot.dol,
-                                  meta.xml, icon.png), PPS1.rel with its API version, the news line
+                                  meta.xml, icon.png, textures.tpl), PPS1.rel with its API version, the news line
                                   the launcher shows, and (with --pplus-dir) the Project+ build Peak+
                                   was tested on, as pplus.json
     DIR/f/<sha256>.<ext>          those files, named by hash like the rest
@@ -112,9 +112,9 @@ def build_manifest(serial, channel, version, files, pps1, api, netcode, ppom, br
 
 
 CARD_MAX = 4096  # online/card.h CARD_JSON_MAX
-PPLUS_MAX = 2 << 20  # launcher/source/install.c PPLUS_JSON_MAX
+PPLUS_MAX = 2 << 20  # launcher/source/PeakPlus/install.c PPLUS_JSON_MAX
 LAUNCHER_DIR = "apps/project+online/"
-LAUNCHER_FILES = ("boot.dol", "meta.xml", "icon.png")
+LAUNCHER_FILES = ("boot.dol", "meta.xml", "icon.png", "textures.tpl")
 
 
 def path_ok(group, path):
@@ -231,7 +231,7 @@ def main():
     ap.add_argument("--brawl-online", default="", help="the Brawl Online release it follows, like 0.2.64")
     ap.add_argument("--notes", default="", help="one line the Wii logs (100 characters at most)")
     ap.add_argument("--netcode", type=int, default=2, help="Brawl Online's NETCODE_VERSION it plays (2 today)")
-    ap.add_argument("--launcher", help="the folder launcher/build.sh fills (boot.dol, meta.xml, icon.png)")
+    ap.add_argument("--launcher", help="the folder launcher/build.sh fills (boot.dol, meta.xml, icon.png, textures.tpl)")
     ap.add_argument("--pps1", help="PPS1.rel, offered by the launcher to cards whose PPS1 is too old")
     ap.add_argument("--news", default="", help="one line the launcher's home screen shows")
     ap.add_argument("--pplus-dir", help="a folder holding Project+/ as on an SD card: the build Peak+ was tested on")

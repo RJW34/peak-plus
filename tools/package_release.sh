@@ -21,11 +21,11 @@
 # The zip holds SD/Project+/pf/plugins/PPS1.rel, SD/Project+/pf/ppwnet/PPWNET_main.rel,
 # SD/Project+/pf/ppwnet/PPWUPD.rel (the updater, in memory at boot only),
 # SD/Project+/pf/ppwnet/PPOnlineMain.rel and SD/Project+/pf/ppwnet/PPWCHAT.rel (the chat module),
-# SD/apps/project+online/ (the launcher: boot.dol, meta.xml, icon.png; launcher/build.sh, which needs
+# SD/apps/project+online/ (the launcher: boot.dol, meta.xml, icon.png, textures.tpl; launcher/build.sh, which needs
 # devkitPPC or Docker), the
 # player's part of README.md, an example ppw_net.json,
 # the licences (ours, Brawl Online's game code, Syriinge, ENet, xxHash, Monocypher, BearSSL, liblzma's
-# SHA-256), BUILD_INFO.txt and SHA256SUMS.txt. No Nintendo or Project+ file is in it, and no account:
+# SHA-256), BUILD_INFO.txt and SHA256SUMS.txt. No Nintendo file is in it (of Project+ only its launcher, NOTICE), and no account:
 # ppw_net.json is the player's own. The -source zip is `git archive` of the commit (GPL-2.0: the source goes with it).
 set -e
 cd "$(dirname "$0")/.."
@@ -59,7 +59,8 @@ mkdir -p "$STAGE/SD/Project+/pf/plugins" "$STAGE/SD/Project+/pf/ppwnet" "$STAGE/
 cp s1/build/PPS1.rel "$STAGE/SD/Project+/pf/plugins/"
 cp .build/wii/PPWNET_main.rel .build/wii/PPWUPD.rel .build/ppo/PPOnlineMain.rel .build/wii/PPWCHAT.rel \
   "$STAGE/SD/Project+/pf/ppwnet/"
-cp .build/launcher/boot.dol .build/launcher/meta.xml .build/launcher/icon.png "$STAGE/SD/apps/project+online/"
+cp .build/launcher/boot.dol .build/launcher/meta.xml .build/launcher/icon.png .build/launcher/textures.tpl \
+  "$STAGE/SD/apps/project+online/"
 
 cp LICENSE NOTICE "$STAGE/"
 cp online/enet/LICENSE "$STAGE/licenses/ENet-MIT.txt"

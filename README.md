@@ -169,28 +169,32 @@ to your account in the same file:
 | `"channel"` | `"stable"` | `"beta"` gets test releases first |
 
 `PPS1.rel` (in `pf/plugins`) is never updated at boot. When a release needs a new one, the Wii says
-so: open the Peak+ launcher and choose **Updates**, which installs it (or install that release by
+so: open the Peak+ launcher and choose **Update**, which installs it (or install that release by
 hand). **When you install a release by hand, delete `SD:/Project+/pf/ppwnet/slot1` and `slot2`
 too**, or the Wii keeps using the downloaded release.
 
 ### The Peak+ launcher
 
-Peak+ in the Homebrew Channel (`SD:/apps/project+online/`) opens the Peak+ launcher. It shows the
-Peak+, Brawl Online and Project+ versions on the card, your account and the release's news, and has:
+Peak+ in the Homebrew Channel (`SD:/apps/project+online/`) opens the Peak+ launcher: Project+'s own
+launcher with Peak+ built in. The news line along the top starts with the Peak+ and Brawl Online
+versions on the card, whether an update is waiting and the release's news, then Project+'s news.
 
-- **Play**: starts Project+'s own launcher (`SD:/apps/project+/`), as its Homebrew Channel entry does.
-- **Updates**: checks the update server and installs what's new, with the same signed list and
-  checks as the boot update: the Peak+ release, the launcher itself and, when a release needs one,
-  a new `PPS1.rel` (the old one is kept in `SD:/Project+/pf/ppwnet/backup/`).
-- **Settings**: automatic updates, update channel, ranked, chat and the two low-latency settings,
-  written into `ppw_net.json` with everything else in it left as it was.
-- **Collect logs**: copies the logs into `SD:/peakplus_logs/<n>/`, with a copy of `ppw_net.json`
-  whose `playKey` and `uid` are blanked out.
+- **Play** starts Project+ from the disc or USB drive, as in Project+'s launcher.
+- **Update** installs what's new for Peak+ first, with the same signed list and checks as the boot
+  update: the Peak+ release, the launcher itself and, when a release needs one, a new `PPS1.rel`
+  (the old one is kept in `SD:/Project+/pf/ppwnet/backup/`). Then it runs Project+'s own update.
+- **Addons** is Project+'s.
+- **Settings** has Project+'s settings, then Peak+'s: automatic updates, update channel, ranked,
+  chat and the two low-latency settings, written into `ppw_net.json` with everything else in it left
+  as it was. **Collect Peak+ Logs**, at the end, copies the logs into `SD:/peakplus_logs/<n>/`, with a
+  copy of `ppw_net.json` whose `playKey` and `uid` are blanked out.
+- **Y** (or **+**) shows the launcher, Project+ and Peak+ versions.
 
 The boot update installs the launcher too: the first boot of a release that carries a newer one
 puts it in `SD:/apps/project+online/`. The `boot.dol` that was there before (the Project+ launcher, on
-cards set up by an older guide) is kept as `pplus_launcher.dol`, and Play starts that when
-`SD:/apps/project+/` isn't on the card.
+cards set up by an older guide) is kept as `pplus_launcher.dol`, and a `boot.elf` as
+`pplus_launcher.elf`. Play uses Project+'s `loader.dol`, from the launcher's folder or from
+`SD:/apps/project+/`.
 
 ### Uninstall
 
@@ -298,12 +302,15 @@ sh tools/fetch_upstream.sh       # Brawl Online's source at upstream.lock, and i
 sh s1/build.sh                   # -> s1/build/PPS1.rel
 sh online/wii/build.sh           # -> .build/wii/PPWNET_main.rel, PPWUPD.rel and PPWCHAT.rel
 sh online/ppo/build.sh           # -> .build/ppo/PPOnlineMain.rel
-sh launcher/build.sh             # -> .build/launcher/boot.dol, meta.xml, icon.png
+sh launcher/build.sh             # -> .build/launcher/boot.dol, meta.xml, icon.png, textures.tpl
 sh tools/package_release.sh      # all of it, packed as .build/release/peak-plus-<commit>.zip
 ```
 
-The launcher is a Homebrew Channel app built with devkitPPC and libogc: `launcher/build.sh` uses
-devkitPPC when `DEVKITPPC` is set, and devkitPro's `devkitpro/devkitppc` Docker image otherwise.
+The launcher is Project+'s launcher (iGlitch's Brawl Mod Launcher) with Peak+ built in
+(`launcher/source/PeakPlus/`), a Homebrew Channel app built with devkitPPC and libogc:
+`launcher/build.sh` uses devkitPPC when `DEVKITPPC` is set, and devkitPro's `devkitpro/devkitppc`
+Docker image otherwise. Its look is `launcher/textures/`: `launcher/tools/tpl.py build
+launcher/textures/textures.scf launcher/textures/textures.tpl` packs the PNGs there.
 
 The tests check Peak+'s match code against Brawl Online's own, compiled from `upstream/`. They need
 Windows and Visual Studio 2022 or newer:
@@ -320,7 +327,7 @@ online\match\test\build_tests.cmd
 | `online/chat/` | Brawl Online's chat, in C |
 | `online/wii/` | The Wii side and its build script |
 | `online/ppo/` | The build for `PPOnlineMain.rel` |
-| `launcher/` | The Peak+ launcher (Homebrew Channel app) |
+| `launcher/` | The Peak+ launcher: Project+'s launcher with Peak+ built in (Homebrew Channel app) |
 | `tools/` | Fetching upstream, packaging, signing updates, the account installer |
 
 ## License and credits

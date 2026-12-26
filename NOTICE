@@ -11,7 +11,8 @@ What a release contains
   SHA-256). PPOnlineMain.rel is Brawl Online's PPOnline plugin, built from their source
   unchanged (MIT, below). The release zip carries every licence text named here in licenses/, and
   a -source zip of this repository at the commit it was built from goes with it. No game data,
-  code or assets of Nintendo's or of the Project+ Development Team are included.
+  code or assets of Nintendo's are included, and of the Project+ Development Team's only their
+  launcher (below).
 
 Brawl Online (https://github.com/sarahkittyy/brawlonline.net, at the commit in upstream.lock)
   - PPOnline (game-code/PPOnline), MIT License (their game-code/LICENSE, "Copyright (c) 2023 Sammi
@@ -32,6 +33,16 @@ Brawl Online (https://github.com/sarahkittyy/brawlonline.net, at the commit in u
     (BSD 2-Clause License, see its LICENSE there) and picojson (BSD 2-Clause License). None of it is
     stored here or shipped. online/match/bo_gekko.c writes and reads GekkoNet's messages in
     GekkoNet's layout.
+
+Project+ launcher (Brawl Mod Launcher 2.1 by iGlitch, https://github.com/iGlitch/BrawlModLauncher)
+  The Peak+ launcher (launcher/) is Project+'s launcher, used with the Project+ team's go-ahead:
+  its source, textures, sounds and font, with Peak+ added in launcher/source/PeakPlus/ (this
+  project's code) and marked "Peak+" changes in its own files (the colour, the news line, the Update
+  and Settings screens, the about box, finding loader.dol). Its textures are re-coloured, with the
+  Peak+ logo and The Peak's mark in place of Project+'s. It carries FreeType (FreeType License or GPL-2.0, in
+  launcher/portlibs), FreeTypeGX (Armin Tamzarian, LGPL-3.0-or-later, launcher/source/Graphics/FreeTypeGX.*),
+  tinyxml2 (zlib License), L. Peter Deutsch's MD5 (zlib-style licence, in its header) and the
+  Bitstream Vera Sans Bold font (Bitstream Vera licence).
 
 Syriinge (https://github.com/Sammi-Husky/Syriinge), MIT License, Copyright (c) 2023 Sammi Husky
   PPS1 is a Syriinge plugin: s1/source/rel.cpp and s1/source/s1.cpp declare Syriinge's CoreApi
