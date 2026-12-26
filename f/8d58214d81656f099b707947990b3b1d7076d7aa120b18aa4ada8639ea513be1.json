@@ -1,0 +1,36 @@
+{
+ "format": 1,
+ "launcher": "v0.6.1",
+ "news": "New: the Peak+ launcher. Open Peak+ in the Homebrew Channel for updates, settings and logs.",
+ "files": [
+  {
+   "group": "launcher",
+   "path": "apps/project+online/boot.dol",
+   "size": 589280,
+   "sha256": "953894888c3f23192e5a6a41d6ca6f620fbc2c7c7975ea2e86771f97cf5558c9",
+   "url": "f/953894888c3f23192e5a6a41d6ca6f620fbc2c7c7975ea2e86771f97cf5558c9.dol"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/meta.xml",
+   "size": 660,
+   "sha256": "8ee8efa8fae95e6d5e050f837ca535e83f1fedd3a5257e36ccaf6db8df918825",
+   "url": "f/8ee8efa8fae95e6d5e050f837ca535e83f1fedd3a5257e36ccaf6db8df918825.xml"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/icon.png",
+   "size": 9997,
+   "sha256": "978c7429c6525f8555b1ddf88933036c381d927c806365cf299903920af48447",
+   "url": "f/978c7429c6525f8555b1ddf88933036c381d927c806365cf299903920af48447.png"
+  },
+  {
+   "group": "pps1",
+   "path": "Project+/pf/plugins/PPS1.rel",
+   "api": 7,
+   "size": 46768,
+   "sha256": "b3a6bf2ac21802581da4e1fdd26009fef29be95124ae30c222c519452bafc56c",
+   "url": "f/b3a6bf2ac21802581da4e1fdd26009fef29be95124ae30c222c519452bafc56c.rel"
+  }
+ ]
+}
