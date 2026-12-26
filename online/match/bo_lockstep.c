@@ -8,6 +8,8 @@
 #define INPUT_RETRY_MS 40u    /* NetStats::INPUT_RETRY_INTERVAL */
 #define NET_CHECK_MS 500u     /* NetStats::NET_CHECK_DELAY */
 #define DISCONNECT_MS 5000u   /* NetStats::DISCONNECT_TIMEOUT */
+#define DISCONNECT_MSGS 5u    /* MessageSystem::NUM_DISCONNECT_MSGS */
+#define DISCONNECT_MSG_MS 200 /* NetStats::DISCONNECT_MSG_DELAY */
 #define LOCAL_STALL_MS 1000u  /* MessageSystem::LOCAL_STALL_GRACE */
 #define HEALTH_PER_POLL 2u
 #define FRAMES_PER_MSG (BO_GEKKO_MAX_RAW_INPUTS / BO_LS_INPUT)
@@ -260,6 +262,12 @@ int bo_ls_poll(BoLockstep *ls, uint32_t now_ms)
 		if (m)
 			*m = sync;
 	}
+	/* SendPendingDisconnects: after the first, one each DISCONNECT_MSG_MS */
+	if (ls->disconnects_left && since(now_ms, ls->last_disconnect) >= DISCONNECT_MSG_MS &&
+	    out_msg(ls, BO_G_DISCONNECT)) {
+		--ls->disconnects_left;
+		ls->last_disconnect = now_ms;
+	}
 	if (!ls->started || !ls->link.connected)
 		return ls->state;
 	if (ls->ack_due) {
@@ -372,6 +380,9 @@ void bo_ls_disconnect(BoLockstep *ls)
 	BoGekkoMsg *m;
 	if (!ls->link.peer_magic)
 		return;
+	/* gekko_disconnect_actor: DISCONNECT_MSGS of them, the first now and the rest from bo_ls_poll,
+	 * so one lost datagram does not lose it */
 	m = out_msg(ls, BO_G_DISCONNECT);
-	(void)m;
+	ls->disconnects_left = (uint8_t)(m ? DISCONNECT_MSGS - 1 : DISCONNECT_MSGS);
+	ls->last_disconnect = ls->last_poll;
 }

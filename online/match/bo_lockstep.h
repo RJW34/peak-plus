@@ -67,6 +67,8 @@ typedef struct {
 	int32_t health_sent;     /* newest frame whose checksum went out */
 	/* timers (ms) */
 	uint32_t last_heard, last_input_send, last_net_health, last_poll;
+	uint32_t last_disconnect; /* when the last of our Disconnects went */
+	uint8_t disconnects_left; /* Disconnects still to send (bo_ls_disconnect) */
 	int32_t last_input_sent; /* local_last at the last Inputs send (-2: none yet) */
 	uint8_t started;         /* bo_ls_start ran: the running match is on */
 	uint8_t heard, ack_due, net_health_sent;
@@ -113,7 +115,8 @@ void bo_ls_last_remote(const BoLockstep *ls, uint8_t remote[BO_LS_INPUT]);
 /* Frame `frame` ended with checksum `crc` (FrameChecksum): sent at the next poll, and compared
  * with the remote's. Returns ls->state. */
 int bo_ls_checksum(BoLockstep *ls, int32_t frame, uint32_t crc);
-/* We leave (or drop the remote): one Disconnect in ls->out. */
+/* We leave (or drop the remote): a Disconnect in ls->out now, and four more from bo_ls_poll, 200 ms
+ * apart, as GekkoNet sends them. */
 void bo_ls_disconnect(BoLockstep *ls);
 
 #endif
