@@ -360,7 +360,7 @@ typedef struct {
 	BoReasmSlot reasm_slots[2]; /* keyed by address and message id: two messages in progress */
 	char end_reason[64];
 	/* counters for the caller's log */
-	uint32_t relinked, ids_moved, sync_flags;
+	uint32_t relinked, task_counter, sync_flags;
 	int relink_result;
 	/* Ranked (see the top) */
 	uint32_t extra_len;

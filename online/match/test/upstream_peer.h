@@ -1188,8 +1188,8 @@ inline void Run(bool ours_host)
       img->CopyFrom(*up_before);
       BoMem m = MemOf(*img);
       std::vector<uint32_t> scratch(BO_START_SCRATCH_WII);
-      int moved = 0;
-      bo_write_sync(&m, &ours.s->sync, scratch.data(), (uint32_t)scratch.size(), &moved);
+      uint32_t counter = 0;
+      bo_write_sync(&m, &ours.s->sync, scratch.data(), (uint32_t)scratch.size(), &counter);
       const int r = bo_apply_task_order(&m, &ours.s->task_order, scratch.data(), (uint32_t)scratch.size());
       // everything but g_GameFrame's two counters (the upstream joiner's frames ran since)
       auto now_img = std::make_unique<TestImage>();

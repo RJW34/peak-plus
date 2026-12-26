@@ -1553,7 +1553,8 @@ static int barrier(BoSession *s, uint64_t now)
 	/* joiner: the host's values (GS:13033-13058) */
 	if (hp && !s->applied && hp->at_s && hp->sync_valid && hp->holds_valid && hp->task_order_valid) {
 		Line l = {{0}, 0};
-		int port, moved = 0;
+		int port;
+		uint32_t counter = 0;
 		int32_t rtt;
 		for (port = 0; port < 4; ++port)
 			s->holds[port] = (uint16_t)(hp->holds[port] & BO_HOLD_MASK);
@@ -1561,8 +1562,8 @@ static int barrier(BoSession *s, uint64_t now)
 		s->holds_until = hp->holds_until < BO_HOLDS_AFTER_MAX ? hp->holds_until : BO_HOLDS_AFTER_MAX;
 		if (s->holds_until && hp->cd_ahead)
 			say(s, "bo_session: the host turned on live countdown input: not supported here", 0);
-		s->sync_flags = bo_write_sync(m, &hp->sync, s->env.scratch, s->env.scratch_words, &moved);
-		s->ids_moved = (uint32_t)moved;
+		s->sync_flags = bo_write_sync(m, &hp->sync, s->env.scratch, s->env.scratch_words, &counter);
+		s->task_counter = counter;
 		s->relink_result = bo_apply_task_order(m, &hp->task_order, s->env.scratch, s->env.scratch_words);
 		s->relinked = s->relink_result > 0 ? (uint32_t)s->relink_result : 0;
 		ls(&l, "bo_session: joiner applied the host's sync block (task lists relinked: ");

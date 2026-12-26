@@ -375,8 +375,10 @@ static int is_permutation(const uint32_t a[4], const uint32_t b[4])
 }
 
 /* WriteSyncBlock (GS:1808-1866) */
+static int live_tasks(const BoMem *m, uint32_t *scratch, uint32_t scratch_words);
+
 uint32_t bo_write_sync(const BoMem *m, const BoSync *b, uint32_t *scratch, uint32_t scratch_words,
-		       int *moved)
+		       uint32_t *counter)
 {
 	uint32_t flags = 0, i, app, sp;
 	const uint8_t *mine = rp(m, GAME_FRAME, BO_GAME_FRAME_SIZE);
@@ -410,10 +412,21 @@ uint32_t bo_write_sync(const BoMem *m, const BoSync *b, uint32_t *scratch, uint3
 	wr32(m, MTRAND_DEFAULT_SEED, b->rng[0]);
 	wr32(m, MTRAND_OTHER_SEED, b->rng[1]);
 	wr32(m, LIBC_RAND_NEXT, b->rng[2]);
-	wr32(m, BO_OBJECT_SERIAL_COUNTER, b->serial);
-	*moved = bo_move_task_ids(m, b->serial, scratch, scratch_words);
-	if (*moved == BO_RELINK_REFUSED)
-		flags |= BO_SYNC_IDS_REFUSED;
+	/* the host's task id counter, or above this match's tasks when theirs have ids from there up
+	 * (TaskIdCounterFrom): none of them is given another id at the barrier */
+	{
+		const int n = live_tasks(m, scratch, scratch_words);
+		uint32_t next = b->serial;
+		if (n == BO_RELINK_REFUSED)
+			flags |= BO_SYNC_IDS_REFUSED;
+		for (i = 0; n > 0 && i < (uint32_t)n; ++i) {
+			const uint32_t id = scratch[2 * i + 1] == 0xFFFFFFFFu ? 0 : scratch[2 * i + 1];
+			if (id >= next && id < KEPT_TASK_ID_BASE)
+				next = id + 1;
+		}
+		wr32(m, BO_OBJECT_SERIAL_COUNTER, next);
+		*counter = next;
+	}
 	if (start_pos_addr(m, &sp) && b->has_start_pos) {
 		uint32_t cur[4];
 		int same = 1;
@@ -610,13 +623,11 @@ int bo_apply_task_order(const BoMem *m, const BoTaskOrder *want, uint32_t *scrat
 	return failed ? -1 : changed;
 }
 
-/* MoveTaskIdsOutOf (GS:1721-1773). The tasks and their ids as read before any write go in the
- * scratch in pairs (an id that cannot be read as 0xFFFFFFFF, which is neither kept nor moved). An
- * id given out here is always below the next one tried, so "held" needs only the ids read. */
-int bo_move_task_ids(const BoMem *m, uint32_t counter, uint32_t *scratch, uint32_t scratch_words)
+/* LiveTasks: every task in the scheduler's lists and its id, in the scratch in pairs (an id that
+ * cannot be read as 0xFFFFFFFF). Their number, or BO_RELINK_REFUSED when they do not fit. */
+static int live_tasks(const BoMem *m, uint32_t *scratch, uint32_t scratch_words)
 {
-	uint32_t sched, n = 0, i, j, next = KEPT_TASK_ID_BASE;
-	int moved = 0;
+	uint32_t sched, n = 0, i, j;
 	if (!ptr32(m, TASK_SCHEDULER_PTR, &sched))
 		return 0;
 	for (i = 0; i <= SCHED_LIST_COUNT; ++i) {
@@ -637,6 +648,20 @@ int bo_move_task_ids(const BoMem *m, uint32_t counter, uint32_t *scratch, uint32
 			ok = ptr32(m, t + TASK_NEXT_OFF, &t);
 		}
 	}
+	return (int)n;
+}
+
+/* MoveTaskIdsOutOf: the tasks and their ids as read before any write (live_tasks; an unreadable id
+ * is neither kept nor moved). An id given out here is always below the next one tried, so "held"
+ * needs only the ids read. */
+int bo_move_task_ids(const BoMem *m, uint32_t counter, uint32_t *scratch, uint32_t scratch_words)
+{
+	uint32_t n, i, j, next = KEPT_TASK_ID_BASE;
+	int moved = 0;
+	const int got = live_tasks(m, scratch, scratch_words);
+	if (got <= 0)
+		return got;
+	n = (uint32_t)got;
 	for (i = 0; i < n; ++i) {
 		const uint32_t id = scratch[2 * i + 1];
 		if (id >= counter && id < KEPT_TASK_ID_BASE && !m->w(m->r.ctx, scratch[2 * i] + TASK_ID_OFF, 4))

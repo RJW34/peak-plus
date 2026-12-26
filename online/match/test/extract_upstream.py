@@ -198,6 +198,7 @@ def start_fns(up, out):
             parts.append("")
 
     parts.append('#include "upstream_prelude.h"')
+    parts.append("#include <span>  // TaskIdCounterFrom")
     parts.append("#include <deque>")
     parts.append("#include <map>")
     parts.append("#include <random>")
@@ -256,17 +257,19 @@ def start_fns(up, out):
     # R1: what a desync restart reads (the fixture's state holds them)
     emit("GameplaySession.cpp: frame records and desync recovery", [const(sess, n) for n in (
         "CHECKSUM_HISTORY", "RECOVERY_WINDOW")] + [struct(sess, "FrameRecord"), struct(sess, "RecoveryList")])
+    # the task id counter at the barrier (0.2.76): GameplayRollback's, used by WriteSyncBlock
+    emit("GameplayRollback: task ids", [const(roll_h, "KEPT_TASK_ID_BASE"), func(roll, "TaskIdCounterFrom")])
     parts.append("#include \"upstream_start_fixture.h\"  // the session state these functions read")
     emit("GameplaySession.cpp types and constants", [const(sess, n) for n in (
         "TASK_SCHEDULER_PTR", "SERIAL_COUNTER_START", "INPUT_SIZE", "GG_RECORD", "RECORD_SCREEN", "SCREEN_BITS",
         "INIT_BLOCK_OFFSET", "INIT_BLOCK_SIZE")] + [struct(sess, "TaskListKind")] + [const(sess, n) for n in (
         "TASK_LISTS", "TASK_ID_OFF", "TASK_NEXT_OFF", "SCHED_LISTS", "SCHED_LIST_COUNT", "SCHED_SUSPEND_LIST",
-        "KEPT_TASK_ID_BASE", "STAGE_PTR", "STAGE_START_POS", "STEX", "STEX_MAGIC", "STEX_STAGE", "STEX_FLAGS",
+        "STAGE_PTR", "STAGE_START_POS", "STEX", "STEX_MAGIC", "STEX_STAGE", "STEX_FLAGS",
         "STEX_KEEP_SUBSTAGE", "STEX_NO_SUBSTAGE", "MM_STAGE_KIND", "HOLD_BUTTONS", "HOLD_TYPE_SHIFT",
         "HOLD_TYPE_MASK", "HOLD_MASK")] + [struct(sess, "SyncBlock")])
     emit("GameplaySession.cpp functions", [func(sess, n) for n in (
         "WriteU32", "PinScreenSetting", "ModeMeleeAddr", "InitBlock", "ReadTaskLists", "TaskOrderNames",
-        "ApplyTaskOrder", "MoveTaskIdsOutOf", "StageStartPosAddr", "ReadSyncBlock", "WriteSyncBlock",
+        "ApplyTaskOrder", "LiveTasks", "MoveTaskIdsOutOf", "StageStartPosAddr", "ReadSyncBlock", "WriteSyncBlock",
         "MatchSeeds", "AgreedSubstage", "PinSubstage", "IsSimStart", "SampleHold", "CountdownLive",
         "CountdownSlots",
         # S4

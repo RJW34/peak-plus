@@ -93,13 +93,13 @@ void bo_read_sync(const BoMem *m, BoSync *out);
 #define BO_SYNC_GF_DIFFERS 0x1        /* g_GameFrame +0/+8/+0x10 differ from the host's (kept ours) */
 #define BO_SYNC_START_TAKEN 0x2       /* took the host's fighter start points */
 #define BO_SYNC_START_KEPT 0x4        /* the host's start points are not ours shuffled: kept ours */
-#define BO_SYNC_IDS_REFUSED 0x8       /* the task id move was refused (bo_move_task_ids -2) */
+#define BO_SYNC_IDS_REFUSED 0x8       /* too many tasks for the scratch: the host's counter as it is */
 /* WriteSyncBlock: g_GameFrame's counters (and the frame delta if finite), the app counter, RNGs,
- * serial counter, then MoveTaskIdsOutOf(serial), then the start points (only a permutation of
- * ours). *moved gets the number of task ids moved (may be 0). Each write is skipped where the
- * memory cannot be written, as Dolphin's CopyToEmu skips it. */
+ * the task id counter (TaskIdCounterFrom: the host's, or above every id of this match's tasks),
+ * then the start points (only a permutation of ours). *counter gets the task id counter written.
+ * Each write is skipped where the memory cannot be written, as Dolphin's CopyToEmu skips it. */
 uint32_t bo_write_sync(const BoMem *m, const BoSync *b, uint32_t *scratch, uint32_t scratch_words,
-		       int *moved);
+		       uint32_t *counter);
 
 /* ---- tasks (GS:1601-1773) */
 

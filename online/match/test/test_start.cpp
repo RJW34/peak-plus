@@ -792,8 +792,8 @@ void SyncBlocks()
     Up tup(*ti);
     WriteSyncBlock(tup.sys, hb);
     BoMem m = MemOf(*img);
-    int moved = 0;
-    const uint32_t flags = bo_write_sync(&m, &ob, g_scratch.data(), (uint32_t)g_scratch.size(), &moved);
+    uint32_t counter = 0;
+    const uint32_t flags = bo_write_sync(&m, &ob, g_scratch.data(), (uint32_t)g_scratch.size(), &counter);
     const std::string d = img->Diff(*ti);
     CHECKF(d.empty(), "seed %u: WriteSyncBlock memory differs at %s", seed, d.c_str());
     CHECK(!(flags & BO_SYNC_IDS_REFUSED));
@@ -802,7 +802,7 @@ void SyncBlocks()
     frames_differ += !!(flags & BO_SYNC_GF_DIFFERS);
     ++n;
   }
-  std::printf("   sync block: %d images, ReadSyncBlock and WriteSyncBlock (and its task id move) identical "
+  std::printf("   sync block: %d images, ReadSyncBlock and WriteSyncBlock (and its task id counter) identical "
               "(start points taken %d, kept %d; g_GameFrame words kept %d)\n",
               n, taken, kept, frames_differ);
 }
