@@ -23,7 +23,8 @@
 // files (apps/project+online/) are compared with the card's, and each that differs is streamed to
 // <path>.new, checked and read back like a release file, and copied over the old one, which is read back
 // again. The first time, the boot.dol it replaces (Project+'s launcher, as the setup guide copied it)
-// is kept as pplus_launcher.dol, which the launcher's Play starts. A copy cut short leaves <path>.new:
+// is kept as pplus_launcher.dol, which the launcher's Play starts, and a boot.elf beside it is moved to
+// pplus_launcher.elf (the Homebrew Channel starts boot.elf first). A copy cut short leaves <path>.new:
 // the next boot copies it again without the network (Project+'s own Homebrew Channel entry still
 // starts the game in between). Nothing in this part changes what the check reports to PPS1.
 //
@@ -761,6 +762,27 @@ bool endsWith(const char* s, const char* end)
 
 void launcherNext();
 
+// The Homebrew Channel starts boot.elf before boot.dol: one beside the launcher's boot.dol (Project+'s
+// launcher, copied with its folder) is moved to pplus_launcher.elf, or the launcher never shows.
+void retireElf(const char* dolPath)
+{
+    char elf[CARD_PATH_MAX + 16], keep[CARD_PATH_MAX + 16], line[240];
+    const int dir = (int)(strlen(dolPath) - 8);
+    sprintf(elf, "%.*sboot.elf", dir, dolPath);
+    void* f = FAFopen(elf, "r");
+    if (!f)
+        return;
+    FAFclose(f);
+    sprintf(keep, "%.*spplus_launcher.elf", dir, dolPath);
+    if (copyFile(elf, keep) && FARemove(elf) == 0)
+        sprintf(line, "launcher: %.*sboot.elf moved to pplus_launcher.elf (it starts before boot.dol)", dir - 1,
+                dolPath + 1);
+    else
+        sprintf(line, "launcher: could not move %.*sboot.elf aside: the Homebrew Channel starts it, not "
+                      "the launcher", dir - 1, dolPath + 1);
+    say(line);
+}
+
 // cf's file is in filePath (<path>.new), whole and checked: over the old one it goes.
 void launcherPlace()
 {
@@ -815,6 +837,8 @@ void launcherNext()
         u32 size;
         u8 digest[32];
         sprintf(path, "/%s", cf.path);
+        if (endsWith(cf.path, "/boot.dol"))
+            retireElf(path);
         if (hashFile(path, size, digest, 0) && size == cf.size && upd_same(digest, cf.sha256, 32))
             continue;
         sprintf(filePath, "/%s.new", cf.path);

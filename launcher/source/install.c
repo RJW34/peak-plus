@@ -388,6 +388,9 @@ static int install_launcher(void)
 	if (sd_exists(LAUNCHER_HOME "boot.dol") && !sd_exists(LAUNCHER_HOME "pplus_launcher.dol") &&
 	    !sd_contains(LAUNCHER_HOME "boot.dol", LAUNCHER_MARK))
 		sd_copy(LAUNCHER_HOME "boot.dol", LAUNCHER_HOME "pplus_launcher.dol");
+	/* the Homebrew Channel starts a boot.elf there before boot.dol: moved aside */
+	if (sd_exists(LAUNCHER_HOME "boot.elf") && !sd_exists(LAUNCHER_HOME "pplus_launcher.elf"))
+		rename("sd:/" LAUNCHER_HOME "boot.elf", "sd:/" LAUNCHER_HOME "pplus_launcher.elf");
 	for (i = 0; card_entry(card_text, card_len, i, 0, &f) == 0; ++i) {
 		if (f.group != CARD_LAUNCHER || same_hash(f.path, f.size, f.sha256))
 			continue;
