@@ -1,0 +1,43 @@
+{
+ "format": 1,
+ "launcher": "v0.7.1",
+ "news": "Works with Brawl Online 0.2.76. After an update the launcher offers to restart.",
+ "files": [
+  {
+   "group": "launcher",
+   "path": "apps/project+online/boot.dol",
+   "size": 1773792,
+   "sha256": "f28d80a823cbc35e993cf6cd9adc9273845f3883a2228aea9ae5da3e8e0ee434",
+   "url": "f/f28d80a823cbc35e993cf6cd9adc9273845f3883a2228aea9ae5da3e8e0ee434.dol"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/meta.xml",
+   "size": 691,
+   "sha256": "586c6a6b59ed35e8ff54c4fe12df366d9d603b1671a672abe5d4baa95b4a01e8",
+   "url": "f/586c6a6b59ed35e8ff54c4fe12df366d9d603b1671a672abe5d4baa95b4a01e8.xml"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/icon.png",
+   "size": 9997,
+   "sha256": "978c7429c6525f8555b1ddf88933036c381d927c806365cf299903920af48447",
+   "url": "f/978c7429c6525f8555b1ddf88933036c381d927c806365cf299903920af48447.png"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/textures.tpl",
+   "size": 396032,
+   "sha256": "1923d75c7561caa7b9ab3e5820dc7e0d9364c0fecbd9622b75140302cec943c3",
+   "url": "f/1923d75c7561caa7b9ab3e5820dc7e0d9364c0fecbd9622b75140302cec943c3.tpl"
+  },
+  {
+   "group": "pps1",
+   "path": "Project+/pf/plugins/PPS1.rel",
+   "api": 7,
+   "size": 46768,
+   "sha256": "b3a6bf2ac21802581da4e1fdd26009fef29be95124ae30c222c519452bafc56c",
+   "url": "f/b3a6bf2ac21802581da4e1fdd26009fef29be95124ae30c222c519452bafc56c.rel"
+  }
+ ]
+}
