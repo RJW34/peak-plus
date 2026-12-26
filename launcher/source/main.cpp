@@ -567,17 +567,20 @@ static inline bool IsDollZ(const u8 *buf) {
     return (buf[0x100] == 0x3C);
 }
 
-int BootHomebrew(char **argv) {
+// self: Peak+, the launcher itself again (after Update replaced it), with the arguments it started with
+int BootHomebrew(char **argv, bool self = false) {
     u32 cpu_isr;
 
     // set path to loader.dol from boot.dol executable path
     const char* lastSlash = strrchr(argv[0], '/');
-    if (lastSlash) {
+    if (self) {
+        snprintf(customDolPath, ISFS_MAXPATH, "%s", argv[0]);
+    } else if (lastSlash) {
         snprintf(customDolPath, ISFS_MAXPATH, "%.*sloader.dol", (int)(lastSlash - argv[0] + 1), argv[0]);
     }
 
     FILE* f = fopen(customDolPath, "rb");
-    if (!f) {
+    if (!f && !self) {
         // Peak+: Project+'s own loader, beside its launcher, when this folder has none
         snprintf(customDolPath, ISFS_MAXPATH, "sd:/apps/project+/loader.dol");
         f = fopen(customDolPath, "rb");
@@ -615,7 +618,7 @@ int BootHomebrew(char **argv) {
         return -1;
     }
 
-    if (!IsDollZ(EXECUTE_ADDR)) {
+    if (!IsDollZ(EXECUTE_ADDR) && !self) {
         switch (loadMethod) {
             case LOAD_AUTO:
                 if (IsUSBMounted()) {
@@ -966,6 +969,9 @@ Menu:
     }
 
     if (useNetwork){ Network_Stop(); }
+
+    if (eNextScene == SCENE_LAUNCHELF)
+        BootHomebrew(argv, true);  // Peak+: restart after an update
 
     if (eNextScene == SCENE_LAUNCHTITLE)
     {

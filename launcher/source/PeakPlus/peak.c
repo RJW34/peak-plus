@@ -84,12 +84,10 @@ int peak_update(void (*show)(const char *doing, float progress), char *result, u
 	LWP_JoinThread(thread, NULL);
 	if (inst.state == INST_FAILED)
 		snprintf(result, result_cap, "Peak+: %s", inst.error);
+	else if (inst.state == INST_DONE && inst.installed_release)
+		snprintf(result, result_cap, "Peak+ %s installed.", inst.man.version);
 	else if (inst.state == INST_DONE)
-		snprintf(result, result_cap, "%s%s%s", inst.installed_release ? "Peak+ " : "Peak+ updated.",
-			 inst.installed_release ? inst.man.version : "",
-			 inst.installed_launcher ? (inst.installed_release ? " installed. Restart the launcher to use its new version."
-									   : " Restart the launcher to use its new version.")
-						 : (inst.installed_release ? " installed." : ""));
+		snprintf(result, result_cap, "Peak+ updated.");
 	else
 		snprintf(result, result_cap, "%s", inst.summary[0][0] ? inst.summary[0] : "Peak+ is up to date.");
 	return inst.installed_launcher;

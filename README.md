@@ -182,7 +182,8 @@ versions on the card, whether an update is waiting and the release's news, then 
 - **Play** starts Project+ from the disc or USB drive, as in Project+'s launcher.
 - **Update** installs what's new for Peak+ first, with the same signed list and checks as the boot
   update: the Peak+ release, the launcher itself and, when a release needs one, a new `PPS1.rel`
-  (the old one is kept in `SD:/Project+/pf/ppwnet/backup/`). Then it runs Project+'s own update.
+  (the old one is kept in `SD:/Project+/pf/ppwnet/backup/`). When the launcher itself was updated it
+  offers to restart into the new one. Then it runs Project+'s own update.
 - **Addons** is Project+'s.
 - **Settings** has Project+'s settings, then Peak+'s: automatic updates, update channel, ranked,
   chat and the two low-latency settings, written into `ppw_net.json` with everything else in it left

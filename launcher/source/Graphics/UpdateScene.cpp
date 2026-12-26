@@ -438,12 +438,22 @@ bool CUpdateScene::Work()
 	{
 		char peakResult[200];
 		s_peakScene = this;
-		peak_update(peakShow, peakResult, sizeof(peakResult));
+		const int relaunch = peak_update(peakShow, peakResult, sizeof(peakResult));
 		fProgressPercentage = 0.0f;
 		swprintf(sInfoText, 255, L"%hs", peakResult);
 		SleepDuringWork(2500);
 		if (m_bCancelUpdate)
 			return false;
+		if (relaunch)
+		{
+			// the launcher itself was replaced: offer to start the new one now
+			m_bRestartLauncher = false;
+			showConfirmLaunchPopup = true;
+			while (showConfirmLaunchPopup && !m_bCancelUpdate)
+				SleepDuringWork(1);
+			if (m_bRestartLauncher)
+				return true;
+		}
 	}
 
 	swprintf(sInfoText, 255, L"Reading local info.xml file...");
