@@ -1,10 +1,10 @@
 {
  "format": 1,
- "serial": 22,
+ "serial": 26,
  "channel": "beta",
- "version": "v0.7.0",
- "brawlOnline": "0.2.75",
- "brawlOnlineCommit": "fe8af732341377dfdeb89cd872cbff6bc293d6b6",
+ "version": "v0.7.2",
+ "brawlOnline": "0.2.77",
+ "brawlOnlineCommit": "41240e3622081c7bf3190ba360336395034ffae8",
  "netcode": 2,
  "ppom": 15,
  "api": 7,
@@ -12,9 +12,9 @@
  "files": [
   {
    "name": "PPWNET_main.rel",
-   "size": 315776,
-   "sha256": "9f4738943e6abe131f9716820940818f30c0f896edaca88e4077f77f75a4a19b",
-   "url": "f/9f4738943e6abe131f9716820940818f30c0f896edaca88e4077f77f75a4a19b.rel"
+   "size": 316224,
+   "sha256": "9036bff2bc6616cb5b369f4e449c99208937705d182032b163ce25221ccdf70f",
+   "url": "f/9036bff2bc6616cb5b369f4e449c99208937705d182032b163ce25221ccdf70f.rel"
   },
   {
    "name": "PPWUPD.rel",
@@ -24,22 +24,22 @@
   },
   {
    "name": "PPOnlineMain.rel",
-   "size": 408608,
-   "sha256": "4fda61b8980d62f904cdcd87aa11d27a763b6d61093615bcee9afdc608962313",
-   "url": "f/4fda61b8980d62f904cdcd87aa11d27a763b6d61093615bcee9afdc608962313.rel"
+   "size": 410712,
+   "sha256": "e9e15bd12292194677ccebc58524999823db1f85eef4b8392269d87f3a18c102",
+   "url": "f/e9e15bd12292194677ccebc58524999823db1f85eef4b8392269d87f3a18c102.rel"
   }
  ],
  "extraFiles": [
   {
    "name": "PPWCHAT.rel",
-   "size": 110968,
-   "sha256": "a4098892fa96b5ecfbfeaa8add96a61d44c0d14c205b2c4177249ee9dcd68cbe",
-   "url": "f/a4098892fa96b5ecfbfeaa8add96a61d44c0d14c205b2c4177249ee9dcd68cbe.rel"
+   "size": 111912,
+   "sha256": "3382de541f68b3d0265a27cad3c5355dd5bb0ce3bd4210105c73a8c797ba4192",
+   "url": "f/3382de541f68b3d0265a27cad3c5355dd5bb0ce3bd4210105c73a8c797ba4192.rel"
   }
  ],
  "card": {
-  "size": 1438,
-  "sha256": "94b5a086b588bde94a068824a69794d5626a986d9dab0de619ff693cde763b7c",
-  "url": "f/94b5a086b588bde94a068824a69794d5626a986d9dab0de619ff693cde763b7c.json"
+  "size": 1458,
+  "sha256": "3da7d1a3b189bd75e626ff326d9fe7aea7e8dfab3d0fcebc75dfe3eef51d3ce7",
+  "url": "f/3da7d1a3b189bd75e626ff326d9fe7aea7e8dfab3d0fcebc75dfe3eef51d3ce7.json"
  }
 }
