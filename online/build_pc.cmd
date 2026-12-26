@@ -34,6 +34,13 @@ cl /nologo /W3 /O2 /DENET_PPW /DRR_TEST_ANCHORS /D_CRT_SECURE_NO_WARNINGS /FI"%B
   "%B%\src\codec\*.c" "%B%\src\ec\*.c" "%B%\src\hash\*.c" "%B%\src\int\*.c" "%B%\src\mac\*.c" ^
   "%B%\src\rand\*.c" "%B%\src\ssl\*.c" "%B%\src\symcipher\*.c" "%B%\src\x509\*.c" ^
   /Fo"%OUT%\ppo\\" /Fe"%OUT%\ppoprobe.exe" ws2_32.lib winmm.lib || exit /b 1
+rem mirrorprobe: the live mirror (mirror.c) fed a recorded game, over TCP to tools\peakplus_mirror.py
+if not exist "%OUT%\mirror" mkdir "%OUT%\mirror"
+cl /nologo /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /I"%ROOT%." ^
+  "%ROOT%tools\mirrorprobe.c" "%ROOT%mirror.c" "%ROOT%json.c" "%ROOT%ppw_net_pc.c" "%ROOT%tools\tcp_pc.c" ^
+  "%ROOT%match\bo_control.c" "%ROOT%match\bo_frame.c" "%ROOT%match\bo_gekko.c" "%ROOT%match\bo_setup_hash.c" ^
+  "%ROOT%match\bo_start.c" ^
+  /Fo"%OUT%\mirror\\" /Fe"%OUT%\mirrorprobe.exe" ws2_32.lib winmm.lib bcrypt.lib || exit /b 1
 rem httpsprobe: online/https.c (TLS 1.2 by the vendored BearSSL) over tcp_pc.c, against brawlonline.net
 if not exist "%OUT%\bearssl" mkdir "%OUT%\bearssl"
 cl /nologo /W3 /O2 /DPPW_HTTPS_MEASURE /D_CRT_SECURE_NO_WARNINGS /FI"%B%\ppw_config.h" /I"%B%\inc" /I"%B%\src" /I"%ROOT%." ^

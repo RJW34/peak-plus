@@ -30,6 +30,7 @@ extern "C" {
 #include "../p2p.h"
 #include "../ppw_net.h"
 #include "../match/bo_control.h"
+#include "../mirror.h"
 void* FAFopen(const char* path, const char* mode);
 int FAFread(void* buf, u32 size, u32 count, void* handle);
 int FAFwrite(const void* buf, u32 size, u32 count, void* handle);
@@ -274,6 +275,12 @@ bool readConfig()
     int play = 0;
     if (json_get(obj, "play", &v) == 0)
         json_bool(v, &play);
+    {
+        // "mirror": the PC that shows this Wii's online matches live (mirror.h)
+        char mirror[32];
+        str(obj, "mirror", mirror, sizeof(mirror));
+        mirror_config(mirror);
+    }
     int ranked = 1;
     if (json_get(obj, "ranked", &v) == 0)
         json_bool(v, &ranked);

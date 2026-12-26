@@ -78,7 +78,8 @@ void ppw_fast_stats(PpwFastStats *out);
 /* For the Ranked reports (ranked_report.c), whose TLS handshake takes a few tenths of a second of the
  * Wii's CPU and must never hold a frame:
  * ppw_worker_start: a thread of low priority that calls step(now_ms) every few milliseconds for the
- *   rest of the boot (the Wii: the network start's unused 16 KB stack; the PC: a Windows thread).
+ *   rest of the boot (the Wii: the network start's unused 16 KB stack; the PC: a Windows thread). A
+ *   second call adds a second job to the same thread (the mirror's, mirror.c).
  *   now_ms is the thread's own clock (ppw_time_ms is the game thread's and not safe to share). 0 when
  *   it runs, -1 when it could not start.
  * ppw_lock / ppw_unlock: the one mutex between that thread and the game's (no-ops before the thread).

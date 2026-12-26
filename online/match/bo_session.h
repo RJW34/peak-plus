@@ -109,6 +109,14 @@ typedef struct {
 	uint16_t stage, asl;
 } BoStageDecision;
 typedef BoStageDecision (*BoDecideFn)(void *ctx, uint32_t game);
+/* The live mirror's view of a match, where Brawl Online's replay recorder sees it: START when the
+ * match runs (Gprb BeginReplay; frame -1, data 0), PADS with each frame's pads as the game gets them
+ * (OnPass; 4 * BO_PAD_SIZE bytes), CRC with each frame's checksum (OnSave; one uint32_t), END when it
+ * ends (EndReplay; data: the reason). */
+/* PPOnline's SESSION: who quit (1-4, 0 none), from the pause screen */
+#define BO_SESSION_QUIT_BY 0x21Du
+enum { BO_MIRROR_START = 0, BO_MIRROR_PADS = 1, BO_MIRROR_CRC = 2, BO_MIRROR_END = 3 };
+typedef void (*BoMirrorFn)(void *ctx, int event, int32_t frame, const void *data);
 
 typedef struct {
 	BoSendFn send;
@@ -119,6 +127,7 @@ typedef struct {
 	uint32_t *scratch;    /* for the task walks: BO_START_SCRATCH_WII words on the Wii */
 	uint32_t scratch_words;
 	BoDecideFn decide;    /* Ranked's stage decider (rs_decide), or 0 */
+	BoMirrorFn mirror;    /* the live mirror (online/mirror.h), or 0 */
 } BoSessionEnv;
 
 typedef struct {

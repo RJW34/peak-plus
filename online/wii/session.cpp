@@ -40,6 +40,7 @@ extern "C" {
 #include "../ppw_net.h"
 #include "../match/bo_session.h"
 #include "../ppo_serve.h"
+#include "../mirror.h"
 void* FAFopen(const char* path, const char* mode);
 int FAFwrite(const void* buf, u32 size, u32 count, void* handle);
 int FAFclose(void* handle);
@@ -326,6 +327,8 @@ void sendFn(void*, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 int ioWaitFn(void*) { return host && host->ioStep ? host->ioStep() : 0; }
 
 void logFn(void*, const char* line) { logLine(line); }
+
+void mirrorFn(void*, int event, int32_t frame, const void* data) { mirror_event(S, event, frame, data); }
 
 u32 gameFrame() { return bo_frame_counter(&S->env.mem); }
 
@@ -755,6 +758,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     env.scratch = scratch;
     env.scratch_words = SCRATCH_WORDS;
     env.decide = c->ranked ? ppo_serve_decide : 0;  // GameSetup (ppo_serve.c, ranked_setup.c)
+    env.mirror = mirror_on() ? mirrorFn : 0;
     if (bo_session_init(S, &cfg, &env, nowUs()) != 0) {
         sprintf(why, "bo_session_init refused the config");
         S = 0;

@@ -147,7 +147,28 @@ typedef struct {
 	const uint32_t *dsr_crcs;
 } BoState;
 
+/* A replay's SETP (Gprb BeginReplay): the match's start as a replay plays it again, in the text
+ * Brawl Online writes (picojson's, keys in order; no "cd": this side never takes live countdown
+ * input). */
+typedef struct {
+	uint32_t sim, start_frame, match_index, seed, ports, local_slot, host_slot;
+	const uint8_t *init;              /* the host's init block, BO_INIT_BLOCK_SIZE bytes */
+	const uint8_t *setup_key;
+	uint32_t setup_key_len;
+	uint64_t setup_hash;
+	const BoSync *sync;               /* the host's */
+	uint32_t task_lists;              /* the host's task order */
+	const uint16_t *task_counts;
+	const char *task_packed;
+	uint8_t sync_task_order, gone, holds_valid;
+	const uint16_t *holds;            /* 4 */
+	const BoMatchSetup *match_setup;  /* when set and its game is not 0 */
+	const uint8_t *session;           /* PPOnline's SESSION as the game built the match from it */
+	uint32_t session_len;
+} BoSetp;
+
 /* Each writer returns the text's length (no NUL counted; one is written), 0 if cap is too small. */
+uint32_t bo_write_setp(const BoSetp *in, char *out, uint32_t cap);
 uint32_t bo_write_state(const BoState *st, char *out, uint32_t cap);
 uint32_t bo_write_leave(uint8_t slot, const char *why, int quality_abort, char *out, uint32_t cap);
 /* SendDesync's first message ({"t":"desync","v":1,"m":..,"f":..}, its own key order). */

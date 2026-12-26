@@ -72,9 +72,11 @@ cp online/third_party/bearssl/LICENSE.txt "$STAGE/licenses/BearSSL-MIT.txt"
 sed -n '1,/^\/\/ <https:\/\/creativecommons.org/p' online/crypto/monocypher.c > "$STAGE/licenses/Monocypher-BSD-2-Clause-or-CC0.txt"
 awk '{print} /^\/\/\/\/\/\/\/\/\/\/+$/ && ++n == 2 {exit}' online/crypto/sha256.c > "$STAGE/licenses/liblzma-sha256-public-domain.txt"
 
-# the account installers (Windows + macOS/Linux) and the safe diagnostic log collector (Windows)
+# the account installers (Windows + macOS/Linux), the safe diagnostic log collector (Windows) and the
+# mirror's receiver
 cp "$ROOT/tools/install_account.ps1" "$ROOT/tools/Install account.bat" "$ROOT/tools/install_account.sh" \
-   "$ROOT/tools/collect_logs.ps1" "$ROOT/tools/Collect logs.bat" "$ROOT/SETUP.md" "$STAGE/"
+   "$ROOT/tools/collect_logs.ps1" "$ROOT/tools/Collect logs.bat" "$ROOT/tools/peakplus_mirror.py" \
+   "$ROOT/tools/Peak+ mirror.bat" "$ROOT/SETUP.md" "$STAGE/"
 
 cat > "$STAGE/ppw_net.example.json" <<'EOF'
 {

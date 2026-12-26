@@ -22,6 +22,7 @@
 #include "ppo_serve.h"
 #include "online.h"
 #include "ranked_report.h"
+#include "mirror.h"
 #include "p2p.h"
 #include "ppw_net.h"
 #include "match/ranked_setup.h"
@@ -1229,6 +1230,7 @@ void ppo_serve_init(const PpoBlock *block, const PpoAccount *account, const PpoE
 	g.last_ms = -1;
 	g.account = g.a.server[0] && g.a.uid[0] && g.a.play_key[0];
 	g.chat = g.env.chat && g.account;
+	mirror_session_block(g.b.session, g.b.session_size);
 	if (g.account)
 		g.net = ppw_net_init() == 0 ? 1 : -1;
 	sprintf(line, "PPOM v%u: LOCAL %u bytes, SESSION %u bytes. Online as \"%s\" (code \"%s\"); %s", g.b.version,
@@ -1246,6 +1248,8 @@ void ppo_serve_init(const PpoBlock *block, const PpoAccount *account, const PpoE
 		say(line);
 		sprintf(line, "chat %s", g.chat ? "on (match groups through the online connection to mm)" : "off");
 		say(line);
+		if (mirror_on())
+			say("mirror on: online matches are sent to the PC in ppw_net.json's \"mirror\"");
 		if (ranked_allowed()) {
 			RrUrl u;
 			rr_url(g.a.accounts, &u);
@@ -1268,6 +1272,7 @@ void ppo_serve_step(void)
 	online_step();
 	chat_frame();
 	rr_frame(rr_log, 0);
+	mirror_frame(rr_log, 0);
 	ranked_step();
 	service();
 	ranked_step(); /* our extra after a step or an act, in this frame's state */

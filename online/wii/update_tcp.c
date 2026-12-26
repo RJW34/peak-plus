@@ -58,9 +58,16 @@ void DCFlushRange(void *p, uint32_t len);
 int ppw_tcp_rc;
 
 static int fd = -1;
-static int tcp = -1;
-static int tcp_state; /* 0 connecting, 1 connected, -1 failed */
-static SoAddr tcp_to;
+/* two connections (ppw_tcp_select): the Ranked reports' and the mirror's */
+static int tcps[2] = {-1, -1};
+static int tcp_states[2]; /* 0 connecting, 1 connected, -1 failed */
+static SoAddr tcp_tos[2];
+static int cur;
+#define tcp tcps[cur]
+#define tcp_state tcp_states[cur]
+#define tcp_to tcp_tos[cur]
+
+void ppw_tcp_select(int which) { cur = which & 1; }
 
 static void cache_drop(void *p, uint32_t len)
 {

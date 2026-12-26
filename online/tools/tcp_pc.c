@@ -13,8 +13,11 @@
 #include "../wii/update_tcp.h"
 
 int ppw_tcp_rc;
-static SOCKET s = INVALID_SOCKET;
-static int state = -1;
+static SOCKET sks[2] = {INVALID_SOCKET, INVALID_SOCKET};
+static int states[2] = {-1, -1};
+static int cur;
+
+void ppw_tcp_select(int which) { cur = which & 1; }
 
 static int failed(void)
 {
@@ -35,16 +38,16 @@ int ppw_tcp_open(int top_fd, uint32_t host, uint16_t port)
 			return -1;
 		started = 1;
 	}
-	s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	if (s == INVALID_SOCKET || ioctlsocket(s, FIONBIO, &nb))
+	sks[cur] = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (sks[cur] == INVALID_SOCKET || ioctlsocket(sks[cur], FIONBIO, &nb))
 		return failed();
 	memset(&a, 0, sizeof(a));
 	a.sin_family = AF_INET;
 	a.sin_port = htons(port);
 	a.sin_addr.s_addr = host;
-	state = 0;
-	if (connect(s, (struct sockaddr *)&a, sizeof(a)) == 0)
-		state = 1;
+	states[cur] = 0;
+	if (connect(sks[cur], (struct sockaddr *)&a, sizeof(a)) == 0)
+		states[cur] = 1;
 	else if (WSAGetLastError() != WSAEWOULDBLOCK) {
 		failed();
 		ppw_tcp_close();
@@ -57,35 +60,35 @@ int ppw_tcp_connected(void)
 {
 	fd_set w, e;
 	struct timeval tv = {0, 0};
-	if (s == INVALID_SOCKET)
+	if (sks[cur] == INVALID_SOCKET)
 		return -1;
-	if (state != 0)
-		return state;
+	if (states[cur] != 0)
+		return states[cur];
 	FD_ZERO(&w);
 	FD_ZERO(&e);
-	FD_SET(s, &w);
-	FD_SET(s, &e);
+	FD_SET(sks[cur], &w);
+	FD_SET(sks[cur], &e);
 	if (select(0, NULL, &w, &e, &tv) < 0)
 		return failed();
-	if (FD_ISSET(s, &e)) {
+	if (FD_ISSET(sks[cur], &e)) {
 		int err = 0, n = sizeof(err);
-		getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &n);
+		getsockopt(sks[cur], SOL_SOCKET, SO_ERROR, (char *)&err, &n);
 		ppw_tcp_rc = err;
-		state = -1;
-	} else if (FD_ISSET(s, &w)) {
-		state = 1;
+		states[cur] = -1;
+	} else if (FD_ISSET(sks[cur], &w)) {
+		states[cur] = 1;
 	}
-	return state;
+	return states[cur];
 }
 
 int ppw_tcp_send(const void *data, uint32_t len)
 {
 	int r;
-	if (s == INVALID_SOCKET || state != 1)
+	if (sks[cur] == INVALID_SOCKET || states[cur] != 1)
 		return -1;
-	if (len > 512) /* as the Wii's, which copies through a 512-byte buffer */
+	if (len > 512) /* as the Wii'sks[cur], which copies through a 512-byte buffer */
 		len = 512;
-	r = send(s, (const char *)data, (int)len, 0);
+	r = send(sks[cur], (const char *)data, (int)len, 0);
 	if (r == SOCKET_ERROR)
 		return WSAGetLastError() == WSAEWOULDBLOCK ? 0 : failed();
 	return r;
@@ -94,11 +97,11 @@ int ppw_tcp_send(const void *data, uint32_t len)
 int ppw_tcp_recv(void *buf, uint32_t cap)
 {
 	int r;
-	if (s == INVALID_SOCKET || state != 1)
+	if (sks[cur] == INVALID_SOCKET || states[cur] != 1)
 		return -1;
-	if (cap > 2048) /* as the Wii's 2,048-byte receive buffer */
+	if (cap > 2048) /* as the Wii'sks[cur] 2,048-byte receive buffer */
 		cap = 2048;
-	r = recv(s, (char *)buf, (int)cap, 0);
+	r = recv(sks[cur], (char *)buf, (int)cap, 0);
 	if (r == 0)
 		return -2;
 	if (r == SOCKET_ERROR)
@@ -108,8 +111,8 @@ int ppw_tcp_recv(void *buf, uint32_t cap)
 
 void ppw_tcp_close(void)
 {
-	if (s != INVALID_SOCKET)
-		closesocket(s);
-	s = INVALID_SOCKET;
-	state = -1;
+	if (sks[cur] != INVALID_SOCKET)
+		closesocket(sks[cur]);
+	sks[cur] = INVALID_SOCKET;
+	states[cur] = -1;
 }

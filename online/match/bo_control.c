@@ -218,6 +218,76 @@ static void sync_json(JsonOut *o, const BoSync *b)
 	ch(o, '}');
 }
 
+/* The task lists: per list an array of its names */
+static void tasks_json(JsonOut *o, uint32_t lists, const uint16_t *counts, const char *const *names, const char *packed)
+{
+	uint32_t l, k, at = 0;
+	ch(o, '[');
+	for (l = 0; l < lists; ++l) {
+		if (l)
+			ch(o, ',');
+		ch(o, '[');
+		for (k = 0; k < counts[l]; ++k) {
+			if (k)
+				ch(o, ',');
+			if (names) {
+				str(o, names[at++]);
+			} else {
+				str(o, packed);
+				packed += strlen(packed) + 1;
+			}
+		}
+		ch(o, ']');
+	}
+	ch(o, ']');
+}
+
+uint32_t bo_write_setp(const BoSetp *in, char *out, uint32_t cap)
+{
+	JsonOut o;
+	int first = 1, i;
+	uint32_t holds[4];
+
+	jo_init(&o, out, cap);
+	ch(&o, '{');
+	kbool(&o, "gone", in->gone, &first);
+	for (i = 0; i < 4; ++i)
+		holds[i] = in->holds_valid ? in->holds[i] : 0;
+	key(&o, "holds", &first);
+	nums(&o, holds, 4);
+	knum(&o, "host_slot", in->host_slot, &first);
+	khex(&o, "init", in->init, BO_INIT_BLOCK_SIZE, &first);
+	knum(&o, "local_slot", in->local_slot, &first);
+	knum(&o, "match_index", in->match_index, &first);
+	if (in->match_setup && in->match_setup->game != 0) {
+		key(&o, "match_setup", &first);
+		setup_json(&o, in->match_setup);
+	}
+	knum(&o, "ports", in->ports, &first);
+	knum(&o, "seed", in->seed, &first);
+	khex(&o, "session", in->session, in->session_len, &first);
+	{
+		/* "%016x", not hex bytes: the same text for a big-endian u64 */
+		static const char hex[] = "0123456789abcdef";
+		char t[17];
+		for (i = 0; i < 16; ++i)
+			t[i] = hex[(in->setup_hash >> (60 - 4 * i)) & 15];
+		t[16] = 0;
+		kstr(&o, "setup_hash", t, &first);
+	}
+	khex(&o, "setup_key", in->setup_key, in->setup_key_len, &first);
+	knum(&o, "sim", in->sim, &first);
+	knum(&o, "start_frame", in->start_frame, &first);
+	key(&o, "sync", &first);
+	sync_json(&o, in->sync);
+	kbool(&o, "sync_task_order", in->sync_task_order, &first);
+	key(&o, "tasks", &first);
+	tasks_json(&o, in->task_lists, in->task_counts, 0, in->task_packed);
+	knum(&o, "v", 1, &first);
+	ch(&o, '}');
+	return done(&o);
+}
+
 uint32_t bo_write_state(const BoState *st, char *out, uint32_t cap)
 {
 	JsonOut o;
@@ -308,27 +378,8 @@ uint32_t bo_write_state(const BoState *st, char *out, uint32_t cap)
 	}
 	kstr(&o, "t", "st", &first);
 	if (barrier_sync) {
-		uint32_t l, k, at = 0;
-		const char *packed = st->task_packed;
 		key(&o, "tasks", &first);
-		ch(&o, '[');
-		for (l = 0; l < st->task_lists; ++l) {
-			if (l)
-				ch(&o, ',');
-			ch(&o, '[');
-			for (k = 0; k < st->task_counts[l]; ++k) {
-				if (k)
-					ch(&o, ',');
-				if (st->task_names) {
-					str(&o, st->task_names[at++]);
-				} else {
-					str(&o, packed);
-					packed += strlen(packed) + 1;
-				}
-			}
-			ch(&o, ']');
-		}
-		ch(&o, ']');
+		tasks_json(&o, st->task_lists, st->task_counts, st->task_names, st->task_packed);
 	}
 	knum(&o, "v", 1, &first);
 	knum(&o, "winner", st->winner, &first);

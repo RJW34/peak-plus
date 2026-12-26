@@ -309,18 +309,22 @@ void ppw_free(void *p)
 static uint8_t worker_thread[0x400] __attribute__((aligned(32))); /* OSThread is 0x318 bytes */
 static uint32_t worker_mutex[8] __attribute__((aligned(32)));    /* OSMutex is 0x18 bytes */
 static volatile int worker_up;
-static void (*worker_step)(uint32_t now_ms);
+/* its jobs (the Ranked reports', the mirror's), each called every pass */
+static void (*volatile worker_steps[2])(uint32_t now_ms);
+static volatile int worker_count;
 
 static void *worker_main(void *arg)
 {
 	uint32_t last = OSGetTick(), ms = 0, rem = 0;
+	int i;
 	(void)arg;
 	for (;;) {
 		uint32_t t = OSGetTick(), d = t - last + rem;
 		last = t;
 		ms += d / TICKS_PER_MS;
 		rem = d % TICKS_PER_MS;
-		worker_step(ms);
+		for (i = 0; i < worker_count; ++i)
+			worker_steps[i](ms);
 		OSSleepTicks((int64_t)(4 * TICKS_PER_MS));
 	}
 	return 0;
@@ -328,10 +332,19 @@ static void *worker_main(void *arg)
 
 int ppw_worker_start(void (*step)(uint32_t now_ms))
 {
-	if (worker_up || !setup())
+	if (worker_up) {
+		/* a second job for the running thread */
+		if (worker_count >= 2)
+			return -1;
+		worker_steps[worker_count] = step;
+		++worker_count;
+		return 0;
+	}
+	if (!setup())
 		return -1;
 	OSInitMutex(worker_mutex);
-	worker_step = step;
+	worker_steps[0] = step;
+	worker_count = 1;
 	if (!OSCreateThread((OSThread *)worker_thread, worker_main, 0, start_stack + STACK_SIZE, STACK_SIZE, 30, 1))
 		return -1;
 	worker_up = 1;

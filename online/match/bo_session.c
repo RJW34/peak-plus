@@ -27,7 +27,7 @@
 /* PPOnline's SESSION bytes the game writes at a pause-screen (or Unranked client-pause) quit that
  * ends the match for everyone: the quitter's port + 1, and 1 when L+R+Y were held with it or up to
  * 10 frames after (P+'s salty runback). GameBridge.h:58-70, ppom.h:896-902. */
-#define SESSION_QUIT_BY 0x21Du
+#define SESSION_QUIT_BY BO_SESSION_QUIT_BY
 #define SESSION_QUIT_RUNBACK 0x21Eu
 #define MAX_ROLLBACK_FRAMES 7     /* GS: the desync's recovery list ends this far behind */
 #define QUALITY_INTERVAL 150      /* PeerData.h QUALITY_INTERVAL_FRAMES */
@@ -1008,6 +1008,8 @@ static void end_running(BoSession *s, const char *reason)
 	int report = 0;
 	uint32_t dmg[4], stk[4];
 	uint8_t winner = 0xFF;
+	if (s->env.mirror && s->phase == BO_PH_RUNNING)
+		s->env.mirror(s->env.ctx, BO_MIRROR_END, -1, reason);
 	memset(&res, 0, sizeof(res));
 	res.quitter = res.winner = 0xFF;
 	res.game = next_game(s);
@@ -1695,6 +1697,8 @@ static int countdown(BoSession *s, uint64_t now)
 		memset(s->q_cause_debt, 0, sizeof(s->q_cause_debt));
 		for (i = 0; i < BO_REC_RING; ++i)
 			s->rec[i].frame = -1;
+		if (s->env.mirror)
+			s->env.mirror(s->env.ctx, BO_MIRROR_START, -1, 0);
 		return running(s, now);
 	}
 	if (s->peer_left) {
@@ -1986,6 +1990,8 @@ static int running(BoSession *s, uint64_t now)
 			memcpy(rec->damage, dmg, sizeof(rec->damage));
 			memcpy(rec->stocks, stk, sizeof(rec->stocks));
 			bo_ls_checksum(r, frame - 1, rec->checksum ^ (s->test_bad_crc == (uint32_t)frame ? 1u : 0u));
+			if (s->env.mirror)
+				s->env.mirror(s->env.ctx, BO_MIRROR_CRC, frame - 1, &rec->checksum);
 		}
 		s->crc_done = frame - 1;
 		if (r->state == BO_LS_DESYNC && !s->desync_told) {
@@ -2069,6 +2075,8 @@ static int running(BoSession *s, uint64_t now)
 		++s->wait_hist[us <= 2000u ? 0 : us <= 8000u ? 1 : us <= FRAME_US ? 2 : us <= 2 * FRAME_US ? 3 : 4];
 	}
 	running_pads(s, local, remote, frame);
+	if (s->env.mirror)
+		s->env.mirror(s->env.ctx, BO_MIRROR_PADS, frame, s->pads);
 	bo_ls_advance(r);
 	++s->run_frames;
 	match_quality(s, frame, now);

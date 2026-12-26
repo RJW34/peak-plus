@@ -240,6 +240,23 @@ match falls out of sync. The Wii Remote's HOME menu hasn't been tested with Peak
 The quit and the runback are Project+'s and Brawl Online's own. (On a Wii Remote, Brawl Online uses
 B+1+2+PLUS to quit and adds MINUS for the runback, but see above.)
 
+### Streaming a Wii's games
+
+A Wii can send each online game it plays to a PC on the same network, which shows it live in Brawl
+Online's replay player, a few seconds behind. Capture that window in OBS: no capture card needed.
+
+1. On the PC, install Brawl Online and play one replay from its launcher, so its replay player is
+   set up. You also need [Python 3](https://www.python.org/downloads/).
+2. Double-click **Peak+ mirror.bat** (in the release zip). It waits for Wiis on port 51450. If
+   Windows asks, let Python through the firewall on private networks.
+3. Put the PC's local address (`ipconfig` shows it) into the Wii's `SD:/Project+/ppw_net.json`:
+   `"mirror": "192.168.0.20"`. Add `:port` after it if you started the mirror with `--port`.
+4. Play online as usual. When a game starts, the replay player opens on the PC and follows it. The
+   window stays open between games, so one capture covers a whole set. Each Wii gets its own window,
+   and every game is also saved as a `.brep` in `Documents\Peak+ mirror`.
+
+Only online games can be shown for now, not games played offline on one Wii.
+
 ## Troubleshooting
 
 Peak+ writes what it does to text files in `SD:/Project+/`. It only writes them outside matches, so

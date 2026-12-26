@@ -244,13 +244,16 @@ void ppw_fast_stats(PpwFastStats *out) { *out = fast; }
 
 static CRITICAL_SECTION worker_lock;
 static volatile LONG worker_up;
-static void (*worker_step)(uint32_t now_ms);
+static void (*volatile worker_steps[2])(uint32_t now_ms);
+static volatile LONG worker_count;
 
 static DWORD WINAPI worker_main(LPVOID arg)
 {
+	LONG i;
 	(void)arg;
 	for (;;) {
-		worker_step((uint32_t)GetTickCount64());
+		for (i = 0; i < worker_count; ++i)
+			worker_steps[i]((uint32_t)GetTickCount64());
 		Sleep(4);
 	}
 }
@@ -258,10 +261,16 @@ static DWORD WINAPI worker_main(LPVOID arg)
 int ppw_worker_start(void (*step)(uint32_t now_ms))
 {
 	HANDLE t;
-	if (worker_up)
-		return -1;
+	if (worker_up) {
+		if (worker_count >= 2)
+			return -1;
+		worker_steps[worker_count] = step;
+		InterlockedIncrement(&worker_count);
+		return 0;
+	}
 	InitializeCriticalSection(&worker_lock);
-	worker_step = step;
+	worker_steps[0] = step;
+	worker_count = 1;
 	worker_up = 1;
 	t = CreateThread(NULL, 0, worker_main, NULL, 0, NULL);
 	if (!t) {
