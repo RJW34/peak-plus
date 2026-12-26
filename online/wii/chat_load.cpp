@@ -22,6 +22,7 @@ extern "C" {
 #include "../online.h"
 #include "../ppw_net.h"
 #include "../third_party/bearssl/inc/bearssl_hash.h"
+int32_t ppo_serve_ping_ms(void);  // ppo_serve.h
 void* FAFopen(const char* path, const char* mode);
 int FAFread(void* buf, u32 size, u32 count, void* handle);
 int FAFclose(void* handle);
@@ -48,7 +49,7 @@ const u32 REL_ID = 21302;               // online/wii/build.sh
 const u32 FILE_MAX = 128 * 1024;        // PPWCHAT.rel is about 111 KB
 
 typedef const PpwChat* (*ChatPrologFn)(const PpwChatHost*);
-const PpwChatHost HOST = {PPW_CHAT_MAGIC, PPW_CHAT_VERSION, online_send, ppw_log, ppw_time_ms};
+const PpwChatHost HOST = {PPW_CHAT_MAGIC, PPW_CHAT_HOST_PING, online_send, ppw_log, ppw_time_ms, ppo_serve_ping_ms};
 
 // A whole file into buf: its length, or -1 when it is not there.
 int readFile(const char* path, void* buf, u32 cap)

@@ -20,7 +20,7 @@
 // instruction cache line).
 //
 // Shown only when the main module says the player is on an online CSS (LOCAL.screen 2 or 4) and the
-// scene is scSelctCharacter, never in a match. Compiled with hardware floats (the game's GX and MTX
+// scene is scSelctCharacter. In an online match only the ping is drawn (the host's ping_ms). Compiled with hardware floats (the game's GX and MTX
 // functions take float arguments in FPRs); the rest of the module is soft-float C with no floats.
 //
 // Quick chat (upstream core/src/Online/QuickChat.cpp, core/ui/src/QuickChatUI.cpp): the 16 messages
@@ -57,6 +57,7 @@ namespace {
 
 const PpwChatHost* host;
 bool shown;      // this frame: on an online CSS, not in a match
+bool inMatch;    // this frame: an online match is being played (the ping is drawn over it)
 u32 frames;      // loop tops since the module was linked
 bool hookTried;
 
@@ -257,35 +258,39 @@ const GxBeginFn GX_BEGIN = (GxBeginFn)0x801F1088;
 
 const int FONT_SYSTEM = 4;  // the resident system font (0x80497E44), P+'s Code Menu's
 const float SCREEN_W = 640.0f, SCREEN_H = 480.0f;
-// Where: a dark band across the top of the CSS, the newest lines at its bottom (placement to be
-// checked on screen: CHAT_PLAN "C2 as built", what the Dolphin run must check).
-const float BOX_X0 = 16.0f, BOX_X1 = 624.0f, BOX_TOP = 8.0f, PAD = 4.0f;
+// Where: a dark band across the top of the CSS, the newest lines at its bottom, inside the part of
+// the picture a TV shows (a TV crops about 5% off each edge; Dolphin shows all of it).
+const float BOX_X0 = 32.0f, BOX_X1 = 608.0f, BOX_TOP = 24.0f, PAD = 4.0f;
 const float SCALE = 0.5f;
 const float ROW_H_DEFAULT = 18.0f;
 const u32 BOX_RGBA = 0x000000A0;
 const u32 TEXT_RGBA = 0xFFFFFFFF, SYSTEM_RGBA = 0xB4B4B4FF;
 const u32 NAME_RGBA[4] = {0xFF6A6AFF, 0x6AA8FFFF, 0xFFD24AFF, 0x6AE06AFF};  // by joining order
 const u32 MAX_ROWS = 6, ROW_CHARS = 112;
+const float PING_X = 32.0f, PING_Y = 24.0f, PING_SCALE = 0.5f;
+const u32 PING_RGBA = 0xE6E6E6FF;
 
 bool isPtr(u32 p) { return (p >= 0x80000000 && p < 0x81800000) || (p >= 0x90000000 && p < 0x94000000); }
 void setU32(u32 off, u32 v) { *(u32*)(cw + off) = v; }
 void setF32(u32 off, float v) { *(float*)(cw + off) = v; }
 float getF32(u32 off) { return *(float*)(cw + off); }
 
-bool inCss()
+bool inScene(const char* scene)
 {
     const u32 mgr = *(u32*)0x805A0060;  // gfSceneManager
     if (!isPtr(mgr) || !isPtr(*(u32*)(mgr + 4)))
         return false;
     const u32 name = **(u32**)(mgr + 4);
-    static const char css[] = "scSelctCharacter";
     if (!isPtr(name))
         return false;
-    for (u32 i = 0; i < sizeof(css); i++)
-        if (((const char*)name)[i] != css[i])
+    for (u32 i = 0;; i++) {
+        if (((const char*)name)[i] != scene[i])
             return false;
-    return true;
+        if (!scene[i])
+            return true;
+    }
 }
+bool inCss() { return inScene("scSelctCharacter"); }
 
 // The screen setting: gmGlobalRecord (GameGlobal 0x805A00E0 +0x24) +0x838, bits 0xC0 (16:9).
 float aspectX()
@@ -773,8 +778,40 @@ u32 drawWorst, drawFrames;
 
 }  // namespace
 
+// The ping over an online match, at the top left inside what a TV shows, as Dolphin shows its own.
+void drawPing()
+{
+    const int ms = host->version >= PPW_CHAT_HOST_PING && host->ping_ms ? host->ping_ms() : -1;
+    if (ms < 0 || !inScene("scMelee"))
+        return;
+    char text[16];
+    sprintf(text, "%d ms", ms > 999 ? 999 : ms);
+    begin2D();
+    const float aspect = aspectX();
+    cw[0x42] = 0xFF;  // alpha
+    cw[0x43] = 0;     // proportional
+    setF32(0x24, PING_SCALE * aspect);
+    setF32(0x28, PING_SCALE);
+    setF32(0x50, 1.0f);
+    setF32(0x5C, 1.0f);        // edge width
+    setU32(0x60, 0x000000FF);  // edge colour
+    colour(PING_RGBA);
+    setF32(0x2C, PING_X);
+    setF32(0x30, PING_Y);
+    setF32(0x34, 0);
+    CW_SETUP_GX(cw);
+    GX_Z_MODE(0, 7, 0);
+    GX_CULL_MODE(0);
+    for (const char* c = text; *c; c++)
+        CW_PRINT(cw, (u16)(u8)*c);
+}
+
 extern "C" void ppwchat_draw()
 {
+    if (inMatch) {
+        drawPing();
+        return;
+    }
     if (!shown || !inCss())
         return;
     const ChatState* st = chat_member_state();
@@ -894,6 +931,7 @@ void frame(int online, int in_match, int css)
         drawWorst = drawFrames = 0;
     }
     shown = now;
+    inMatch = in_match != 0;
     if (!hookTried && !in_match && ++frames >= HOOK_AFTER) {
         hookTried = true;
         installHook("draw", DRAW_AT, DRAW_WORD, DRAW_NEXT, ppwchat_draw);

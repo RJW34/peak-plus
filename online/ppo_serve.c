@@ -486,6 +486,14 @@ static void online_step(void)
 	}
 }
 
+int32_t ppo_serve_ping_ms(void)
+{
+	const BoSession *s = g.session;
+	if (!s || s->peer_left || s->phase < BO_PH_BARRIER || s->phase > BO_PH_RUNNING || s->peer.rtt.rtt_us < 0)
+		return -1;
+	return (s->peer.rtt.rtt_us + 500) / 1000;
+}
+
 /* Chat's frame, every loop top: its deferred work while the connection is up,
  * none of it public-key in a match; drawn on the online CSS (LOCAL.screen 2, or 4 in a set). */
 static void chat_frame(void)

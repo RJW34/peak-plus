@@ -16,6 +16,9 @@
 
 #define PPW_CHAT_MAGIC 0x50574348u /* "PWCH" */
 #define PPW_CHAT_VERSION 1u
+/* A host of this version or later has ping_ms. The module takes any host from version 1 on, and the
+ * host any module of PPW_CHAT_VERSION (a hand-installed module may be older than the slot's main). */
+#define PPW_CHAT_HOST_PING 2u
 
 /* What the chat member needs from its owner. */
 typedef struct {
@@ -26,6 +29,9 @@ typedef struct {
 	void (*log)(const char *line);
 	/* Milliseconds of a monotonic clock (ppw_time_ms). */
 	uint32_t (*time_ms)(void);
+	/* From version PPW_CHAT_HOST_PING: the round trip to the other player in milliseconds while an
+	 * online match is being played, -1 otherwise (drawn over the match, as Dolphin shows its ping). */
+	int32_t (*ping_ms)(void);
 } PpwChatHost;
 
 typedef struct {

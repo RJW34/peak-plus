@@ -91,6 +91,9 @@ void ppo_serve_step(void);
 /* For logs and tests: the search's state (PPOM MmState 0-5) and the session, 0 none. */
 int ppo_serve_mm_state(void);
 const BoSession *ppo_serve_session(void);
+/* The smoothed round trip to the other player in ms while a match is played (barrier to its end),
+ * -1 when there is none or it is not measured yet. */
+int32_t ppo_serve_ping_ms(void);
 
 /* The session's stage decider for a Ranked set (BoSessionEnv.decide): ranked_setup.c's rs_decide. */
 BoStageDecision ppo_serve_decide(void *ctx, uint32_t game);

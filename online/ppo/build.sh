@@ -42,8 +42,15 @@ if [ -f "$UP/tools/gamecode/rank_badge_art.py" ]; then
   rm -rf "$OUT/tools"
 fi
 
+# The one change from upstream's source: the account names under the damage panels sit a little higher
+# and smaller. Dolphin shows the whole picture; a TV crops the bottom edge, where upstream's names end
+# (line 449 down to about 465 of 480). Drawing only: nothing the match computes changes.
+H="$SRC/PPOnline/source/match_hud.cpp"
+grep -q 'NAME_TOP = 449.0f;' "$H" && grep -q 'NAME_SCALE = 0.45f;' "$H" || { echo "match_hud.cpp: the name placement changed upstream; check it on a TV"; exit 1; }
+sed -i 's/NAME_TOP = 449\.0f;/NAME_TOP = 444.0f;/; s/NAME_SCALE = 0\.45f;/NAME_SCALE = 0.42f;/' "$H"
+
 # Project+ only. The switches go in through the compiler command (make's command-line CC/CXX win
-# over the Makefile's own), so the source is built exactly as upstream ships it.
+# over the Makefile's own).
 P="-DPPON_BRAWLEX=0 -DPPON_OLD_STAGE_SELECT=0 -DPPON_MOVED_ROSTER=0 -DPPON_MODELS_BY_NAME=0 -DPPON_OWN_BOOT=0"
 P="$P -DPPON_WORD_BUTTONS=0 -DPPON_RESTORE_ONLINE=0 -DPPON_REBUILD_RULES=0 -DPPON_OTHER_FONTS=0"
 export TOPDIR="$SRCM" LIB="$SRCM/lib" SYRIINGE="$SRCM/lib/Syriinge" TOOLS="$SRCM/tools"
