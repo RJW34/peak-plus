@@ -1,9 +1,9 @@
 {
  "format": 1,
- "serial": 24,
+ "serial": 25,
  "channel": "stable",
  "version": "v0.7.1",
- "brawlOnline": "0.2.76",
+ "brawlOnline": "0.2.77",
  "brawlOnlineCommit": "41240e3622081c7bf3190ba360336395034ffae8",
  "netcode": 2,
  "ppom": 15,
