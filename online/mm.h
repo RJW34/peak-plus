@@ -13,6 +13,7 @@
 #define PPW_MM_H
 
 #include <stdint.h>
+#include "json.h"
 
 typedef enum {
 	MM_IDLE,
@@ -121,6 +122,8 @@ int mm_build_ticket(char *out, uint32_t cap, const MmConfig *config, const MmUse
                     const char *target_code, const char *lan_address);
 /* Exposed for tests: fills result from a get-ticket-resp; 0 on a match, else error is set (also for
  * rules this client cannot play: Matchmaking.cpp refuses the match then). */
+/* a message's "rules" (a ticket's or a room's); -1 with error for rules this Wii does not play */
+int mm_parse_rules(JsonSpan msg, MmRules *rules, char *error, uint32_t error_cap);
 int mm_parse_ticket_resp(const char *text, uint32_t len, MmResult *result, char *error, uint32_t error_cap);
 
 #endif

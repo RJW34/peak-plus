@@ -110,6 +110,13 @@ enum { MODE_RANKED = 0, MODE_UNRANKED = 1, MODE_DIRECT = 2, MODE_TEAMS = 3 };
 #define S_RULES 0x220
 #define S_PLAY 0x240
 #define RP_ANYONE_PICKS 0x36
+#define RP_VALID 0
+#define RP_BEST_OF 1
+#define RP_CHOICE 2
+#define RP_CUSTOM 3
+#define RP_CODE 4
+#define RP_NAME 0x0C
+#define RP_WINNER 0x35
 #define S_STAGES 0x280
 #define S_SPECIAL 0x2C0    /* v9: MatchRules SpecialBytes (8 rows, the stamina type), then BrawlRulesBytes at +0x26 */
 #define SPX_STAMINA_TYPE 8
@@ -1262,7 +1269,31 @@ static void read_lock(BoSession *s)
 /* GB PutRoom: the room into SESSION, by slot (= in-game port). Without a room game's session,
  * `game` is the room's next game number and the stage pickers are the last room game's; with one,
  * its game 1 is the room's game. */
-static void put_room(uint8_t *o, const RoomView *v, const BoLobby *lb)
+/* the session's rules (MatchRules SessionBytes), a ticket's or a room's */
+static void put_rules(uint8_t *o, const MmRules *ru, uint32_t size)
+{
+	uint8_t *b = o + S_RULES;
+	b[0] = 1;
+	b[1] = ru->style;
+	b[2] = ru->stocks;
+	b[3] = ru->time_minutes;
+	b[4] = ru->damage_ratio;
+	b[5] = ru->team_attack != 0;
+	b[6] = ru->pause_normal != 0;
+	b[7] = ru->item_frequency;
+	memcpy(b + 8, ru->item_switch, 8);
+	b[0x10] = ru->hazards != 0;
+	b[0x11] = ru->auto_l_cancel != 0;
+	b[0x12] = ru->input_assist != 0;
+	memcpy(b + 0x18, ru->hazard_stages, MM_HAZARD_STAGES);
+	/* v9: SpecialBytes: no special row (mm.c refuses rules with one), stamina type 1 (the
+	 * game's set rule +7 = type - 1); BrawlRulesBytes all 0 (score display off, damage gauge
+	 * on, no MK stage clause: mm.c refuses the others) */
+	if (g.b.version >= 9 && size > S_SPECIAL + SPX_STAMINA_TYPE)
+		o[S_SPECIAL + SPX_STAMINA_TYPE] = 1;
+}
+
+static void put_room(uint8_t *o, const RoomView *v, const BoLobby *lb, uint32_t size)
 {
 	const int session = lb && g.room_game;
 	int i, k;
@@ -1316,6 +1347,23 @@ static void put_room(uint8_t *o, const RoomView *v, const BoLobby *lb)
 	o[S_ROOM_HOST] = (uint8_t)(v->host ? v->host - 1 : 0xFF);
 	o[S_ROOM_STATUS] = v->status;
 	o[S_ROOM_MODE] = v->mode;
+	/* GB:3308-3352: what the room plays (RoomPlay, v6) and its stages (RoomStages, v7), for the
+	 * room CSS and the loser's stage select; the room's rules outside a game (a game's are its
+	 * ticket's, the same) */
+	if (v->has_ruleset && g.b.version >= 6 && size >= S_STAGES) {
+		uint8_t *p = o + S_PLAY;
+		p[RP_VALID] = 1;
+		p[RP_BEST_OF] = v->best_of;
+		p[RP_CHOICE] = v->choice == 4 && g.b.version < 10 ? 0 : v->choice == 3 && g.b.version < 7 ? 0 : v->choice;
+		p[RP_CUSTOM] = v->custom;
+		memcpy(p + RP_CODE, v->rs_code, 6);
+		memcpy(p + RP_NAME, v->rs_name, sizeof(v->rs_name));
+		p[RP_WINNER] = 0xFF;
+		if (g.b.version >= 7 && size >= S_STAGES + sizeof(v->stages))
+			memcpy(o + S_STAGES, v->stages, sizeof(v->stages));
+	}
+	if (!lb && v->rules.present && g.b.version >= 6 && size >= S_PLAY)
+		put_rules(o, &v->rules, size);
 }
 
 static void sync(void)
@@ -1409,28 +1457,8 @@ static void sync(void)
 				memcpy(pl + SP_PORT_VALUES, sp->pv, BO_PORT_VALUES_SIZE);
 		}
 		/* the session's rules, from mm's ticket (MatchRules SessionBytes) */
-		if (r && r->rules.present && size >= S_PLAY) {
-			const MmRules *ru = &r->rules;
-			uint8_t *b = o + S_RULES;
-			b[0] = 1;
-			b[1] = ru->style;
-			b[2] = ru->stocks;
-			b[3] = ru->time_minutes;
-			b[4] = ru->damage_ratio;
-			b[5] = ru->team_attack != 0;
-			b[6] = ru->pause_normal != 0;
-			b[7] = ru->item_frequency;
-			memcpy(b + 8, ru->item_switch, 8);
-			b[0x10] = ru->hazards != 0;
-			b[0x11] = ru->auto_l_cancel != 0;
-			b[0x12] = ru->input_assist != 0;
-			memcpy(b + 0x18, ru->hazard_stages, MM_HAZARD_STAGES);
-			/* v9: SpecialBytes: no special row (mm.c refuses rules with one), stamina type 1 (the
-			 * game's set rule +7 = type - 1); BrawlRulesBytes all 0 (score display off, damage gauge
-			 * on, no MK stage clause: mm.c refuses the others) */
-			if (g.b.version >= 9 && size > S_SPECIAL + SPX_STAMINA_TYPE)
-				o[S_SPECIAL + SPX_STAMINA_TYPE] = 1;
-		}
+		if (r && r->rules.present && size >= S_PLAY)
+			put_rules(o, &r->rules, size);
 		/* PutRestore (GB:2279-2294): the next game plays a desynced one again from the frame both
 		 * agreed on (values in Restore's ranges, checked as they came, bo_control.c) */
 		if (st && st->restore.valid && size >= SESSION_V6) {
@@ -1460,7 +1488,7 @@ static void sync(void)
 			o[S_PLAYERS + i * SP_SIZE + SP_TEAM] = NO_TEAM;
 	}
 	if (rooms_view() && g.b.version >= 5 && size > S_ROOM_MODE)
-		put_room(o, rooms_view(), active ? &lb : 0);
+		put_room(o, rooms_view(), active ? &lb : 0, size);
 	if (g.session_written && !memcmp(o + 4, g.session_last + 4, size - 4))
 		return;
 	memcpy(g.b.session + 4, o + 4, size - 4);

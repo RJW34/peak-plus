@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <intrin.h>
 #include "../json.h"
 #include "../ppo_serve.h"
 #include "../ppw_net.h"
@@ -320,6 +321,14 @@ int main(int argc, char **argv)
 				session_seq, s[4], s[5], s[6], s[8], s[9], s[0x213], (const char *)s + 0x214, s[0x218] + 1, s[0x219], s[0x21A],
 				n0, s[0x0C + 0x38], s[0x0C + 0x3A], s[0x0C + 0x36], n1, s[0x8C + 0x38], s[0x8C + 0x3A], s[0x8C + 0x36]);
 			puts(line);
+			{
+				int k, st = 0;
+				for (k = 0; k < 64; ++k)
+					st += __popcnt(s[0x280 + k]);
+				printf("GAME  ROOM play: valid %u bestOf %u choice %u custom %u code '%.6s' name '%.31s'; %d stage bits; rules valid %u stocks %u\n",
+				       s[0x240], s[0x241], s[0x242], s[0x243], (const char *)s + 0x244, (const char *)s + 0x24C, st, s[0x220],
+				       s[0x222]);
+			}
 			if (creator && (s[0x213] & 1) && !code[0]) {
 				FILE *f = fopen(codefile, "wb");
 				memcpy(code, s + 0x214, 4);

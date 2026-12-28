@@ -10,6 +10,7 @@
 #define PPW_ROOMS_H
 
 #include <stdint.h>
+#include "mm.h"
 
 #define ROOM_SLOTS 4
 #define ROOM_TEXT_MAX 64
@@ -44,6 +45,12 @@ typedef struct {
 	uint8_t strikes;       /* the ruleset strikes its stages */
 	uint8_t sit_out_known; /* the server sends sittingOut (it shows picks before the ready) */
 	char status_text[96];
+	/* what the room plays (its ruleset), shown on the room CSS and used by the loser's stage select */
+	uint8_t has_ruleset, best_of, choice, custom; /* choice: PPOM RoomPlay's (0 loser picks .. 4 anyone picks) */
+	char rs_code[8];       /* up to 6 letters */
+	char rs_name[32];      /* UTF-8, at most 31 bytes */
+	uint8_t stages[64];    /* PPOM RoomStages: starters, then counterpicks, a bit per stage id */
+	MmRules rules;         /* the room's match rules (present 0: none, or ones the Wii does not play) */
 	RoomSlot slots[ROOM_SLOTS];
 } RoomView;
 

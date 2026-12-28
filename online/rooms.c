@@ -202,10 +202,50 @@ static int parse_view(JsonSpan o, RoomView *v)
 	if (json_get(o, "set", &x) == 0 && !json_is_null(x))
 		v->set_on = 1;
 	if (json_get(o, "ruleset", &x) == 0 && !json_is_null(x)) {
-		if (number(x, "bestOf", 9, &n) == 0 && n > 0)
-			v->set_on = 1;
+		JsonSpan st, a, id;
+		char name[96];
+		if (number(x, "bestOf", 7, &n) == 0) {
+			v->best_of = (uint8_t)n;
+			v->set_on = n > 0;
+		}
 		text(x, "stageChoice", word, sizeof(word));
 		v->strikes = strcmp(word, "strike") == 0;
+		/* RM:536-541 and GB's RoomPlay: an unknown choice is loser picks */
+		v->choice = (uint8_t)(v->strikes ? 1 : strcmp(word, "random") == 0 ? 2 : strcmp(word, "loser-picks-list") == 0 ? 3
+				      : strcmp(word, "anyone-picks") == 0 ? 4 : 0);
+		/* the code as NormalizeRulesetCode leaves it: letters, upper case, at most 6 */
+		text(x, "code", name, sizeof(name));
+		for (i = n = 0; name[i] && n < 6; ++i) {
+			const char c = name[i] >= 'a' && name[i] <= 'z' ? (char)(name[i] - 32) : name[i];
+			if (c >= 'A' && c <= 'Z')
+				v->rs_code[n++] = c;
+		}
+		/* the name as GB WriteUtf8Name: control characters as '?', at most 31 bytes, no character cut */
+		text(x, "name", name, sizeof(name));
+		for (i = n = 0; name[i] && n < sizeof(v->rs_name) - 1; ++i)
+			v->rs_name[n++] = (unsigned char)name[i] < 0x20 || name[i] == 0x7F ? '?' : name[i];
+		while (n > 0 && name[n] && ((unsigned char)name[n] & 0xC0) == 0x80)
+			--n; /* the cut fell inside a character: drop its first bytes too */
+		v->rs_name[n] = 0;
+		v->custom = !v->rs_code[0] && strcmp(v->rs_name, "P+ default") != 0;
+		if (json_get(x, "stages", &st) == 0 && !json_is_null(st)) {
+			int half;
+			for (half = 0; half < 2; ++half) {
+				if (json_get(st, half ? "counterpicks" : "starters", &a) != 0)
+					continue;
+				for (i = 0; json_item(a, i, &id) == 0; ++i) {
+					if (json_u32(id, &n) == 0 && n >= 1 && n <= 0xFF)
+						v->stages[half * 32 + n / 8] |= (uint8_t)(1u << (n % 8));
+				}
+			}
+		}
+		v->has_ruleset = 1;
+	}
+	/* the room's match rules: shown on the room CSS's RULES page (unusable ones are left out) */
+	{
+		char err[96];
+		if (mm_parse_rules(o, &v->rules, err, sizeof(err)) != 0)
+			memset(&v->rules, 0, sizeof(v->rules));
 	}
 	if (json_get(o, "slots", &slots) != 0)
 		return -1;

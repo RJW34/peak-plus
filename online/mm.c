@@ -208,7 +208,7 @@ static int rule_flag(JsonSpan o, const char *key, uint8_t *out)
  * it. Upstream also refuses a key it does not know. The Wii refuses the keys it knows but does not
  * carry too (special, staminaType, stockControl, scoreDisplay, damageGauge, mkStageClause): the
  * server sends each only when it is not its default, and P+'s Direct and Unranked send none. */
-static int parse_rules(JsonSpan msg, MmRules *r, char *error, uint32_t cap)
+int mm_parse_rules(JsonSpan msg, MmRules *r, char *error, uint32_t cap)
 {
 	static const char *const known[] = {"style", "stocks", "timeMinutes", "damageRatio", "teamAttack", "pause",
 					    "itemFrequency", "itemSwitch", "hazards", "autoLCancel", "inputAssist",
@@ -367,7 +367,7 @@ int mm_parse_ticket_resp(const char *text, uint32_t len, MmResult *r, char *erro
 	if (json_get(msg, "alternateStages", &v) == 0)
 		json_bool(v, &r->alternate_stages);
 	r->has_set = json_get(msg, "set", &v) == 0 && !json_is_null(v);
-	if (parse_rules(msg, &r->rules, error, error_cap) != 0)
+	if (mm_parse_rules(msg, &r->rules, error, error_cap) != 0)
 		return -1;
 	r->response_len = len < sizeof(r->response) - 1 ? len : (uint32_t)sizeof(r->response) - 1;
 	memcpy(r->response, text, r->response_len);

@@ -76,20 +76,23 @@ inline BoLock ToBo(const LockIn& l)
   return lobbytest::ToBo(l);
 }
 
-inline void Run(bool ours_host, bool direct)
+// swapped: a room game whose host sits in slot 2 (the room's host left and came back): ports by the
+// room's slots, the host deciding from P2 (GameplayOnlineBackend's ported session)
+inline void Run(bool ours_host, bool direct, bool swapped = false)
 {
+  const bool ours_p1 = swapped ? !ours_host : ours_host;
   const int before = g_failures;
   constexpr uint32_t OURS_IP = 0x0A000011, UP_IP = 0x0A000022;
   constexpr uint16_t OURS_PORT = 2626, UP_PORT = 2727;
   const uint32_t SEED = direct ? 0x5EED5EED : 0x0DDBA11u;
   static const uint16_t unranked_stages[] = {0x01, 0x02, 0x03, 0x1C, 0x1F, 0x21};
-  const char* mode = direct ? "Direct" : "Unranked";
+  const char* mode = swapped ? "Room (host in slot 2)" : direct ? "Direct" : "Unranked";
   g_t0 = Clock::now();
   game::Net net;
   net.loss_pct = 3;
   net.delay_us = 12000;
   net.jitter_us = 6000;
-  net.r = Rng((ours_host ? 15 : 16) + (direct ? 0 : 2));
+  net.r = Rng((ours_host ? 15 : 16) + (direct ? 0 : 2) + (swapped ? 4 : 0));
   game::Side ours;
   auto up = std::make_unique<UpPeer>();
   ours.who = ours_host ? "ours (host)" : "ours (joiner)";
@@ -106,15 +109,15 @@ inline void Run(bool ours_host, bool direct)
   up->peer_ip = OURS_IP;
   up->peer_port = OURS_PORT;
   up->host = !ours_host;
-  up->local_slot = ours_host ? 1 : 0;
+  up->local_slot = ours_p1 ? 1 : 0;
   up->peer_slot = 1 - up->local_slot;
   up->session_seed = up->host ? SEED : 0;
   up->have_seed = up->host;
-  ours.g.Build(ours_host ? 41 : 42, ours_host ? 0 : 1);
-  up->g.Build(ours_host ? 42 : 41, ours_host ? 1 : 0);
+  ours.g.Build(ours_host ? 41 : 42, ours_p1 ? 0 : 1);
+  up->g.Build(ours_host ? 42 : 41, ours_p1 ? 1 : 0);
   Fighters(*ours.g.img, 1);
   Fighters(*up->g.img, 1);
-  ours.g.Hold(ours_host ? 0 : 1, 0x0020);
+  ours.g.Hold(ours_p1 ? 0 : 1, 0x0020);
   up->g.Hold(up->local_slot, 0x0108);
   ours.want_match = up->want_match = false;
   ours.menu_frames = ours.menu_left = 20;
@@ -134,7 +137,9 @@ inline void Run(bool ours_host, bool direct)
   c.control_id = 77;
   c.gekko_magic = 0x2B2B;
   c.input_delay = 2;
-  c.local_pad = (uint8_t)(ours_host ? 0 : 1);
+  c.local_pad = (uint8_t)(ours_p1 ? 0 : 1);
+  if (swapped)
+    c.room_slot = (uint8_t)(ours_p1 ? 1 : 2);
   c.anyone_picks = c.alternate_stages = direct;
   if (!direct)
   {
@@ -292,14 +297,14 @@ inline void Run(bool ours_host, bool direct)
       CHECKF(std::count(std::begin(unranked_stages), std::end(unranked_stages), s1) == 1 &&
                  our_setups[0].asl == 0,
              "Unranked game 1: stage %#x", s1);
-      const u16 loser_pick = ours_host ? uc.pick[1] : oc.pick[1];
+      const u16 loser_pick = ours_p1 ? uc.pick[1] : oc.pick[1];
       CHECKF(s2 == loser_pick && our_setups[1].asl == 0, "Unranked game 2: stage %#x (the loser's %#x)", s2,
              loser_pick);
     }
     for (const auto& st : our_setups)
     {
-      CHECK(st.players[0].kind == (ours_host ? oc.kind : uc.kind)[st.game - 1]);
-      CHECK(st.players[1].kind == (ours_host ? uc.kind : oc.kind)[st.game - 1]);
+      CHECK(st.players[0].kind == (ours_p1 ? oc.kind : uc.kind)[st.game - 1]);
+      CHECK(st.players[1].kind == (ours_p1 ? uc.kind : oc.kind)[st.game - 1]);
       CHECK(st.players[0].pv[0x39] == 10 * st.game && st.players[0].team == BO_NO_TEAM);
     }
     std::printf("   %s, ours as %s: 2 games; setups identical on both (game 1 stage %#x asl %#x, game 2 stage %#x "
@@ -324,4 +329,6 @@ void test_lobby_peer()
   lobbypeer::Run(false, true);
   lobbypeer::Run(true, false);
   lobbypeer::Run(false, false);
+  lobbypeer::Run(true, false, true);
+  lobbypeer::Run(false, false, true);
 }
