@@ -77,6 +77,9 @@ struct Config {
     bool lowLatOffline;  // "lowLatencyOffline" (default false): run lowLatency in offline matches too
     char accounts[96];  // "accounts": the accounts server for Ranked's reports (default BO's with BO's mm)
     SessionConfig sc;
+#ifdef PPS3_DEBUG
+    bool timing;  // "timing" (default false): the timing probe's extra measurements in offline matches
+#endif
 } cfg;
 const PpwHost* plugHost;
 
@@ -216,6 +219,12 @@ bool readConfig()
         json_u32(v, &cfg.sc.testLatencyMs);
     if (cfg.sc.testLatencyMs > 500)
         cfg.sc.testLatencyMs = 500;
+    {
+        int on = 0;
+        if (json_get(obj, "timing", &v) == 0)
+            json_bool(v, &on);
+        cfg.timing = on != 0;
+    }
 #endif
     str(obj, "name", cfg.sc.name, sizeof(cfg.sc.name));
     if (!cfg.sc.name[0]) {
@@ -1052,16 +1061,36 @@ void hookStageFileLoad()
 // early copies at the loop top (lowlat.h). The sample's age is taken where the session takes our input.
 // The loop top is step() itself. Fixed-size counters only; the results go to the card after the match
 // (/Project+/ppw_timing_<n>.txt, n the match's number since boot) and to OSReport.
+// A fifth hook, where the main loop's two render paths have met again (0x80017470, after the OSGetTick
+// call at 0x8001746C that both reach), times the render itself: with the loop top done -> render call,
+// it gives a frame's CPU work.
+// With "timing": true in ppw_net.json, offline matches also measure what rolling back would cost (never
+// in an online match):
+//   - one pass in 60 runs hidden: its scene layers, their screen copies and the shadow pass are switched
+//     off for that pass only (the way a PC re-runs frames nobody sees) and its work is timed apart;
+//   - one pass in 600 hashes every 4 KB page of the game state a rollback restores, before its logic, at
+//     its render call and at the next loop top, and counts the pages that changed (the game pauses for
+//     the hashing: that pass and the 32 after it are left out of the histograms);
+//   - right after each of those, the changed pages are copied into the fighter 3 and 4 heaps and from
+//     there into scratch, timed per page, then the blocks are freed. The game's memory is only read.
+//   - the CPU's own counters (cycles, instructions completed, cycles in L1 load misses, L1 data cache
+//     misses) over each drawn pass's logic, which gives Broadway's real instructions per cycle for Brawl.
+// The free room of the heaps a 1v1 leaves unused is noted once per match.
 typedef int (*IrqOffFn)();
 typedef int (*IrqRestoreFn)(int level);
 typedef void (*CacheFn)(void* at, u32 n);
 typedef u32 (*HeapFreeFn)(int heap);
+typedef void* (*HeapAllocFn)(int heap, u32 size);
+typedef void (*HeapReleaseFn)(void* p);
 const IrqOffFn PR_IRQ_OFF = (IrqOffFn)0x801DCF10;          // OSDisableInterrupts
 const IrqRestoreFn PR_IRQ_RESTORE = (IrqRestoreFn)0x801DCF38;  // OSRestoreInterrupts
 const CacheFn PR_DC_FLUSH = (CacheFn)0x801D76E8;           // DCFlushRange
 const CacheFn PR_IC_INVALIDATE = (CacheFn)0x801D77CC;      // ICInvalidateRange
 const HeapFreeFn PR_HEAP_FREE = (HeapFreeFn)0x80024A34;    // gfHeapManager::getMaxFreeSize
+const HeapAllocFn PR_ALLOC = (HeapAllocFn)0x800249E4;      // gfHeapManager::alloc(HeapType, u32)
+const HeapReleaseFn PR_RELEASE = (HeapReleaseFn)0x80024A4C;  // gfHeapManager::free
 const int PR_HEAP_SYRINGE = 0x3C;
+const int PR_HEAP_NETWORK = 6;
 // Each hook is a sy_core stub in the Syringe heap: none is added below this much free.
 const u32 PR_SYRINGE_FLOOR = 1536;
 
@@ -1070,7 +1099,10 @@ struct Hist {
     unsigned short b[PB];
     u32 n, sum, min, max;  // us
 };
-enum { H_AGE, H_PADPH, H_TOPPH, H_HOLD, H_WORK, H_GPU, H_READY, H_LOST, H_E2E, H_COPY, H_IDLE, H_COUNT };
+enum {
+    H_AGE, H_PADPH, H_TOPPH, H_HOLD, H_WORK, H_GPU, H_READY, H_LOST, H_E2E, H_COPY, H_IDLE,
+    H_REND, H_TAIL, H_HWORK, H_HREND, H_AWORK, H_AREND, H_COUNT
+};
 const char* const HNAMES[H_COUNT] = {
     "age    pad copy -> the frame takes our input (the sample the frame plays)",
     "padph  retrace -> pad copy",
@@ -1083,13 +1115,30 @@ const char* const HNAMES[H_COUNT] = {
     "e2e    pad copy -> retrace that shows it",
     "copy   render start's copy issued -> done (F000: the XFB copy and the GPU work queued before it)",
     "idle   render start's wait for a free slot (the frame buffer's own count)",
+    "rend   render call -> render return (the render's CPU work, with its start's wait for a slot)",
+    "tail   render return -> GPU done (FFE0)",
+    "hwork  hidden pass: loop top done -> render call",
+    "hrend  hidden pass: render call -> render return",
+    "awork  the pass after a hidden one: loop top done -> render call",
+    "arend  the pass after a hidden one: render call -> render return",
 };
 Hist hist[H_COUNT];
-const u32 HWIDTH[H_COUNT] = {1, 1, 1, 1, 1, 1, 1, 1, 4, 1, 1};  // ms a bucket
+const u32 HWIDTH[H_COUNT] = {1, 1, 1, 1, 1, 1, 1, 1, 4, 1, 1, 1, 1, 1, 1, 1, 1};  // ms a bucket
+
+// A pass's CPU work, finer: loop top done -> render call plus render call -> render return, less the
+// render start's wait for a slot. Drawn passes and hidden ones apart.
+const u32 FB = 81;  // buckets of 0.25 ms: 0-0.25, ... 19.75-20, and 20 ms or more
+struct Fine {
+    unsigned short b[FB];
+    u32 n, sum;  // us
+};
+Fine fineDrawn, fineHidden;
 
 struct Pass {
     u32 id, pad, top, rend, done, ready;  // ticks
     u32 vi;                               // retraces seen before its loop top
+    u32 work, fin, ws;                    // work ticks; render return; the frame buffer's wait count at the render call
+    u32 kind;                             // 0 drawn, 1 hidden, 2 the pass after a hidden one
 };
 Pass ring[8];
 u32 renderIds[8];  // the pass of each render, by render count
@@ -1099,11 +1148,44 @@ volatile u32 prSlotPass[4];  // the pass whose picture each XFB slot holds
 u32 prPass, prRun, prMatch, prPadPasses, prVis, prOtherTok, prNoRegs, prShows, prShowMiss, prReplaced, prLateGpu;
 u32 prLastWs, prLastRetrace, prSpan2, prTaken, prOnTime, prLater;
 int prDelay = -1, prLead;
-u32 prAt[4], prSyrBefore, prSyrAfter;
+u32 prAt[5], prSyrBefore, prSyrAfter;
 bool prTried;
+u32 prQuietTo;      // passes up to this one are left out of the histograms (a page census paused them)
+u32 prAfterHidden;  // the pass after a hidden one
+u32 prOnline;       // this match had an online session: no hidden passes, census or copies
+u32 prHidden;       // hidden passes this match
+
+// The CPU's performance counters, with the SDK's event codes (PPCArch.h): PMC1 processor cycles, PMC2
+// instructions completed (MMCR0), PMC3 cycles spent in L1 load misses, PMC4 L1 data cache misses (MMCR1).
+const u32 PM_MMCR0 = 0x40 | 0x02, PM_MMCR1 = 0x78000000 | 0x07C00000;
+u32 pmAt[4], pmSum[4], pmTicks, pmPasses, pmOld0, pmOld1;  // sums in 64ths
+bool pmOn;
+inline void pmRead(u32* v)
+{
+    asm volatile("mfspr %0,953; mfspr %1,954; mfspr %2,957; mfspr %3,958"
+                 : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]));
+}
+// Counting from zero for the match; what the registers held is put back after it.
+void pmStart()
+{
+    asm volatile("mfspr %0,952; mfspr %1,956" : "=r"(pmOld0), "=r"(pmOld1));
+    asm volatile("mtspr 952,%0; mtspr 956,%0; mtspr 953,%0; mtspr 954,%0; mtspr 957,%0; mtspr 958,%0" ::"r"(0));
+    asm volatile("mtspr 956,%0; mtspr 952,%1" ::"r"(PM_MMCR1), "r"(PM_MMCR0));
+    memset(pmSum, 0, sizeof(pmSum));
+    pmTicks = pmPasses = 0;
+    pmOn = true;
+}
+void pmStop()
+{
+    if (pmOn)
+        asm volatile("mtspr 952,%0; mtspr 956,%1" ::"r"(pmOld0), "r"(pmOld1));
+    pmOn = false;
+}
 
 void prAdd(int h, u32 ticks)
 {
+    if (prPass <= prQuietTo)
+        return;
     Hist& x = hist[h];
     const u32 us = ticks / 243 * 4;
     u32 k = ticks / (TICKS_PER_MS * HWIDTH[h]);
@@ -1117,6 +1199,27 @@ void prAdd(int h, u32 ticks)
         x.max = us;
     ++x.n;
     x.sum = x.sum + us < x.sum ? 0xFFFFFFFFu : x.sum + us;
+}
+
+void fineAdd(Fine& x, u32 ticks)
+{
+    const u32 k = ticks >= 20 * TICKS_PER_MS ? FB - 1 : ticks * 4 / TICKS_PER_MS;
+    if (x.b[k] != 0xFFFF)
+        ++x.b[k];
+    ++x.n;
+    x.sum += ticks / 243 * 4;
+}
+
+// The first quarter-ms bucket edge at or above `permille` of the samples, in hundredths of a ms.
+u32 finePct(const Fine& x, u32 permille)
+{
+    u32 seen = 0;
+    for (u32 k = 0; k < FB; ++k) {
+        seen += x.b[k];
+        if (seen * 1000 >= x.n * permille)
+            return (k + 1) * 25;
+    }
+    return FB * 25;
 }
 
 Pass* prFind(u32 id)
@@ -1136,6 +1239,8 @@ void prOnPad(unsigned*)
     prLastPad = t;
 }
 
+void cenRender();
+
 void prOnRender(unsigned*)
 {
     if (!prArmed)
@@ -1144,13 +1249,45 @@ void prOnRender(unsigned*)
     Pass* r = prFind(prPass);
     if (r) {
         r->rend = t;
-        if (prRun)
-            prAdd(H_WORK, t - prRun);
+        if (prRun) {
+            r->work = t - prRun;
+            prAdd(r->kind == 1 ? H_HWORK : r->kind == 2 ? H_AWORK : H_WORK, r->work);
+            if (pmOn && !prOnline && r->kind == 0 && prPass > prQuietTo) {
+                u32 v[4];
+                pmRead(v);
+                for (u32 i = 0; i < 4; ++i)
+                    pmSum[i] += (v[i] - pmAt[i] + 32) >> 6;
+                pmTicks += (r->work + 32) >> 6;
+                ++pmPasses;
+            }
+        }
+        const unsigned char* fb = llFrameBuffer();
+        r->ws = fb ? *(const u32*)(fb + 0x5C) : 0;
     }
+    cenRender();
     if (prRenders && prFfe0 < prRenders)
         ++prLateGpu;  // the previous frame's draws not done yet: the render start waits for them
     renderIds[prRenders & 7] = prPass;
     ++prRenders;
+}
+
+// Where the two render paths meet again: the render is done on the CPU's side.
+void prOnRenderDone(unsigned*)
+{
+    if (!prArmed)
+        return;
+    const u32 t = OSGetTick();
+    Pass* r = prFind(prPass);
+    if (!r || !r->rend || r->fin)
+        return;
+    r->fin = t;
+    const u32 rend = t - r->rend;
+    prAdd(r->kind == 1 ? H_HREND : r->kind == 2 ? H_AREND : H_REND, rend);
+    if (!r->work || r->kind == 2 || prPass <= prQuietTo)
+        return;
+    const unsigned char* fb = llFrameBuffer();
+    const u32 wait = fb && *(const u32*)(fb + 0x5C) != r->ws ? *(const u32*)(fb + 0x6C) : 0;
+    fineAdd(r->kind == 1 ? fineHidden : fineDrawn, r->work + (rend > wait ? rend - wait : 0));
 }
 
 // Interrupt context (the PE token interrupt). Draw-sync tokens come in render order: the n-th 0xFFE0
@@ -1174,6 +1311,8 @@ void prOnSync(unsigned* regs)
             r->done = t;
             if (r->rend)
                 prAdd(H_GPU, t - r->rend);
+            if (r->fin && r->kind != 1)
+                prAdd(H_TAIL, t - r->fin);
         }
     } else if (token == 0xF000) {
         if (prF000 >= prRenders)
@@ -1284,16 +1423,18 @@ void prInstall()
         return;
     }
     static const u32 PAD[2] = {0x8002BA88, 0x8002BA8C}, REND[2] = {0x80017404, 0x80017400},
-                     SYNC[1] = {0x80023DD4}, VI[1] = {0x80023CA8};
+                     SYNC[1] = {0x80023DD4}, VI[1] = {0x80023CA8}, DONE[1] = {0x80017470};
     llCopyHook = prOnCopy;
     prSyrBefore = PR_HEAP_FREE(PR_HEAP_SYRINGE);
     prAt[0] = prHook(PAD, 2, prOnPad);
     prAt[1] = prHook(REND, 2, prOnRender);
     prAt[2] = prHook(SYNC, 1, prOnSync);
     prAt[3] = prHook(VI, 1, prOnRetrace);
+    prAt[4] = prHook(DONE, 1, prOnRenderDone);
     prSyrAfter = PR_HEAP_FREE(PR_HEAP_SYRINGE);
-    OSReport("[PROBE] hooks pad %08x render %08x sync %08x retrace %08x; Syringe heap largest free %u -> %u\n",
-             prAt[0], prAt[1], prAt[2], prAt[3], prSyrBefore, prSyrAfter);
+    OSReport("[PROBE] hooks pad %08x render %08x sync %08x retrace %08x render done %08x; Syringe heap largest free "
+             "%u -> %u\n",
+             prAt[0], prAt[1], prAt[2], prAt[3], prAt[4], prSyrBefore, prSyrAfter);
 }
 
 void prLine(void* f, const char* text)
@@ -1305,6 +1446,508 @@ void prLine(void* f, const char* text)
     }
 }
 
+// The heaps a 1v1 leaves unused (fighters 3 and 4): their size and largest free block, once a match.
+const int ROOM_HEAPS[6] = {20, 21, 24, 25, 29, 30};
+u32 roomSize[6], roomFree[6];
+const char* roomName[6];
+struct HeapInfo {
+    const char* name;
+    u32 pool, size, arena;
+};
+const HeapInfo* const HEAP_INFOS = (const HeapInfo*)0x80494958;  // g_HeapInfos
+
+void noteRoom()
+{
+    for (u32 i = 0; i < 6; ++i) {
+        const HeapInfo& h = HEAP_INFOS[ROOM_HEAPS[i]];
+        roomName[i] = okAddr((u32)h.name) ? h.name : "?";
+        roomSize[i] = h.size;
+        roomFree[i] = PR_HEAP_FREE(ROOM_HEAPS[i]);
+    }
+}
+
+// A hidden pass: each scene layer's draw bit, its screen copy slot and the shadow pass's bit cleared for
+// one pass (g_gfSceneRoot), put back at the next loop top unless the game wrote the byte meanwhile.
+struct Cleared {
+    u32 addr;
+    unsigned char before, written;
+};
+Cleared hidBytes[19];
+u32 hidCount, hidRoot;
+
+void hideClear(u32 addr, unsigned char written)
+{
+    volatile unsigned char* b = (volatile unsigned char*)addr;
+    hidBytes[hidCount].addr = addr;
+    hidBytes[hidCount].before = *b;
+    hidBytes[hidCount].written = written;
+    *b = written;
+    ++hidCount;
+}
+
+bool hide()
+{
+    const u32 root = *(volatile u32*)0x8059FF80;
+    hidCount = 0;
+    if (!okAddr(root) || !okAddr(root + 0x50A))
+        return false;
+    hidRoot = root;
+    const volatile unsigned char* r = (const volatile unsigned char*)root;
+    for (u32 k = 0; k < 9; ++k) {
+        const u32 f = 0x399 + 0x18 * k, c = 0x4F8 + 2 * k;
+        if (r[f] & 0x80)
+            hideClear(root + f, r[f] & ~0x80);
+        if (r[c] && (signed char)r[c + 1] >= 0)
+            hideClear(root + c + 1, 0xFF);
+    }
+    if (r[0x464] & 0x40)
+        hideClear(root + 0x464, r[0x464] & ~0x40);
+    return true;
+}
+
+void unhide()
+{
+    if (hidCount && *(volatile u32*)0x8059FF80 == hidRoot)
+        for (u32 n = 0; n < hidCount; ++n) {
+            volatile unsigned char* b = (volatile unsigned char*)hidBytes[n].addr;
+            if (*b == hidBytes[n].written)
+                *b = hidBytes[n].before;
+        }
+    hidCount = 0;
+}
+
+// The page census: the state a rollback restores is Brawl Online's region set (its heaps by name, its
+// DOL ranges, the data and bss of every loaded module but ours), in 4 KB pages.
+namespace cen {
+const u32 EVERY = 600, QUIET = 32;
+const char* const HEAPS[] = {
+    "System", "Effect", "Fighter1Instance", "Fighter2Instance", "Fighter3Instance", "Fighter4Instance",
+    "FighterTechqniq", "StageInstance", "ItemInstance", "WeaponInstance", "EnemyInstance", "Physics",
+    "InfoInstance", "GameGlobal", "GlobalMode", "FighterEffect", "Fighter1Resoruce", "Fighter2Resoruce",
+    "Fighter3Resoruce", "Fighter4Resoruce", "Fighter1Resoruce2", "Fighter2Resoruce2", "Fighter3Resoruce2",
+    "Fighter4Resoruce2", "StageResoruce", "IteamResource", "PokemonResource", "AssistFigureResource",
+    "ItemExtraResource", "WiiPad", "Replay", "Tmp", "MenuInstance", "OverlayFighter1", "OverlayFighter2",
+    "OverlayFighter3", "OverlayFighter4", "FighterKirbyResource1", "FighterKirbyResource2",
+    "FighterKirbyResource3", "CommonResource"};
+const u32 NHEAPS = sizeof(HEAPS) / sizeof(HEAPS[0]);
+enum { G_DOL = NHEAPS, G_REL, G_COUNT };
+struct Range {
+    u32 a, n;
+};
+const Range ADDS[] = {
+    {0x805A00B8, 0x8},   {0x805A0420, 0x8},   {0x8059FF58, 0x4},   {0x804977B4, 0xC},   {0x807824D4, 0x4},
+    {0x80494F20, 0x40},  {0x80494FA0, 0x20},  {0x8049E020, 0x40},  {0x8049EDE0, 0x60},  {0x804A3DE0, 0x60},
+    {0x804A3E60, 0x20},  {0x804A3EC0, 0x40},  {0x804A3F20, 0x20},  {0x804A3F60, 0x20},  {0x804A3FE0, 0x20},
+    {0x804A4580, 0x40},  {0x804A4680, 0x20},  {0x804A56C0, 0x20},  {0x804A5700, 0x20},  {0x804A5740, 0x20},
+    {0x804A7F40, 0x40},  {0x804A9A80, 0xB20}, {0x804AA640, 0x40},  {0x804AA6E0, 0x40},  {0x804AA740, 0x2E0},
+    {0x804ADB20, 0x140}, {0x804ADC80, 0x100}, {0x804AFA80, 0x20},  {0x805BAF04, 0x700}, {0x805BB608, 0x238},
+    {0x805BBFC0, 0x100}, {0x805A0000, 0x40},  {0x805A0100, 0x80},  {0x805A0280, 0x80},  {0x805A0340, 0x40},
+    {0x805A03C0, 0x40},  {0x8059C480, 0x40},  {0x8059E900, 0x40},  {0x805B8A00, 0x140}, {0x805B6200, 0x200},
+    {0x805B4E80, 0x2E0}, {0x935F0000, 0x2000}, {0x805A7400, 0x2000}, {0x805B6D20, 0x740}, {0x804953B0, 0x20},
+    {0x805A0080, 0x8},   {0x8059C690, 0x8},   {0x8049E570, 0x30},  {0x8049EE40, 0x20},  {0x805B69E0, 0x280},
+    {0x8049DEDC, 0xC},   {0x805BF860, 0x5760}, {0x805CA1C0, 0xA0}, {0x805BB860, 0x20},  {0x80494E00, 0x3C0},
+    {0x805B7480, 0x1E0}, {0x8049EDD8, 0x5068}, {0x804A3E70, 0x20}, {0x80584080, 0x20},  {0x80588000, 0x4C0},
+    {0x800030C8, 0x8},   {0x805BC0C0, 0x3C8}};
+const u32 NADDS = sizeof(ADDS) / sizeof(ADDS[0]);
+struct Run {
+    u32 p0, n, g;  // pages p0 .. p0 + n - 1 (page = address >> 12), group g
+};
+const u32 MAXRUNS = 320, MAXCHANGED = 512;
+Run runs[MAXRUNS], raw[MAXRUNS];
+u32 nRuns, nRaw, nPages, state, built, failed, samples, hashTicks, hashes;
+void* block;  // the hashes and flags, in the Network heap for the match
+u32* hcur;
+u32* hbase;
+unsigned char* fl;  // 1 changed in the logic, 2 in the render (this sample); 4 differs from the first; 8 any sample
+u32 gStart[G_COUNT], gSize[G_COUNT], gPages[G_COUNT], gU[G_COUNT], gMax[G_COUNT];
+u32 totL, totR, totU, maxU, minU;
+u32 changed[MAXCHANGED], nChanged;
+char modText[300];
+// The copies: [save plain, save with dcbz, restore plain, restore with dcbz][to or from MEM1, MEM2]
+u32 cTicks[4][2], cPages[4][2], copies, copyMiss;
+
+bool memRange(u32 a, u32 e) { return e > a && ((a >= 0x80000000 && e <= 0x81800000) || (a >= 0x90000000 && e <= 0x93600000)); }
+void addRaw(u32 a, u32 e, u32 g)
+{
+    if (nRaw < MAXRUNS && memRange(a, e)) {
+        raw[nRaw].p0 = a >> 12;
+        raw[nRaw].n = ((e + 0xFFF) >> 12) - (a >> 12);
+        raw[nRaw].g = g;
+        ++nRaw;
+    }
+}
+bool sameName(const char* a, const char* b)
+{
+    for (u32 i = 0; i < 40; ++i) {
+        if (a[i] != b[i])
+            return false;
+        if (!a[i])
+            return true;
+    }
+    return false;
+}
+
+inline u32 hashPage(const u32* p)
+{
+    u32 a = 0x811C9DC5u, b = 0x01000193u;
+    for (u32 i = 0; i < 1024; i += 8) {
+        a = (a ^ p[i]) * 0x01000193u;
+        b = (b ^ p[i + 1]) * 0x01000193u;
+        a = (a ^ p[i + 2]) * 0x01000193u;
+        b = (b ^ p[i + 3]) * 0x01000193u;
+        a = (a ^ p[i + 4]) * 0x01000193u;
+        b = (b ^ p[i + 5]) * 0x01000193u;
+        a = (a ^ p[i + 6]) * 0x01000193u;
+        b = (b ^ p[i + 7]) * 0x01000193u;
+    }
+    return a ^ (b * 0x9E3779B1u);
+}
+
+// Every page of the set: its hash into hcur; with `bit`, the pages whose hash changed get it in fl.
+void hashAll(unsigned char bit)
+{
+    const u32 t = OSGetTick();
+    u32 k = 0;
+    for (u32 r = 0; r < nRuns; ++r)
+        for (u32 j = 0; j < runs[r].n; ++j, ++k) {
+            const u32 h = hashPage((const u32*)((runs[r].p0 + j) << 12));
+            if (bit && h != hcur[k])
+                fl[k] |= bit;
+            hcur[k] = h;
+        }
+    hashTicks += OSGetTick() - t;
+    ++hashes;
+}
+
+// The set as this match has it.
+bool build()
+{
+    nRaw = 0;
+    u32 netLo = 0, netHi = 0;
+    for (u32 i = 1; i < 0x47; ++i) {
+        const HeapInfo& h = HEAP_INFOS[i];
+        if (!h.pool || !h.size || !memRange(h.pool, h.pool + h.size) || !okAddr((u32)h.name))
+            continue;
+        if ((int)i == PR_HEAP_NETWORK) {
+            netLo = h.pool;
+            netHi = h.pool + h.size;
+        }
+        for (u32 g = 0; g < NHEAPS; ++g)
+            if (sameName(h.name, HEAPS[g])) {
+                gStart[g] = h.pool;
+                gSize[g] = h.size;
+                addRaw(h.pool, h.pool + h.size, g);
+            }
+    }
+    for (u32 i = 0; i < NADDS; ++i)
+        addRaw(ADDS[i].a, ADDS[i].a + ADDS[i].n, G_DOL);
+    // The OS's module list (0x800030C8): {id, next, prev, section count, section table, ...}, each
+    // section {offset | executable, size}.
+    char* o = modText + sprintf(modText, "modules (id: data and bss bytes):");
+    u32 m = *(volatile u32*)0x800030C8, seen = 0;
+    while (okAddr(m) && seen++ < 64) {
+        const u32* h = (const u32*)m;
+        const u32 id = h[0], next = h[1], ns = h[3], si = h[4];
+        const bool own = (id >= 21297 && id <= 21302) || (m >= netLo && m < netHi);
+        u32 bytes = 0;
+        if (ns <= 64 && okAddr(si))
+            for (u32 s = 0; s < ns; ++s) {
+                const u32 off = ((const u32*)si)[2 * s], size = ((const u32*)si)[2 * s + 1];
+                if (!off || !size || (off & 1))
+                    continue;
+                bytes += size;
+                if (!own)
+                    addRaw(off, off + size, G_REL);
+            }
+        if (o < modText + sizeof(modText) - 48)
+            o += sprintf(o, " %u%s:%u", id, own ? " (ours, left out)" : "", bytes);
+        m = next;
+    }
+    // Page runs without overlaps: sorted by first page, a page goes to the first range that has it.
+    for (u32 i = 1; i < nRaw; ++i) {
+        const Run x = raw[i];
+        u32 j = i;
+        while (j && (raw[j - 1].p0 > x.p0 || (raw[j - 1].p0 == x.p0 && raw[j - 1].g > x.g))) {
+            raw[j] = raw[j - 1];
+            --j;
+        }
+        raw[j] = x;
+    }
+    nRuns = nPages = 0;
+    u32 covered = 0;
+    for (u32 i = 0; i < nRaw && nRuns < MAXRUNS; ++i) {
+        const u32 e = raw[i].p0 + raw[i].n, s = raw[i].p0 > covered ? raw[i].p0 : covered;
+        if (s < e) {
+            if (nRuns && runs[nRuns - 1].g == raw[i].g && runs[nRuns - 1].p0 + runs[nRuns - 1].n == s) {
+                runs[nRuns - 1].n += e - s;
+            } else {
+                runs[nRuns].p0 = s;
+                runs[nRuns].n = e - s;
+                runs[nRuns].g = raw[i].g;
+                ++nRuns;
+            }
+            gPages[raw[i].g] += e - s;
+            nPages += e - s;
+        }
+        if (e > covered)
+            covered = e;
+    }
+    const u32 need = nPages * 9 + 64;
+    if (PR_HEAP_FREE(PR_HEAP_NETWORK) < need + 256 || !(block = PR_ALLOC(PR_HEAP_NETWORK, need)))
+        return false;
+    unsigned char* p = (unsigned char*)(((u32)block + 31) & ~31u);
+    hcur = (u32*)p;
+    hbase = hcur + nPages;
+    fl = (unsigned char*)(hbase + nPages);
+    memset(fl, 0, nPages);
+    return true;
+}
+
+void reset()
+{
+    state = built = failed = samples = hashTicks = hashes = 0;
+    totL = totR = totU = maxU = copies = copyMiss = 0;
+    minU = 0xFFFFFFFFu;
+    for (u32 g = 0; g < G_COUNT; ++g)
+        gStart[g] = gSize[g] = gPages[g] = gU[g] = gMax[g] = 0;
+    memset(cTicks, 0, sizeof(cTicks));
+    memset(cPages, 0, sizeof(cPages));
+}
+
+void copyZero(u32* d, const u32* s)
+{
+    for (u32 i = 0; i < 1024; i += 8) {
+        __asm__ volatile("dcbz 0,%0" : : "r"(d + i) : "memory");
+        d[i] = s[i];
+        d[i + 1] = s[i + 1];
+        d[i + 2] = s[i + 2];
+        d[i + 3] = s[i + 3];
+        d[i + 4] = s[i + 4];
+        d[i + 5] = s[i + 5];
+        d[i + 6] = s[i + 6];
+        d[i + 7] = s[i + 7];
+    }
+}
+
+// One page copy, plain (the game's memcpy) or with dcbz on each destination line.
+void copyPage(void* d, const void* s, bool zero)
+{
+    if (zero)
+        copyZero((u32*)d, (const u32*)s);
+    else
+        memcpy(d, s, 4096);
+}
+
+u32 freeAbove(int heap, u32 floor)
+{
+    const u32 f = PR_HEAP_FREE(heap);
+    return f > floor ? f - floor : 0;
+}
+
+// The pages the last census pass changed: copied into a block of the fighter 3 resource heap (a
+// rollback's save), then from there into scratch of the same memory as the page (its restore, which
+// leaves the game's memory alone), each way plain and with dcbz. The blocks are freed at once.
+void timeCopies()
+{
+    u32 n1 = 0;
+    for (u32 i = 0; i < nChanged; ++i)
+        n1 += changed[i] < 0x90000;
+    const u32 n2 = nChanged - n1;
+    if (!nChanged || freeAbove(20, 256) < nChanged * 4096 + 32) {
+        ++copyMiss;
+        return;
+    }
+    void* rawStore = PR_ALLOC(20, nChanged * 4096 + 32);
+    if (!rawStore) {
+        ++copyMiss;
+        return;
+    }
+    u32 cap1 = freeAbove(29, 256) / 4096, cap2 = freeAbove(21, 256) / 4096;
+    cap1 = cap1 > 1 ? (cap1 - 1 < n1 ? cap1 - 1 : n1) : 0;
+    cap2 = cap2 > 1 ? (cap2 - 1 < n2 ? cap2 - 1 : n2) : 0;
+    void* raw1 = cap1 ? PR_ALLOC(29, cap1 * 4096 + 32) : 0;
+    void* raw2 = cap2 ? PR_ALLOC(21, cap2 * 4096 + 32) : 0;
+    if (!raw1)
+        cap1 = 0;
+    if (!raw2)
+        cap2 = 0;
+    unsigned char* store = (unsigned char*)(((u32)rawStore + 31) & ~31u);
+    unsigned char* s1 = (unsigned char*)(((u32)raw1 + 31) & ~31u);
+    unsigned char* s2 = (unsigned char*)(((u32)raw2 + 31) & ~31u);
+    for (u32 round = 0; round < 2; ++round) {
+        const bool zero = (round ^ copies) & 1;  // which way goes first alternates between samples
+        for (u32 mem = 0; mem < 2; ++mem) {
+            u32 t = OSGetTick(), n = 0;
+            for (u32 i = 0; i < nChanged; ++i)
+                if ((changed[i] >= 0x90000) == (mem == 1)) {
+                    copyPage(store + i * 4096, (const void*)(changed[i] << 12), zero);
+                    ++n;
+                }
+            cTicks[zero][mem] += OSGetTick() - t;
+            cPages[zero][mem] += n;
+            unsigned char* scratch = mem ? s2 : s1;
+            const u32 cap = mem ? cap2 : cap1;
+            t = OSGetTick();
+            n = 0;
+            for (u32 i = 0; i < nChanged && n < cap; ++i)
+                if ((changed[i] >= 0x90000) == (mem == 1))
+                    copyPage(scratch + 4096 * n++, store + i * 4096, zero);
+            cTicks[2 + zero][mem] += OSGetTick() - t;
+            cPages[2 + zero][mem] += n;
+        }
+    }
+    if (raw2)
+        PR_RELEASE(raw2);
+    if (raw1)
+        PR_RELEASE(raw1);
+    PR_RELEASE(rawStore);
+    ++copies;
+}
+
+// Loop top done, a census pass: its first hash (the set built and its base taken at the first).
+void topDone()
+{
+    if (state || failed || prPass < EVERY || prPass % EVERY)
+        return;
+    prQuietTo = prPass + QUIET;
+    if (!built) {
+        if (!build()) {
+            failed = 1;
+            return;
+        }
+        hashAll(0);
+        memcpy(hbase, hcur, nPages * 4);
+        built = 1;
+    } else {
+        hashAll(0);
+    }
+    state = 1;
+}
+
+// The render call: the logic's pages.
+void render()
+{
+    if (state == 1) {
+        hashAll(1);
+        state = 2;
+    }
+}
+
+// The next loop top, before anything else: the render's pages (and the rest of the pass's), the tally
+// and the copies.
+void top()
+{
+    if (state != 2)
+        return;
+    hashAll(2);
+    state = 0;
+    u32 L = 0, R = 0, U = 0, k = 0, ug[G_COUNT];
+    for (u32 g = 0; g < G_COUNT; ++g)
+        ug[g] = 0;
+    nChanged = 0;
+    for (u32 r = 0; r < nRuns; ++r)
+        for (u32 j = 0; j < runs[r].n; ++j, ++k) {
+            unsigned char f = fl[k];
+            if (hcur[k] != hbase[k])
+                f |= 4;
+            if (f & 3) {
+                f |= 8;
+                ++U;
+                ++ug[runs[r].g];
+                if (nChanged < MAXCHANGED)
+                    changed[nChanged++] = runs[r].p0 + j;
+            }
+            L += f & 1;
+            R += (f >> 1) & 1;
+            fl[k] = f & ~3;
+        }
+    for (u32 g = 0; g < G_COUNT; ++g) {
+        gU[g] += ug[g];
+        if (ug[g] > gMax[g])
+            gMax[g] = ug[g];
+    }
+    totL += L;
+    totR += R;
+    totU += U;
+    if (U > maxU)
+        maxU = U;
+    if (U < minU)
+        minU = U;
+    ++samples;
+    timeCopies();
+}
+
+const char* groupName(u32 g) { return g < NHEAPS ? HEAPS[g] : g == G_DOL ? "DOL ranges" : "module data and bss"; }
+u32 tenth(u32 sum, u32 n) { return n ? (sum * 10 + n / 2) / n : 0; }
+// tenths of a us per page
+u32 perPage(u32 ticks, u32 pages) { return pages ? (ticks / 243 * 40 + (ticks % 243) * 40 / 243) / pages : 0; }
+
+void report(void* f, char* line)
+{
+    if (!built) {
+        prLine(f, failed ? "page census: could not start (no room in the Network heap for its hashes)"
+                         : "page census: no sample (the match ended before its 600th pass)");
+        return;
+    }
+    u32 ever = 0, any = 0;
+    for (u32 k = 0; k < nPages; ++k) {
+        ever += (fl[k] & 4) != 0;
+        any += (fl[k] & 8) != 0;
+    }
+    const u32 hashUs = hashes ? hashTicks / hashes / 243 * 4 : 0;
+    sprintf(line, "page census: %u samples (one pass in %u from pass %u); set %u pages (%u KB) in %u runs; one hash of "
+                  "the set took %u.%u ms",
+            samples, EVERY, EVERY, nPages, nPages * 4, nRuns, hashUs / 1000, hashUs % 1000 / 100);
+    prLine(f, line);
+    prLine(f, modText);
+    const u32 tl = tenth(totL, samples), tr = tenth(totR, samples), tu = tenth(totU, samples);
+    sprintf(line, "4 KB pages changed in one pass: logic avg %u.%u, render avg %u.%u, the whole pass avg %u.%u min %u max "
+                  "%u; changed in at least one sample %u, differ from the first sample %u",
+            tl / 10, tl % 10, tr / 10, tr % 10, tu / 10, tu % 10, samples ? minU : 0, maxU, any, ever);
+    prLine(f, line);
+    prLine(f, "census by group: name, start, size, pages | pass avg | pass max | changed in a sample | differ from the "
+              "first sample (from the second sample on, this counts the timed copies' blocks in heaps 20, 21 and 29)");
+    for (u32 g = 0; g < G_COUNT; ++g) {
+        if (!gPages[g])
+            continue;
+        u32 ga = 0, ge = 0, k = 0;
+        for (u32 r = 0; r < nRuns; ++r)
+            for (u32 j = 0; j < runs[r].n; ++j, ++k)
+                if (runs[r].g == g) {
+                    ga += (fl[k] & 8) != 0;
+                    ge += (fl[k] & 4) != 0;
+                }
+        const u32 a = tenth(gU[g], samples);
+        sprintf(line, "  %-22.22s %08x %8x %5u | %u.%u | %u | %u | %u", groupName(g), gStart[g], gSize[g], gPages[g],
+                a / 10, a % 10, gMax[g], ga, ge);
+        prLine(f, line);
+    }
+    if (!copies) {
+        sprintf(line, "copies: none (%u samples found too little room in the fighter 3 resource heap)", copyMiss);
+        prLine(f, line);
+        return;
+    }
+    u32 v[8];
+    for (u32 i = 0; i < 4; ++i)
+        for (u32 mem = 0; mem < 2; ++mem)
+            v[2 * i + mem] = perPage(cTicks[i][mem], cPages[i][mem]);
+    sprintf(line, "copies: %u samples (%u without room); us per 4 KB page, plain / with dcbz: save from MEM1 %u.%u / %u.%u, "
+                  "from MEM2 %u.%u / %u.%u; restore into MEM1 %u.%u / %u.%u, into MEM2 %u.%u / %u.%u",
+            copies, copyMiss, v[0] / 10, v[0] % 10, v[2] / 10, v[2] % 10, v[1] / 10, v[1] % 10, v[3] / 10, v[3] % 10,
+            v[4] / 10, v[4] % 10, v[6] / 10, v[6] % 10, v[5] / 10, v[5] % 10, v[7] / 10, v[7] % 10);
+    prLine(f, line);
+    const u32 plain = (cTicks[0][0] + cTicks[0][1]) / copies * 100 / TICKS_PER_MS,
+              zero = (cTicks[1][0] + cTicks[1][1]) / copies * 100 / TICKS_PER_MS;
+    sprintf(line, "pages copied each way: saves %u from MEM1 and %u from MEM2, restores %u into MEM1 and %u into MEM2 (as "
+                  "many as the scratch held); one save of a sample's changed pages took %u.%02u ms plain, %u.%02u ms "
+                  "with dcbz",
+            cPages[0][0], cPages[0][1], cPages[2][0], cPages[2][1], plain / 100, plain % 100, zero / 100, zero % 100);
+    prLine(f, line);
+}
+}  // namespace cen
+
+void cenRender() { cen::render(); }
+
 void prWrite()
 {
     char path[64], line[600];
@@ -1315,8 +1958,10 @@ void prWrite()
     if (prDelay >= 0)
         sprintf(line + strlen(line), "Online: input delay %d, lead %d.", prDelay, prLead);
     prLine(f, line);
-    sprintf(line, "hooks: pad %08x render %08x sync %08x retrace %08x; Syringe heap largest free %u -> %u", prAt[0],
-            prAt[1], prAt[2], prAt[3], prSyrBefore, prSyrAfter);
+    sprintf(line, "hooks: pad %08x render %08x sync %08x retrace %08x render done %08x; Syringe heap largest free %u -> "
+                  "%u; \"timing\" %s%s",
+            prAt[0], prAt[1], prAt[2], prAt[3], prAt[4], prSyrBefore, prSyrAfter, cfg.timing ? "on" : "off",
+            cfg.timing && prOnline ? " (not used: an online match)" : "");
     prLine(f, line);
     sprintf(line, "counts: loop passes %u, pad thread passes %u, retraces %u, renders %u, GPU done (FFE0) %u, copies "
                   "(F000) %u, other tokens %u, tokens unread %u, pictures shown %u, shown but unmatched %u, copied but "
@@ -1343,6 +1988,53 @@ void prWrite()
                 o += sprintf(o, i == PB - 1 ? " %u+:%u" : " %u:%u", i * HWIDTH[h], x.b[i]);
         prLine(f, line);
     }
+    prLine(f, "CPU work of a pass (work plus rend, less the render start's wait for a slot): samples, average, the "
+              "50th / 95th / 99th percentile (each a quarter-ms bucket's upper edge), then count per quarter-ms bucket "
+              "by its first ms (\"6.25:12\"; the last, \"20+\", everything above)");
+    for (u32 w = 0; w < 2; ++w) {
+        const Fine& x = w ? fineHidden : fineDrawn;
+        const u32 avg = x.n ? x.sum / x.n : 0, p50 = finePct(x, 500), p95 = finePct(x, 950), p99 = finePct(x, 990);
+        char* o = line + sprintf(line, "%s: n %u, avg %u.%02u ms, p50 %u.%02u, p95 %u.%02u, p99 %u.%02u |",
+                                 w ? "hidden pass" : "drawn pass", x.n, avg / 1000, avg % 1000 / 10, p50 / 100, p50 % 100,
+                                 p95 / 100, p95 % 100, p99 / 100, p99 % 100);
+        for (u32 k = 0; k < FB && o < line + sizeof(line) - 16; ++k)
+            if (x.b[k])
+                o += sprintf(o, k == FB - 1 ? " 20+:%u" : " %u.%02u:%u", k / 4, k % 4 * 25, x.b[k]);
+        prLine(f, line);
+    }
+    {
+        char* o = line + sprintf(line, "heaps a 1v1 leaves unused, at pass 240 (type, name, size, largest free, bytes):");
+        for (u32 i = 0; i < 6; ++i)
+            o += sprintf(o, " %d %s %u %u;", ROOM_HEAPS[i], roomName[i] ? roomName[i] : "-", roomSize[i], roomFree[i]);
+        prLine(f, line);
+    }
+    if (cfg.timing && !prOnline) {
+        sprintf(line, "hidden passes: %u (one in 60 from pass 240; their picture shows for one refresh with the scene "
+                      "left out). The histograms leave out each census pass and the %u after it; the counts above "
+                      "include them.",
+                prHidden, cen::QUIET);
+        prLine(f, line);
+        if (pmPasses) {
+            const u32 n = pmPasses, cyc = pmSum[0] / n * 64 + pmSum[0] % n * 64 / n,
+                      ins = pmSum[1] / n * 64 + pmSum[1] % n * 64 / n, miss = pmSum[2] / n * 64 + pmSum[2] % n * 64 / n,
+                      dcm = pmSum[3] / n * 64 + pmSum[3] % n * 64 / n, ticks = pmTicks / n * 64 + pmTicks % n * 64 / n;
+            const u32 perTick = ticks >= 100 ? cyc / (ticks / 100) : 0, ipc = cyc >= 100 ? ins / (cyc / 100) : 0,
+                      share = cyc >= 1000 ? miss / (cyc / 1000) : 0;  // hundredths, hundredths, tenths of a percent
+            sprintf(line, "CPU counters over a drawn pass's logic (loop top done -> render call), the average of %u passes: "
+                          "cycles %u (%u.%02u per timebase tick; a Wii's CPU runs 12 to its timebase's 1), instructions "
+                          "completed %u (%u.%02u a cycle), cycles in L1 load misses %u (%u.%u%% of the cycles), L1 data "
+                          "cache misses %u",
+                    n, cyc, perTick / 100, perTick % 100, ins, ipc / 100, ipc % 100, miss, share / 10, share % 10, dcm);
+        } else {
+            sprintf(line, "CPU counters: no drawn pass counted");
+        }
+        prLine(f, line);
+        cen::report(f, line);
+    }
+    if (cen::block) {
+        PR_RELEASE(cen::block);
+        cen::block = 0;
+    }
     if (f)
         FAFclose(f);
     sprintf(line, "timing probe: match %u written to %sppw_timing_%u.txt%s", prMatch, MOD_PATCH_DIR, prMatch,
@@ -1367,11 +2059,22 @@ void prTop()
 {
     if (!prTried)
         prInstall();
-    const u32 t = OSGetTick();
+    unhide();
     const bool match = prInMatch();
+    if (match && prArmed)
+        cen::top();
+    const u32 t = OSGetTick();
     if (match && !prArmed) {
         memset(hist, 0, sizeof(hist));
         memset(ring, 0, sizeof(ring));
+        memset(&fineDrawn, 0, sizeof(fineDrawn));
+        memset(&fineHidden, 0, sizeof(fineHidden));
+        memset(roomSize, 0, sizeof(roomSize));
+        memset(roomFree, 0, sizeof(roomFree));
+        prQuietTo = prAfterHidden = prOnline = prHidden = 0;
+        cen::reset();
+        if (cfg.timing)
+            pmStart();
         prPass = prRun = prPadPasses = prVis = prOtherTok = prNoRegs = prShows = prShowMiss = prReplaced = prLateGpu = 0;
         prRenders = prFfe0 = prF000 = 0;
         prLastWs = prLastRetrace = prSpan2 = prOnTime = prLater = 0;
@@ -1383,6 +2086,7 @@ void prTop()
         prArmed = 1;
     } else if (!match && prArmed) {
         prArmed = 0;
+        pmStop();
         prWrite();
     }
     if (!prArmed)
@@ -1392,10 +2096,13 @@ void prTop()
     r.id = 0;
     r.pad = prLastPad;
     r.top = t;
-    r.rend = r.done = r.ready = 0;
+    r.rend = r.done = r.ready = r.work = r.fin = r.ws = 0;
+    r.kind = id == prAfterHidden ? 2 : 0;
     r.vi = prVis;
     r.id = id;
     prTaken = 0;
+    if (id == 240)
+        noteRoom();
     if (prLastVi)
         prAdd(H_TOPPH, t - prLastVi);
     const u32 rc = llRetraces();
@@ -1416,6 +2123,8 @@ void prTop()
         prDelay = s->run.delay;
         prLead = s->run.adv_bias;
     }
+    if (sessionMode())
+        prOnline = 1;  // the session's match (sessionMode: PPS1 leaves the match to the session)
 }
 
 // Loop top done (after the session's wait, if any): the frame's work starts.
@@ -1424,10 +2133,20 @@ void prTopDone()
     if (!prArmed)
         return;
     prRun = OSGetTick();
+    if (pmOn)
+        pmRead(pmAt);
     Pass& r = ring[prPass & 7];
     prAdd(H_HOLD, prRun - r.top);
     if (!prTaken && r.pad)
         prAdd(H_AGE, r.top - r.pad);  // no session input this pass (offline): the loop top's sample
+    if (!cfg.timing || prOnline)
+        return;
+    if (prPass >= 240 && prPass % 60 == 45 && prPass > prQuietTo && hide()) {
+        r.kind = 1;
+        prAfterHidden = prPass + 1;
+        ++prHidden;
+    }
+    cen::topDone();
 }
 }  // namespace
 
