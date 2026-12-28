@@ -233,6 +233,7 @@ static void send_state(BoSession *s, uint64_t now, int tick)
 	st.match_setup = &s->setup; /* (the host's, once decided) */
 	st.winner = s->last_winner;
 	st.no_sp = !s->cfg.advertise_sp;
+	st.wii = 1;
 	if (s->at_s) {
 		st.hold = s->hold;
 		st.cdl = 0; /* deviation: no live countdown input (S3 scope) */
@@ -752,6 +753,8 @@ static void handle_control(BoSession *s, const char *text, uint32_t len, uint32_
 		p->gekko_bundles = in->gb;
 	if (in->sp != BO_ABSENT)
 		p->small_pieces = in->sp;
+	if (in->pw != BO_ABSENT)
+		p->wii = in->pw;
 	from_host = !s->cfg.host; /* slot == HostSlot() && !IsHost(): the peer, unless we are the host */
 	if (in->at_s != BO_ABSENT)
 		p->at_s = in->at_s;
@@ -1594,12 +1597,14 @@ static int barrier(BoSession *s, uint64_t now)
 		{
 			int delay = s->cfg.input_delay, lead = 0;
 			Line l = {{0}, 0};
-			if (delay < 0 && s->cfg.no_lead)
+			/* a Peak+ Wii on the other side waits for inputs as we do: neither rolls back, so the
+			 * whole ping is input delay on both, the same on both (no lead: it could not run ahead) */
+			if (delay < 0 && (s->cfg.no_lead || s->peer.wii))
 				delay = bo_auto_delay(clamp_rtt(p));
 			else if (delay < 0)
 				bo_auto_lead(clamp_rtt(p), &delay, &lead);
 			if (s->cfg.test_local_delay > 0 && s->cfg.test_local_delay - 1 < delay) {
-				const int total = s->cfg.no_lead || s->cfg.input_delay >= 0 ? delay : delay + lead;
+				const int total = s->cfg.no_lead || s->peer.wii || s->cfg.input_delay >= 0 ? delay : delay + lead;
 				lead = s->cfg.test_lead != -128 ? s->cfg.test_lead : total - (s->cfg.test_local_delay - 1);
 				delay = s->cfg.test_local_delay - 1;
 			}

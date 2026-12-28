@@ -112,6 +112,8 @@ typedef struct {
 	uint8_t winner;
 	uint8_t behind;
 	uint8_t suggestions;  /* "sg": takes 'S' datagrams (the Wii does not) */
+	uint8_t wii;          /* "pw": a Peak+ Wii, which waits for inputs and does not roll back (Brawl
+				 Online ignores the key; another Peak+ Wii picks its delay by it) */
 	uint8_t no_sp;        /* 1: leave "sp" out, so peers send 1200-byte pieces, not 548 (a Wii
 				 receives 548-byte pieces with loss: S3 step 4); 0: "sp":1 as upstream */
 	/* (opt, with at_s) the buttons held at the barrier; cdl: takes "cd" messages */
@@ -208,7 +210,7 @@ typedef struct {
 	/* st; a flag or step that was absent (or not a bool / number) is BO_ABSENT */
 	uint8_t host, slot;
 	char name[BO_NAME_MAX + 1]; /* cut to BO_NAME_MAX bytes as TruncateName does */
-	uint8_t gb, sp, sg;
+	uint8_t gb, sp, sg, pw;
 	uint32_t match, seed;
 	uint8_t at_s, applied, at_start, go, behind;
 	uint64_t setup_hash;

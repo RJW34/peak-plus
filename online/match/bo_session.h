@@ -251,6 +251,7 @@ typedef struct {
 	uint8_t have_packet;
 	char left_reason[200];
 	uint8_t small_pieces, gekko_bundles;
+	uint8_t wii; /* the peer is a Peak+ Wii ("pw"): it waits for inputs, so no lead is asked of it */
 	char name[BO_NAME_MAX + 1];
 	uint8_t at_s, applied, at_start, go;
 	uint32_t match_index;

@@ -503,6 +503,29 @@ void AutoLead()
   std::printf("   auto lead: LAN -> delay 0 lead 2, 130 ms -> delay %d lead %d\n", d, l);
 }
 
+// Two Peak+ Wiis: each says "pw" in its state, so neither asks the other for a lead it could not
+// run (only a rolling-back Brawl Online Dolphin can): both take the whole ping as input delay, the
+// same delay on both, and the match runs.
+void WiiVsWii()
+{
+  const int before = g_failures;
+  Pair p;
+  p.hc.input_delay = p.jc.input_delay = -1;  // auto, as a Wii plays
+  p.net.delay_us = 60000;                    // 120 ms round trip
+  p.h.run_frames = p.j.run_frames = 1000000;
+  p.Start();
+  p.Run(T0 + 60 * S, [&] { return p.h.s->phase == BO_PH_RUNNING && p.j.s->phase == BO_PH_RUNNING && p.j.ran >= 60; });
+  CHECK(p.h.s->peer.wii == 1 && p.j.s->peer.wii == 1);
+  CHECKF(p.h.s->run.delay == p.j.s->run.delay && p.h.s->run.delay >= 3 && p.h.s->run.delay <= 5,
+         "delays %d / %d", p.h.s->run.delay, p.j.s->run.delay);
+  CHECKF(p.h.s->run.adv_bias == 0 && p.j.s->run.adv_bias == 0, "leads %d / %d", p.h.s->run.adv_bias,
+         p.j.s->run.adv_bias);
+  CHECK(p.j.ran >= 60 && p.h.s->error[0] == 0 && p.j.s->error[0] == 0);
+  std::printf("   Wii vs Wii, 120 ms: both see \"pw\"; input delay %d on both, no lead; %d frames run\n",
+              p.h.s->run.delay, p.j.ran);
+  p.DumpOnFail(before);
+}
+
 // Our give-up (the Wii's hold for a setup that never comes): we end in Error and report the
 // disconnect, and the peer hears why at once.
 void WeGiveUpInMenus()
@@ -1379,6 +1402,7 @@ void test_bo_session()
   WeGiveUpInMenus();
   AutoDelay();
   AutoLead();
+  WiiVsWii();
   WeStopInMenus();
   StartBarrierTimeout();
   LeftSceneInCountdown();

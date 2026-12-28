@@ -351,6 +351,8 @@ uint32_t bo_write_state(const BoState *st, char *out, uint32_t cap)
 	kstr(&o, "name", st->name, &first);
 	if (barrier_sync)
 		knum(&o, "ports", st->ports, &first);
+	if (st->wii)
+		knum(&o, "pw", 1, &first);
 	if (st->host && st->have_seed)
 		knum(&o, "seed", st->seed, &first);
 	key(&o, "sel", &first);
@@ -884,7 +886,7 @@ int bo_read_control(const char *text, uint32_t len, BoControlIn *in)
 	uint32_t n;
 
 	memset(in, 0, sizeof(*in));
-	in->host = in->gb = in->sp = in->sg = BO_ABSENT;
+	in->host = in->gb = in->sp = in->sg = in->pw = BO_ABSENT;
 	in->at_s = in->applied = in->at_start = in->go = in->behind = BO_ABSENT;
 	in->setup_start = in->setup_cv = 0xFFFFFFFF;
 	{
@@ -960,6 +962,7 @@ int bo_read_control(const char *text, uint32_t len, BoControlIn *in)
 	if (!uint_max(o, "gb", 0xFFFFFFFF, &n)) in->gb = n >= 1;
 	if (!uint_max(o, "sp", 0xFFFFFFFF, &n)) in->sp = n >= 1;
 	if (!uint_max(o, "sg", 0xFFFFFFFF, &n)) in->sg = n >= 1;
+	if (!uint_max(o, "pw", 0xFFFFFFFF, &n)) in->pw = n >= 1;
 	if (!get(o, "name", &v) && !json_string(v, buf, sizeof(buf))) {
 		/* PeerData::TruncateName: 64 bytes, not inside a UTF-8 sequence */
 		n = (uint32_t)strlen(buf);
