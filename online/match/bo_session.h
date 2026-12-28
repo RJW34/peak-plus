@@ -167,6 +167,11 @@ typedef struct {
 	uint8_t pick_from_stages; /* "pickFromStages": a pick that is not on `stages` is drawn instead */
 	uint8_t alternate_stages; /* "alternateStages": a pick plays the alternate its held buttons select */
 	uint8_t ranked;           /* a Ranked set (mode 0): the rules above */
+	/* A room's game (GameplayOnlineBackend.cpp:91-142): our in-game port + 1 (the room slot, 1 or
+	 * 2: the session pairs a port with its neighbour), 0: the host P1, the joiner P2; and the ports
+	 * (bits) that pick its first game's stage (the room's last loser). The room's host decides. */
+	uint8_t room_slot;
+	uint8_t initial_pickers;
 } BoSessionConfig;
 
 #define BO_REC_RING 256 /* frames of checksums and restore values kept (> BO_RECOVERY_WINDOW + 8) */

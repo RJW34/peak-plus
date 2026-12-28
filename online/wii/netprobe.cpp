@@ -341,6 +341,28 @@ void startSearch()
 bool matchSession(const MmResult* r, uint32_t host, uint16_t port, bool lobby, char* why)
 {
     cfg.sc.host = r->is_host;
+    cfg.sc.roomSlot = cfg.sc.roomPickers = 0;
+    if (r->room_host) {
+        // A room's game (GameplayOnlineBackend.cpp:91-142): every player on their slot, the room's
+        // host deciding. The session pairs slots 1 and 2 only.
+        u32 local = 0, ports = 0;
+        for (int i = 0; i < r->player_count; ++i) {
+            ports |= 1u << (r->players[i].port & 31);
+            if (r->players[i].is_local)
+                local = r->players[i].port;
+        }
+        if (r->player_count != 2 || ports != 0x6 || (r->room_host != 1 && r->room_host != 2)) {
+            sprintf(why, "Peak+ plays room games of two players in slots 1 and 2.");
+            return false;
+        }
+        if (r->has_set) {
+            sprintf(why, "Peak+ plays room games without sets.");
+            return false;
+        }
+        cfg.sc.host = local == r->room_host;
+        cfg.sc.roomSlot = local;
+        cfg.sc.roomPickers = r->room_pickers & 0x3;
+    }
     sprintf(cfg.sc.peer, "%u.%u.%u.%u:%u", host >> 24, host >> 16 & 255, host >> 8 & 255, host & 255, port);
     cfg.sc.localPort = ppw_sock_port();
     cfg.sc.waitSeconds = 0;

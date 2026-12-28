@@ -2218,7 +2218,8 @@ int bo_session_init(BoSession *s, const BoSessionConfig *cfg, const BoSessionEnv
 		return -1;
 	s->cfg = *cfg;
 	s->env = *env;
-	s->local_slot = cfg->host ? 0 : 1;
+	s->local_slot = cfg->room_slot ? (uint8_t)(cfg->room_slot - 1) : cfg->host ? 0 : 1;
+	s->last_pickers = cfg->initial_pickers & 0x3;
 	/* Connect GS:10056-10088: the joiner's peer is the host at its address, confirmed; a host
 	 * that knows the joiner's address sends to it from the start, confirmed by its first message */
 	if (cfg->peer_ip && cfg->peer_port) {

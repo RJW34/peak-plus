@@ -38,6 +38,7 @@ static struct {
 	uint16_t end_len[ENDS_KEPT];
 	uint32_t end_count;
 	int (*handler)(const char *text, uint32_t len);
+	int (*room_handler)(const char *text, uint32_t len);
 	int enet_ready;
 } on;
 
@@ -293,6 +294,8 @@ static void on_message(const char *text, uint32_t len)
 	char type[24], error[160];
 	int b;
 
+	if (on.room_handler && on.room_handler(text, len))
+		return;
 	if (on.handler && on.handler(text, len))
 		return;
 	type[0] = error[0] = '\0';
@@ -406,3 +409,4 @@ OnlineState online_state(void) { return on.state; }
 const char *online_error(void) { return on.error; }
 void online_beat(void) { ++on.beats; }
 void online_set_handler(int (*handler)(const char *text, uint32_t len)) { on.handler = handler; }
+void online_set_room_handler(int (*handler)(const char *text, uint32_t len)) { on.room_handler = handler; }

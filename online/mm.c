@@ -366,6 +366,7 @@ int mm_parse_ticket_resp(const char *text, uint32_t len, MmResult *r, char *erro
 		json_bool(v, &r->pick_from_stages);
 	if (json_get(msg, "alternateStages", &v) == 0)
 		json_bool(v, &r->alternate_stages);
+	r->has_set = json_get(msg, "set", &v) == 0 && !json_is_null(v);
 	if (parse_rules(msg, &r->rules, error, error_cap) != 0)
 		return -1;
 	r->response_len = len < sizeof(r->response) - 1 ? len : (uint32_t)sizeof(r->response) - 1;
@@ -388,6 +389,8 @@ int mm_start(const MmConfig *c, const MmUser *u, uint8_t mode, const char *targe
 	mm_stop();
 	memset(&mm.result, 0, sizeof(mm.result));
 	mm.result.mode = mode;
+	mm.result.room_host = c->room_host;
+	mm.result.room_pickers = c->room_pickers;
 	mm.error[0] = '\0';
 
 	if (ppw_sock_open(c->local_port) != 0) {

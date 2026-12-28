@@ -50,6 +50,8 @@ void online_beat(void);
 int online_send(const char *json, uint32_t len);
 /* Messages that are not the connection's own (chat's) go here first; nonzero: taken. */
 void online_set_handler(int (*handler)(const char *text, uint32_t len));
+/* Brawl Online's room messages (rooms.c), offered before the handler above. */
+void online_set_room_handler(int (*handler)(const char *text, uint32_t len));
 
 /* One Ranked game's end as this player's game saw it (BO's Spectate.cpp Uploader::ReportEnd). */
 typedef struct {

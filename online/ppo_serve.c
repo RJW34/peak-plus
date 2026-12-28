@@ -23,6 +23,7 @@
 #include "online.h"
 #include "ranked_report.h"
 #include "mirror.h"
+#include "rooms.h"
 #include "p2p.h"
 #include "ppw_net.h"
 #include "match/ranked_setup.h"
@@ -35,11 +36,11 @@ int sprintf(char *out, const char *fmt, ...); /* the game's (MSL) on the Wii */
 enum {
 	CMD_GET_MATCH_STATE = 0xB3, CMD_FIND_OPPONENT = 0xB4, CMD_GET_ONLINE_STATUS = 0xB9,
 	CMD_CLEANUP_CONNECTION = 0xBA, CMD_FETCH_CODE_SUGGESTION = 0xBE, CMD_GP_COMPLETE_STEP = 0xC0,
-	CMD_GP_FETCH_STEP = 0xC1, CMD_GET_RANK = 0xE3
+	CMD_GP_FETCH_STEP = 0xC1, CMD_ROOM = 0xD0, CMD_GET_RANK = 0xE3
 };
 enum { STATUS_OK = 0, STATUS_UNSUPPORTED = 0xFF };
 enum { MS_IDLE = 0, MS_INITIALIZING = 1, MS_MATCHMAKING = 2, MS_CONNECTING = 3, MS_CONNECTED = 4, MS_ERROR = 5 };
-enum { MODE_RANKED = 0, MODE_UNRANKED = 1, MODE_DIRECT = 2 };
+enum { MODE_RANKED = 0, MODE_UNRANKED = 1, MODE_DIRECT = 2, MODE_TEAMS = 3 };
 #define NAME_LEN 16
 #define CODE_LEN 9
 #define ERROR_LEN 120
@@ -124,6 +125,25 @@ enum { MODE_RANKED = 0, MODE_UNRANKED = 1, MODE_DIRECT = 2 };
 #define SESSION_MAX 0x640
 #define NO_TEAM 0xFF
 #define PLAYERS 4
+/* Rooms (v5, docs/rooms-game-interface.md; GB:311-356) */
+#define L_ROOM 0x38
+#define S_ROOM_FLAGS 0x213
+#define S_ROOM_CODE 0x214
+#define S_ROOM_HOST 0x218
+#define S_ROOM_STATUS 0x219
+#define S_ROOM_MODE 0x21A
+#define SP_ROOM_SLOT 0x38
+#define SP_ROOM_TEAM 0x39
+#define SP_ROOM_CHAR 0x3A
+#define SP_ROOM_COSTUME 0x3B
+#define SP_ROOM_STOCKS 0x3D
+#define SP_ROOM_WINS 0x3E
+#define PV_STOCKS 0x39
+enum { RF_IN = 1, RF_PUBLIC = 2, RF_TEAMS = 4, RF_TEAM_COLORS = 0x10, RF_FRIENDS = 0x40 };
+enum { SLOT_OPEN = 1, SLOT_TAKEN = 2, SLOT_READY = 4, SLOT_HOST = 8, SLOT_IN_GAME = 0x10, SLOT_SITTING_OUT = 0x20,
+       SLOT_WATCHING = 0x40 };
+#define SCREEN_MATCH 5
+#define ROOM_START_GUARD_MS 90000 /* RO START_GUARD */
 
 enum { SR_IDLE, SR_NET, SR_MM, SR_P2P, SR_RELEASE, SR_SESSION, SR_ERROR };
 static const char *const SR_NAMES[] = {"idle", "waiting for the network", "mm", "P2P connecting",
@@ -170,6 +190,11 @@ static struct {
 	OnlineState online_last;
 	uint32_t online_tick;
 	int chat;                /* env.chat with an account */
+	/* a room's game (Rooms.cpp RoomGame, SuperviseGame) */
+	int room_game;
+	uint8_t rg_host, rg_pickers, rg_wins[PLAYERS], room_byte;
+	int rg_saw_session, rg_saw_match;
+	uint32_t rg_started, rg_result_seq, rg_match_index;
 } g;
 
 /* ---- big-endian memory, text */
@@ -246,7 +271,11 @@ static int first_time(uint8_t cmd)
 static const MmPlayer *port_player(const MmResult *r, int port)
 {
 	int i;
-	for (i = 0; i < r->player_count; ++i) {
+	for (i = 0; r->room_host && i < r->player_count; ++i) {
+		if ((int)r->players[i].port == port + 1)
+			return &r->players[i]; /* a room's game: every player on their slot (GB:3069-3077) */
+	}
+	for (i = 0; !r->room_host && i < r->player_count; ++i) {
 		const int host = (r->players[i].is_local != 0) == (r->is_host != 0);
 		if (host == (port == 0))
 			return &r->players[i];
@@ -452,7 +481,7 @@ static void online_step(void)
 	const int in_match = s && s->phase >= BO_PH_BARRIER && s->phase <= BO_PH_RUNNING;
 	char line[240];
 	OnlineState st;
-	if (!g.online && g.net == 2 && g.account && (ranked_allowed() || g.chat)) {
+	if (!g.online && g.net == 2 && g.account) {
 		OnlineConfig c;
 		memset(&c, 0, sizeof(c));
 		g.online = ppw_resolve(g.a.server, &c.server_host) == 0 ? 1 : -1;
@@ -464,6 +493,7 @@ static void online_step(void)
 			c.engine_version = "0.1.0";
 			c.netcode = g.a.netcode ? g.a.netcode : 2;
 			c.chat_key = g.chat ? g.env.chat->key_hex() : 0;
+			online_set_room_handler(rooms_handle);
 			if (g.chat)
 				online_set_handler(g.env.chat->on_message); /* chat-* before anything else */
 			online_start(&c); /* a failed first try is tried again by itself */
@@ -613,13 +643,17 @@ static void start_mm(void)
 		c.avoid_uid = g.avoid_uid;
 		c.after = g.after;
 	}
+	if (g.room_game) {
+		c.room_host = g.rg_host;
+		c.room_pickers = g.rg_pickers;
+	}
 	g.last_mm = MM_IDLE;
-	if (mm_start(&c, &u, g.mode, g.mode == MODE_DIRECT ? g.target : "") != 0) {
+	if (mm_start(&c, &u, g.mode, g.mode == MODE_DIRECT || g.mode == MODE_TEAMS ? g.target : "") != 0) {
 		fail(mm_error()[0] ? mm_error() : "The search did not start.");
 		return;
 	}
-	sprintf(line, "%s for %s%s, from port %u", g.mode == MODE_DIRECT ? "Direct" : g.mode == MODE_RANKED ? "Ranked" : "Unranked",
-		g.mode == MODE_DIRECT ? g.target : "anyone", g.avoid ? " (not the last opponent: its ping check ended the set)" : "",
+	sprintf(line, "%s for %s%s, from port %u", g.mode == MODE_TEAMS ? "Room game" : g.mode == MODE_DIRECT ? "Direct" : g.mode == MODE_RANKED ? "Ranked" : "Unranked",
+		g.mode == MODE_DIRECT || g.mode == MODE_TEAMS ? g.target : "anyone", g.avoid ? " (not the last opponent: its ping check ended the set)" : "",
 		mm_result()->local_port);
 	enter(SR_MM, line);
 }
@@ -726,6 +760,119 @@ static void search_step(void)
 	}
 	default:
 		break;
+	}
+}
+
+/* ---- a room's games (Rooms.cpp StartGame, SuperviseGame, EndGame) */
+
+static uint8_t screen_now(void) { return g.b.local && g.b.local_size > L_SCREEN ? g.b.local[L_SCREEN] : 0; }
+
+static void room_end(int played, const char *error, int pickers, const uint8_t *wins, const char *why)
+{
+	g.room_game = 0;
+	rooms_game_end(played, error, pickers, wins, 1, ppw_time_ms());
+	cleanup(why);
+}
+
+/* room-start: the room's game, as a ticket of mode 3 with the room code (RO StartGame). Peak+'s
+ * session pairs slots 1 and 2 without Teams or a set; another game is refused here, and the
+ * server takes it back after its tickets' 15 s. */
+static void room_start(const RoomStart *st)
+{
+	const RoomView *v = rooms_view();
+	char line[200];
+	const char *refused = 0;
+	uint8_t players = st->players;
+	int i;
+	if (!players && v) {
+		for (i = 0; i < ROOM_SLOTS; ++i) {
+			if (v->slots[i].taken && !v->slots[i].sitting_out)
+				players |= (uint8_t)(1u << i);
+		}
+	}
+	if (!v)
+		refused = "You are not in a room.";
+	else if (players != 0x3)
+		refused = "Peak+ plays room games of two players in slots 1 and 2.";
+	else if (v->teams)
+		refused = "Peak+ plays room games without teams.";
+	else if (v->set_on || v->strikes)
+		refused = "Peak+ plays room games without sets or strikes.";
+	else if (!g.account)
+		refused = "No account in /Project+/ppw_net.json (server, uid, playKey).";
+	else if (g.net != 2)
+		refused = "The network is not up.";
+	sprintf(line, "room %s: game %u starts (%s), host P%u, players 0x%x, pickers 0x%x%s%s", st->code, rooms_game(), st->match_id,
+		st->host, players, st->pickers, refused ? ": refused, " : "", refused ? refused : "");
+	say(line);
+	cleanup("a room game");
+	g.room_game = 1;
+	g.rg_host = st->host;
+	g.rg_pickers = st->pickers;
+	g.rg_saw_session = g.rg_saw_match = 0;
+	g.rg_started = ppw_time_ms();
+	memset(g.rg_wins, 0, sizeof(g.rg_wins));
+	if (refused) {
+		room_end(0, refused, -1, 0, "refused");
+		return;
+	}
+	g.mode = MODE_TEAMS;
+	copy(g.target, sizeof(g.target), st->code);
+	g.last_ms = -1;
+	g.end_notice = 0;
+	start_mm();
+	if (g.sr == SR_ERROR)
+		room_end(0, g.error, -1, 0, "the room game did not start");
+}
+
+static void room_supervise(void)
+{
+	const BoSession *s = g.session;
+	const int in_match = s && s->phase >= BO_PH_BARRIER && s->phase <= BO_PH_RUNNING;
+	const uint32_t now = ppw_time_ms();
+	if (!g.room_game)
+		return;
+	if (rooms_phase() != ROOM_IN) {
+		g.room_game = 0;
+		rooms_game_end(0, 0, -1, 0, 0, now);
+		cleanup("left the room");
+		return;
+	}
+	if (!g.rg_saw_session && g.sr == SR_ERROR) {
+		room_end(0, g.error[0] ? g.error : "Could not connect to players.", -1, 0, "the room game's connect failed");
+		return;
+	}
+	if (s) {
+		if (!g.rg_saw_session) {
+			g.rg_saw_session = 1;
+			g.rg_match_index = s->match_index;
+			g.rg_result_seq = s->result_seq;
+		}
+		/* in its match, or a match of it has ended (end_running counts it) */
+		if (in_match || s->match_index != g.rg_match_index)
+			g.rg_saw_match = 1;
+		/* the room's win stars (bug report #196): the games the session saw end */
+		if (s->result_seq != g.rg_result_seq) {
+			g.rg_result_seq = s->result_seq;
+			if ((s->result.end & 3) != BO_END_DESYNC && s->result.winner < 2)
+				++g.rg_wins[s->result.winner];
+		}
+	}
+	/* the match is over once the game has left its scene (or the session ended) */
+	if (g.rg_saw_match && !in_match && (screen_now() != SCREEN_MATCH || !s || s->phase >= BO_PH_ENDED)) {
+		BoLobby lb;
+		int pickers = -1;
+		uint8_t wins[PLAYERS];
+		if (s) {
+			bo_session_lobby(s, &lb);
+			pickers = lb.pickers;
+		}
+		memcpy(wins, g.rg_wins, sizeof(wins));
+		room_end(1, "", pickers, wins, "the room game is over");
+	} else if (g.rg_saw_session && !g.rg_saw_match && (!s || s->phase >= BO_PH_ENDED)) {
+		room_end(0, "Lost the connection to the other players.", -1, 0, "the room game's session ended");
+	} else if (!g.rg_saw_session && (g.sr == SR_IDLE || now - g.rg_started > ROOM_START_GUARD_MS)) {
+		room_end(0, "Could not connect to players.", -1, 0, "the room game never connected");
 	}
 }
 
@@ -1004,6 +1151,32 @@ static void service(void)
 			}
 			break;
 		}
+		case CMD_ROOM: {
+			/* GB RoomResponse: one op of the room CSS, answered with the status line. The code is
+			 * u16[9] at +4 (ASCII or full width). */
+			char code[CODE_LEN + 1];
+			int k, ok;
+			for (k = 0; k < CODE_LEN; ++k) {
+				uint32_t c = (uint32_t)in[4 + 2 * k] << 8 | in[5 + 2 * k];
+				if (c >= 0xFF01 && c <= 0xFF5E)
+					c = c - 0xFF01 + 0x21;
+				if (!c)
+					break;
+				code[k] = c < 0x80 ? (char)c : '?';
+			}
+			code[k] = 0;
+			ok = rooms_submit(in[0], in[1], in[2], code) == 0;
+			rooms_status(p, ppw_time_ms());
+			respond(seq, cmd, ok ? STATUS_OK : STATUS_UNSUPPORTED, p);
+			if (in[0] != ROOM_OP_POLL || first_time(cmd)) {
+				char shown[ROOM_TEXT_MAX];
+				get_text(shown, p + 8, ROOM_TEXT_MAX - 1);
+				sprintf(line, "request %u ROOM op %u %u %u%s%s -> phase %u '%s'%s", seq, in[0], in[1], in[2], code[0] ? " " : "",
+					code, p[0], shown, ok ? "" : " (refused)");
+				say(line);
+			}
+			break;
+		}
 		case CMD_GET_RANK:
 			/* RankInfo (GB RankResponse): state 0 (PPOnline shows no rating) until a set's result
 			 * gave the rating (ranked_report.c) */
@@ -1061,6 +1234,13 @@ static void read_lock(BoSession *s)
 	l.asl = asl_word(lk[LK_ASL], l.asl_high ? g.b.local[L_LOCK_ASL_HIGH] : 0);
 	l.game = lk[LK_GAME];
 	l.team = g.b.local[L_LOCK_TEAM];
+	if (g.room_game) {
+		/* GB:2966-2973: a room's game is a session of its own: the room's game N is its game 1, and
+		 * the player's colour is the room's */
+		const uint8_t k = (uint8_t)(l.game - (uint8_t)rooms_game());
+		l.game = l.game && k < 32 ? (uint8_t)(k + 1) : 0;
+		l.team = rooms_team();
+	}
 	for (i = 0; i < BO_PORT_VALUES_SIZE; ++i)
 		l.pv[i] = g.b.local[L_OWN + i];
 	pad = g.b.local[L_LOCK_PAD];
@@ -1079,6 +1259,65 @@ static void read_lock(BoSession *s)
 	}
 }
 
+/* GB PutRoom: the room into SESSION, by slot (= in-game port). Without a room game's session,
+ * `game` is the room's next game number and the stage pickers are the last room game's; with one,
+ * its game 1 is the room's game. */
+static void put_room(uint8_t *o, const RoomView *v, const BoLobby *lb)
+{
+	const int session = lb && g.room_game;
+	int i, k;
+	o[S_MODE] = MODE_TEAMS;
+	o[S_GAME] = (uint8_t)(session ? rooms_game() + lb->game - 1 : rooms_game());
+	for (i = 0; i < PLAYERS; ++i) {
+		uint8_t *pl = o + S_PLAYERS + i * SP_SIZE;
+		const RoomSlot *sl = &v->slots[i];
+		uint8_t bits = 0;
+		if (!lb)
+			pl[SP_PICKS_STAGE] = (rooms_pickers() >> i) & 1;
+		if (sl->open)
+			bits |= SLOT_OPEN;
+		if (sl->host || v->host == i + 1)
+			bits |= SLOT_HOST;
+		pl[SP_ROOM_TEAM] = NO_TEAM;
+		pl[SP_ROOM_CHAR] = 0xFF;
+		pl[SP_ROOM_COSTUME] = pl[SP_ROOM_STOCKS] = 0;
+		pl[SP_ROOM_WINS] = 0;
+		if (sl->taken) {
+			const int w = sl->wins + (session ? g.rg_wins[i] : 0);
+			pl[SP_ROOM_WINS] = (uint8_t)(w > 255 ? 255 : w);
+			bits |= SLOT_TAKEN;
+			if (sl->ready)
+				bits |= SLOT_READY;
+			if (sl->in_game && !session)
+				bits |= SLOT_IN_GAME;
+			if (sl->sitting_out)
+				bits |= SLOT_SITTING_OUT;
+			if (sl->watching)
+				bits |= SLOT_WATCHING;
+			pl[SP_ROOM_TEAM] = sl->team;
+			if (sl->character != 0xFF) {
+				pl[SP_ROOM_CHAR] = sl->character;
+				pl[SP_ROOM_COSTUME] = sl->costume;
+				pl[SP_ROOM_STOCKS] = sl->ready ? sl->stocks : 0;
+			}
+			/* a session's names (the match's players) stay; the room fills in the rest */
+			if (!pl[SP_NAME] && !pl[SP_NAME + 1]) {
+				put_text(pl + SP_NAME, sl->name, NAME_LEN);
+				put_text(pl + SP_CODE, sl->code, CODE_LEN);
+			}
+		}
+		pl[SP_ROOM_SLOT] = bits;
+	}
+	o[S_ROOM_FLAGS] = (uint8_t)(RF_IN | (v->is_public || v->invite ? RF_PUBLIC : 0) | (v->teams ? RF_TEAMS : 0) |
+				    (v->teams && v->team_colors ? RF_TEAM_COLORS : 0) |
+				    (!v->is_public && (v->friends || v->invite) ? RF_FRIENDS : 0));
+	for (k = 0; k < 4; ++k)
+		o[S_ROOM_CODE + k] = (uint8_t)v->code[k];
+	o[S_ROOM_HOST] = (uint8_t)(v->host ? v->host - 1 : 0xFF);
+	o[S_ROOM_STATUS] = v->status;
+	o[S_ROOM_MODE] = v->mode;
+}
+
 static void sync(void)
 {
 	const BoSession *s = g.session;
@@ -1091,6 +1330,11 @@ static void sync(void)
 	const uint32_t size = g.b.session_size < SESSION_MAX ? g.b.session_size : SESSION_MAX;
 	int i;
 	memset(&lb, 0, sizeof(lb));
+	/* the lock-in for the room (RO SetLocalLock): ready, game, character, costume, picked stocks */
+	if (g.b.local_size >= L_OWN + BO_PORT_VALUES_SIZE && rd32(g.b.local + L_LOCK)) {
+		const uint8_t *lk = g.b.local + L_LOCK;
+		rooms_set_lock(lk[LK_READY] != 0, lk[LK_GAME], lk[LK_KIND], lk[LK_COSTUME], g.b.local[L_OWN + PV_STOCKS], ppw_time_ms());
+	}
 	if (active)
 		read_lock(g.session);
 	if (active)
@@ -1098,7 +1342,7 @@ static void sync(void)
 	/* LOCAL, Dolphin's bytes only (the rest is the game's) */
 	memset(local, 0, sizeof(local));
 	local[L_STATE] = !active ? 0 : in_match ? 3 : s->phase >= BO_PH_CONNECTED && !s->peer_left ? 2 : 1;
-	local[L_LOCAL_PORT] = active ? s->local_slot : 0xFF;
+	local[L_LOCAL_PORT] = active ? s->local_slot : rooms_view() ? (uint8_t)(rooms_view()->you - 1) : 0xFF;
 	local[L_REMOTE_READY] = active && lb.remote_ready;
 	local[L_DISCONNECTED] = s && s->disconnected;
 	put_text(local + L_PEER_NAME, "", NAME_LEN);
@@ -1107,8 +1351,13 @@ static void sync(void)
 		if (peer)
 			put_text(local + L_PEER_NAME, peer->display_name, NAME_LEN);
 	}
-	if (g.b.local_size >= L_OURS_END && (!g.local_written || memcmp(local + 4, g.local_last + 4, L_OURS_END - 4))) {
+	if (g.b.local_size >= L_OURS_END && (!g.local_written || memcmp(local + 4, g.local_last + 4, L_OURS_END - 4) ||
+					      (g.b.local_size > L_ROOM && g.room_byte != (uint8_t)rooms_phase()))) {
 		memcpy(g.b.local + 4, local + 4, L_OURS_END - 4);
+		if (g.b.local_size > L_ROOM && g.b.version >= 5) {
+			g.room_byte = (uint8_t)rooms_phase();
+			g.b.local[L_ROOM] = g.room_byte;
+		}
 		memcpy(g.local_last, local, sizeof(local));
 		g.local_written = 1;
 		wr32(g.b.local, ++g.local_seq);
@@ -1210,6 +1459,8 @@ static void sync(void)
 		for (i = 0; i < PLAYERS; ++i)
 			o[S_PLAYERS + i * SP_SIZE + SP_TEAM] = NO_TEAM;
 	}
+	if (rooms_view() && g.b.version >= 5 && size > S_ROOM_MODE)
+		put_room(o, rooms_view(), active ? &lb : 0);
 	if (g.session_written && !memcmp(o + 4, g.session_last + 4, size - 4))
 		return;
 	memcpy(g.b.session + 4, o + 4, size - 4);
@@ -1219,6 +1470,8 @@ static void sync(void)
 }
 
 /* ---- entry points */
+
+static void rooms_log(const char *line) { say(line); }
 
 void ppo_serve_init(const PpoBlock *block, const PpoAccount *account, const PpoEnv *env)
 {
@@ -1231,6 +1484,7 @@ void ppo_serve_init(const PpoBlock *block, const PpoAccount *account, const PpoE
 	g.account = g.a.server[0] && g.a.uid[0] && g.a.play_key[0];
 	g.chat = g.env.chat && g.account;
 	mirror_session_block(g.b.session, g.b.session_size);
+	rooms_init(rooms_log);
 	if (g.account)
 		g.net = ppw_net_init() == 0 ? 1 : -1;
 	sprintf(line, "PPOM v%u: LOCAL %u bytes, SESSION %u bytes. Online as \"%s\" (code \"%s\"); %s", g.b.version,
@@ -1270,6 +1524,12 @@ void ppo_serve_step(void)
 		return;
 	search_step();
 	online_step();
+	{
+		RoomStart st;
+		if (rooms_step(g.online > 0 && online_state() == ONLINE_UP, screen_now(), ppw_time_ms(), &st))
+			room_start(&st);
+	}
+	room_supervise();
 	chat_frame();
 	rr_frame(rr_log, 0);
 	mirror_frame(rr_log, 0);

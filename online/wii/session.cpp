@@ -745,6 +745,8 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     cfg.pick_from_stages = c->pickFromStages ? 1 : 0;
     cfg.alternate_stages = c->alternateStages ? 1 : 0;
     cfg.ranked = c->ranked ? 1 : 0;
+    cfg.room_slot = (uint8_t)c->roomSlot;
+    cfg.initial_pickers = (uint8_t)c->roomPickers;
     BoSessionEnv env;
     memset(&env, 0, sizeof(env));
     env.send = sendFn;

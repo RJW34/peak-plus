@@ -45,6 +45,9 @@ typedef struct {
 	/* Ranked, after a set that ended in its ping check (Matchmaking.cpp:953-966): that opponent's
 	 * uid as search.avoid and the set's match id as search.after; 0 or "": none */
 	const char *avoid_uid, *after;
+	/* A room's game (mode MM_MODE_TEAMS, the room code as the target): the game's host slot 1-4
+	 * and the ports (bits) that pick its first stage, from room-start; copied into the result */
+	uint8_t room_host, room_pickers;
 } MmConfig;
 
 #define MM_MAX_PLAYERS 4
@@ -96,6 +99,8 @@ typedef struct {
 	uint16_t starters[16];
 	uint32_t num_starters;
 	uint8_t mode;  /* the search's (MM_MODE_*) */
+	uint8_t room_host, room_pickers; /* MmConfig's: a room's game when room_host is not 0 */
+	int has_set;   /* the ticket plays a room's set ("set"), which Peak+ does not */
 	MmRules rules;
 	/* The whole get-ticket-resp (stages, rules, ...), for the session. */
 	char response[8192];

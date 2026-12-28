@@ -41,6 +41,8 @@ struct SessionConfig {
     bool anyonePicks, pickFromStages, alternateStages;
     const MmRules* rules;  // 0: P+'s competitive set
     bool ranked;           // a Ranked set: the session's Ranked rules, and PPOnline's backend decides the stages
+    unsigned roomSlot;     // a room's game: our slot 1-2 (BoSessionConfig.room_slot), 0: not a room's
+    unsigned roomPickers;  // ... the ports (bits) that pick its first stage
     unsigned ppoSession;   // PPOnline's SESSION block (its address), whose restore fields the setup key
                            // reads as Brawl Online's does; 0 without PPOnline
 };

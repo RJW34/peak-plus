@@ -8,7 +8,7 @@ matchmaking, connects straight to them and keeps the match in sync. The other pl
 anything special. To them you're just another Brawl Online player.
 
 - Ranked, rated like any Brawl Online player's, with its strikes, picks and sets
-- Direct 1v1 against anyone on Brawl Online, by connect code, and Unranked
+- Direct 1v1 against anyone on Brawl Online, by connect code, Unranked, and 1v1 rooms
 - Chat: see your opponent's messages and answer with your quick chat messages
 - Your own Brawl Online account, name and connect code
 - Updates itself at boot: no reinstalling for new releases
@@ -220,6 +220,11 @@ the card is changed.
 finds an opponent through Brawl Online's matchmaking and plays the set the way Brawl Online does
 (strikes, bans, picks, best of three), and your rating moves like anyone else's. **UNRANKED** is
 next to it. Ranked is played with a GameCube controller only.
+
+**Rooms:** choose **ONLINE**, then **WITH FRIENDS**, and create a room or join one with its
+four-letter code. A room plays game after game against whoever is in it, with the last game's loser
+picking the next stage. Peak+ plays a room's 1v1 games: two players in slots 1 and 2, no teams, no
+sets or strikes, and the room's rules stay as its host on Brawl Online set them.
 
 **Chat:** what your opponent types in Brawl Online shows on your character select. To answer, press
 the **D-pad** there: the first press opens a group of messages, the second sends one. They're your

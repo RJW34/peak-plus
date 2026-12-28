@@ -50,7 +50,7 @@ MAIN="-mlongcall"
 GCS="-ffunction-sections -fdata-sections"
 OBJS=""
 for f in ../enet/callbacks.c ../enet/host.c ../enet/list.c ../enet/packet.c ../enet/peer.c ../enet/protocol.c \
-         ../enet/ppw.c ../json.c ../mm.c ../mirror.c ../p2p.c ../ppo_serve.c ../ppw_net_wii.c libc.c \
+         ../enet/ppw.c ../json.c ../mm.c ../mirror.c ../p2p.c ../ppo_serve.c ../ppw_net_wii.c ../rooms.c libc.c \
          ../match/bo_control.c ../match/bo_frame.c ../match/bo_gekko.c ../match/bo_setup_hash.c \
          ../match/bo_start.c ../match/bo_lockstep.c ../match/bo_session.c ../match/ranked_setup.c ../online.c \
          dol_calls.c; do
