@@ -1034,6 +1034,34 @@ void poll()
 // StageFiles.asm branches from that instruction to its code, and the code handler writes that branch
 // again every frame, so the hook goes on P+'s code's first instruction instead (`lhz r0,0x1A(r3)`,
 // checked). With PPS1's hooks (PpwHost version 7); tried each step until P+'s branch is there.
+// PpwHost::hookAt with the hook written out of the data cache, interrupts off until it is: sy_core writes
+// the patched word and its stub through the data cache and flushes neither, so code running hot (a hook
+// put in mid-match) can jump to a stub whose instructions are not in memory yet. A Wii then runs
+// whatever was there before; Dolphin keeps its caches coherent and never shows it.
+int hookSafe(u32 at, void (*fn)(unsigned*))
+{
+    typedef int (*IrqOff)();
+    typedef void (*IrqOn)(int);
+    typedef void (*Cache)(void*, u32);
+    const Cache dcFlush = (Cache)0x801D76E8, icInvalidate = (Cache)0x801D77CC;  // DCFlushRange, ICInvalidateRange
+    const int level = ((IrqOff)0x801DCF10)();                                     // OSDisableInterrupts
+    const int ok = plugHost->hookAt(at, fn);
+    if (ok) {
+        const u32 b = *(volatile u32*)at;
+        if ((b & 0xFC000003) == 0x48000000) {  // to sy_core's stub: the original instruction and 12 more
+            int off = (int)(b & 0x03FFFFFC);
+            if (off & 0x02000000)
+                off -= 0x04000000;
+            dcFlush((void*)(at + (u32)off), 13 * 4);
+            icInvalidate((void*)(at + (u32)off), 13 * 4);
+        }
+        dcFlush((void*)at, 4);
+        icInvalidate((void*)at, 4);
+    }
+    ((IrqOn)0x801DCF38)(level);  // OSRestoreInterrupts
+    return ok;
+}
+
 const u32 STAGE_FILE_LOAD = 0x80949C20;
 const u32 PP_STAGE_FILE_FIRST = 0xA003001A;
 void onStageFileLoad(unsigned*)
@@ -1056,7 +1084,7 @@ void hookStageFileLoad()
     const u32 at = STAGE_FILE_LOAD + (u32)off;
     stageFileTries = 3601;  // one look at P+'s code: hooked or left alone for this boot
     const bool ok = at >= 0x80000000 && at < 0x81800000 && *(volatile u32*)at == PP_STAGE_FILE_FIRST &&
-                    plugHost->hookAt(at, onStageFileLoad);
+                    hookSafe(at, onStageFileLoad);
     OSReport("[PPWNET] stage file load: %s P+'s code at %08x\n", ok ? "hooked" : "did not hook", at);
 }
 #ifdef PPS3_DEBUG
@@ -1090,14 +1118,13 @@ void hookStageFileLoad()
 // The free room of the heaps a 1v1 leaves unused is noted once per match.
 typedef int (*IrqOffFn)();
 typedef int (*IrqRestoreFn)(int level);
-typedef void (*CacheFn)(void* at, u32 n);
 typedef u32 (*HeapFreeFn)(int heap);
 typedef void* (*HeapAllocFn)(int heap, u32 size);
 typedef void (*HeapReleaseFn)(void* p);
+#ifdef PPS3_SELFTEST
 const IrqOffFn PR_IRQ_OFF = (IrqOffFn)0x801DCF10;          // OSDisableInterrupts
 const IrqRestoreFn PR_IRQ_RESTORE = (IrqRestoreFn)0x801DCF38;  // OSRestoreInterrupts
-const CacheFn PR_DC_FLUSH = (CacheFn)0x801D76E8;           // DCFlushRange
-const CacheFn PR_IC_INVALIDATE = (CacheFn)0x801D77CC;      // ICInvalidateRange
+#endif
 const HeapFreeFn PR_HEAP_FREE = (HeapFreeFn)0x80024A34;    // gfHeapManager::getMaxFreeSize
 #ifdef PPS3_CENSUS
 const HeapAllocFn PR_ALLOC = (HeapAllocFn)0x800249E4;      // gfHeapManager::alloc(HeapType, u32)
@@ -1432,22 +1459,7 @@ u32 prHook(const u32* at, u32 n, void (*fn)(unsigned*))
         if (PR_HEAP_FREE(PR_HEAP_SYRINGE) < PR_SYRINGE_FLOOR)
             return 0;
         const u32 word = *(volatile u32*)at[i];
-        const int level = PR_IRQ_OFF();
-        const int ok = plugHost->hookAt(at[i], fn);
-        if (ok) {
-            const u32 b = *(volatile u32*)at[i];
-            if ((b & 0xFC000003) == 0x48000000) {
-                int off = (int)(b & 0x03FFFFFC);
-                if (off & 0x02000000)
-                    off -= 0x04000000;
-                const u32 stub = at[i] + (u32)off;
-                PR_DC_FLUSH((void*)stub, 13 * 4);
-                PR_IC_INVALIDATE((void*)stub, 13 * 4);
-            }
-            PR_DC_FLUSH((void*)at[i], 4);
-            PR_IC_INVALIDATE((void*)at[i], 4);
-        }
-        PR_IRQ_RESTORE(level);
+        const int ok = hookSafe(at[i], fn);
         OSReport("[PROBE] %08x (was %08x): %s\n", at[i], word, ok ? "hooked" : "refused");
         if (ok)
             return at[i];
@@ -2127,7 +2139,7 @@ void begin()
     rerun = false;
     if (on && !hooked && plugHost && plugHost->version >= 7)
         hooked = 2 | (*(volatile u32*)AT_STEP == AT_STEP_WORD && *(volatile u32*)AT_CLEAR == AT_CLEAR_WORD &&
-                      plugHost->hookAt(AT_STEP, onStep));
+                      hookSafe(AT_STEP, onStep));
     if (on && !(hooked & 1)) {
         on = false;
         logLine("rollback self-test: off (the main loop is not the one expected, or no hooks)");
