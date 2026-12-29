@@ -1,0 +1,43 @@
+{
+ "format": 1,
+ "launcher": "v0.7.3",
+ "news": "Rooms: create or join a room from ONLINE > WITH FRIENDS and play its 1v1 games.",
+ "files": [
+  {
+   "group": "launcher",
+   "path": "apps/project+online/boot.dol",
+   "size": 1773792,
+   "sha256": "f851a30f8be97fd129215c521da1b26ea43ce968d0fa5c3e0a1f2bfe65df376c",
+   "url": "f/f851a30f8be97fd129215c521da1b26ea43ce968d0fa5c3e0a1f2bfe65df376c.dol"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/meta.xml",
+   "size": 691,
+   "sha256": "9c4288ebe73e99332c97aa19cda89e559b132c48827beeefe7382a928ceeaabd",
+   "url": "f/9c4288ebe73e99332c97aa19cda89e559b132c48827beeefe7382a928ceeaabd.xml"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/icon.png",
+   "size": 9997,
+   "sha256": "978c7429c6525f8555b1ddf88933036c381d927c806365cf299903920af48447",
+   "url": "f/978c7429c6525f8555b1ddf88933036c381d927c806365cf299903920af48447.png"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/textures.tpl",
+   "size": 396032,
+   "sha256": "1923d75c7561caa7b9ab3e5820dc7e0d9364c0fecbd9622b75140302cec943c3",
+   "url": "f/1923d75c7561caa7b9ab3e5820dc7e0d9364c0fecbd9622b75140302cec943c3.tpl"
+  },
+  {
+   "group": "pps1",
+   "path": "Project+/pf/plugins/PPS1.rel",
+   "api": 7,
+   "size": 46768,
+   "sha256": "b3a6bf2ac21802581da4e1fdd26009fef29be95124ae30c222c519452bafc56c",
+   "url": "f/b3a6bf2ac21802581da4e1fdd26009fef29be95124ae30c222c519452bafc56c.rel"
+  }
+ ]
+}

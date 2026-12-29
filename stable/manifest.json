@@ -1,8 +1,8 @@
 {
  "format": 1,
- "serial": 25,
+ "serial": 27,
  "channel": "stable",
- "version": "v0.7.1",
+ "version": "v0.7.3",
  "brawlOnline": "0.2.77",
  "brawlOnlineCommit": "41240e3622081c7bf3190ba360336395034ffae8",
  "netcode": 2,
@@ -12,34 +12,34 @@
  "files": [
   {
    "name": "PPWNET_main.rel",
-   "size": 316096,
-   "sha256": "739b9858d3a3febe273ec4028da74626dd1e80d8fd78030a1a42ce36d0d88634",
-   "url": "f/739b9858d3a3febe273ec4028da74626dd1e80d8fd78030a1a42ce36d0d88634.rel"
+   "size": 347576,
+   "sha256": "b4716f5005a70ef26658d68ead0201a5b5e05967714382dc9592b66510c05cdc",
+   "url": "f/b4716f5005a70ef26658d68ead0201a5b5e05967714382dc9592b66510c05cdc.rel"
   },
   {
    "name": "PPWUPD.rel",
-   "size": 81352,
-   "sha256": "1d9ec7888c56959ad982aac8328f8fd859a220454c0adb99a77d7b6f7ffce1d0",
-   "url": "f/1d9ec7888c56959ad982aac8328f8fd859a220454c0adb99a77d7b6f7ffce1d0.rel"
+   "size": 81832,
+   "sha256": "f8c78d76b74e869a8a24a72154b81b6e7e60405d3b0b38d21bb3b703129747a9",
+   "url": "f/f8c78d76b74e869a8a24a72154b81b6e7e60405d3b0b38d21bb3b703129747a9.rel"
   },
   {
    "name": "PPOnlineMain.rel",
    "size": 410712,
-   "sha256": "9fe4ee0d40e709f60287d26bc977f691dc38abc5f4c3f7bf64237268a8628dbc",
-   "url": "f/9fe4ee0d40e709f60287d26bc977f691dc38abc5f4c3f7bf64237268a8628dbc.rel"
+   "sha256": "e9e15bd12292194677ccebc58524999823db1f85eef4b8392269d87f3a18c102",
+   "url": "f/e9e15bd12292194677ccebc58524999823db1f85eef4b8392269d87f3a18c102.rel"
   }
  ],
  "extraFiles": [
   {
    "name": "PPWCHAT.rel",
-   "size": 110968,
-   "sha256": "a4098892fa96b5ecfbfeaa8add96a61d44c0d14c205b2c4177249ee9dcd68cbe",
-   "url": "f/a4098892fa96b5ecfbfeaa8add96a61d44c0d14c205b2c4177249ee9dcd68cbe.rel"
+   "size": 111912,
+   "sha256": "3382de541f68b3d0265a27cad3c5355dd5bb0ce3bd4210105c73a8c797ba4192",
+   "url": "f/3382de541f68b3d0265a27cad3c5355dd5bb0ce3bd4210105c73a8c797ba4192.rel"
   }
  ],
  "card": {
   "size": 1450,
-  "sha256": "3101e5a3588320105eeacc708555b942d012e5c52e0cae61eb71ed30f389df62",
-  "url": "f/3101e5a3588320105eeacc708555b942d012e5c52e0cae61eb71ed30f389df62.json"
+  "sha256": "2b2235cc59e94e01be1150177e7f0297d68297d44bceb200d8eb972a818e893e",
+  "url": "f/2b2235cc59e94e01be1150177e7f0297d68297d44bceb200d8eb972a818e893e.json"
  }
 }
