@@ -1251,6 +1251,7 @@ Pass* prFind(u32 id)
 namespace rbt {
 void onPad();
 void onRender();
+void onDone();
 }
 #endif
 void prOnPad(unsigned*)
@@ -1310,6 +1311,9 @@ void prOnRender(unsigned*)
 // Where the two render paths meet again: the render is done on the CPU's side.
 void prOnRenderDone(unsigned*)
 {
+#ifdef PPS3_SELFTEST
+    rbt::onDone();
+#endif
     if (!prArmed)
         return;
     const u32 t = OSGetTick();
@@ -1982,6 +1986,7 @@ u32 mode;             // this window's run 2: 0 one pass with efStep, 1 one pass
 u32 app;              // gfApplication (r23 at the step hook)
 bool noDraw;          // this pass goes through Brawl's pass without a draw
 int drawBit = -1;     // gfApplication+0xED's bit 0x10 before the test set it (-1: not set by the test)
+u32 pathAt;           // a pass without a draw: its path's start (the render call), timed to where the paths meet
 const u32 HEAP_PAGE = 0x80494000;  // g_HeapInfos's page: run 1's copy, to show where a difference is
 u32 heapPage[1024];
 unsigned char pads[DEPTHS][PAD_SLOTS_SIZE] __attribute__((aligned(32)));
@@ -1996,7 +2001,7 @@ struct Depth {
     u32 pages, marked;  // marked: effect slots efStep moved to state 3
 };
 Depth by[3][DEPTHS];  // [mode][K - 1]
-Timed capDrawn, logic;  // captures; one logic step of a pass that makes one
+Timed capDrawn, logic, noDrawPath;  // captures; one logic step of a pass that makes one; Brawl's path without a draw
 char diffs[DIFFS][400];
 u32 nDiffs;
 
@@ -2091,6 +2096,7 @@ void onRender()
         volatile unsigned char* b = (volatile unsigned char*)(app + 0xED);
         drawBit = *b & 0x10;
         *b |= 0x10;
+        pathAt = OSGetTick();
         timed(by[2][K - 1].resim, t);
     } else if (rerun) {
         timed(by[mode][K - 1].resim, t);
@@ -2115,6 +2121,8 @@ void begin()
     memset(by, 0, sizeof(by));
     memset(&capDrawn, 0, sizeof(capDrawn));
     memset(&logic, 0, sizeof(logic));
+    memset(&noDrawPath, 0, sizeof(noDrawPath));
+    pathAt = 0;
     multi = 0;
     rerun = false;
     if (on && !hooked && plugHost && plugHost->version >= 7)
@@ -2124,6 +2132,14 @@ void begin()
         on = false;
         logLine("rollback self-test: off (the main loop is not the one expected, or no hooks)");
     }
+}
+
+// Where the main loop's two render paths meet (0x80017470): a pass without a draw, its path's time.
+void onDone()
+{
+    if (pathAt)
+        timed(noDrawPath, OSGetTick() - pathAt);
+    pathAt = 0;
 }
 
 // The draw bit back as it was (at the loop top after a pass without a draw).
@@ -2342,6 +2358,9 @@ void report()
         putTimed(o, capDrawn);
         prLine(f, line);
         putTimed(line + sprintf(line, "logic of a pass that makes one step (its first step to the render call): "), logic);
+        prLine(f, line);
+        putTimed(line + sprintf(line, "Brawl's path without a draw (render call to where the paths meet), kind 2 passes: "),
+                 noDrawPath);
         prLine(f, line);
         prLine(f, "windows by frames rolled back: tried, the same, checksum different, pages different, skipped (no "
                   "capture that old, or a page with no earlier copy); restores, pages written back avg");
