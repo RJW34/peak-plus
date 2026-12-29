@@ -1929,8 +1929,9 @@ void cenRender() { cen::render(); }
 //     checksum, then a restore to the window's first frame;
 //   - run 2: the same K frames again with the same pads, in one loop pass that makes all K logic steps
 //     and draws once (as a rollback re-runs frames: logic only, the last frame's picture); at the loop
-//     top after it, the hashes and the checksum again. Brawl's effect system frees dead effects as it
-//     draws them, so a re-run of more than one step can come out different: the test counts how often.
+//     top after it, the hashes and the checksum again. Brawl frees an ended effect only after a draw
+//     has seen it, so between the re-run's steps efStep does what that draw does to game state. Every
+//     second round of windows leaves efStep out, as a control: those can come out different.
 // A rollback is right when both are the same. Between windows, captures are taken every 1, 2, 4 or 8
 // frames in turn, as a session that captures only before a frame played on a guess would. Captures,
 // restores, first writes, the logic steps and the re-runs are timed, and everything goes to
@@ -1946,6 +1947,22 @@ const u32 START = 150, FIRST = 300, EVERY = 90, DEPTHS = 4, DIFFS = 6, GAPS = 4;
 // AT_CLEAR), as its steps share one pad sample; a re-run's steps each have their own frame's pads, as
 // passes of one step do, so a re-run pass leaves that call out.
 const u32 AT_STEP = 0x80017350, AT_STEP_WORD = 0x7EE3BB78, AT_CLEAR = 0x80017374, AT_CLEAR_WORD = 0x480142B9;
+// Brawl frees an effect slot one logic step after a draw has seen it end. ecMgr (g_ecMgr) has slots of
+// 0x84 bytes (array +0x60, in use from +0x70 to +0x74 inclusive, +0x6C slots in use; a slot's +0x7C is
+// set while in use, +0x24 its state). Logic moves a slot whose effects have all ended from state 1 to 2
+// (0x80061944, at 0x80062120). Only the draw moves 2 to 3: ecMgr's render 0x8005F668 calls 0x8006271C
+// on each slot in use, from the effect draw of scene layer 4 (0x8000E214 -> 0x8005B838 with layer 1, if
+// the layer's flags have 0x20). The next logic step frees a slot in state 3 (0x80061944 -> 0x80062734:
+// its efParticles are deleted, its model destroyed, its blocks freed), and the step after that nw4r::ef's
+// garbage collection (0x8005C2B0, from 0x80017754) frees the effects themselves. A re-run of K steps
+// that draws once frees them up to K-1 steps late, so later effects get other memory and the effect
+// lists another order: the divergence Brawl Online's Phase 28 put down to nw4r::ef. Between a re-run's
+// steps, efStep does to game state what that draw would have done: each in-use slot in state 2 goes to
+// 3, and the effect draw manager's particle count (+0x138) is reset when its layer 1 list is empty
+// (0x8005B838 at 0x8005BB18). Everything else the effect draw writes is put back before it returns
+// (efParticle's interpolated draw 0x8005CE70, the sword trails 0x800662D4) or is read only by the draw.
+const u32 EC_MGR = 0x805A0148, EF_DRAW = 0x805A0110, SCENE_ROOT = 0x8059FF80;  // g_ecMgr, efDrawMgr*, g_gfSceneRoot
+const u32 LAYER4_FLAGS = 0x399 + 4 * 0x18;                                       // bit 0x20: layer 4's effects are drawn
 enum { IDLE, RUN1, RUN2 };
 bool on, tried, padsHeld, reset;
 char why[112];
@@ -1953,6 +1970,7 @@ u32 startFrame, phase, S, K, done, nextAt, depth, sum1, aborted, hooked;
 u32 multi;            // the next pass's logic steps: a window's re-run (0: as the game counts them)
 u32 stepAt, steps;    // the pass's first step's tick, its steps
 bool rerun;           // this pass is a re-run
+u32 noEf;             // this window's re-run leaves efStep out (every second round of windows: the control)
 unsigned char pads[DEPTHS][PAD_SLOTS_SIZE] __attribute__((aligned(32)));
 unsigned char held[PAD_SLOTS_SIZE] __attribute__((aligned(32))), fresh[PAD_SLOTS_SIZE] __attribute__((aligned(32)));
 volatile u32 holding;
@@ -1962,14 +1980,10 @@ struct Timed {
 struct Depth {
     u32 tried, same, sumDiff, pageDiff, skipped;
     Timed restore, resim;
-    u32 pages;
+    u32 pages, marked;  // marked: effect slots efStep moved to state 3
 };
-Depth by[DEPTHS];
+Depth by[2][DEPTHS];  // [noEf][K - 1]
 Timed capDrawn, logic;  // captures; one logic step of a pass that makes one
-struct Gap {
-    u32 n, pages, ticks;
-};
-Gap gaps[GAPS];
 char diffs[DIFFS][400];
 u32 nDiffs;
 
@@ -1999,8 +2013,34 @@ void onPad()
     }
 }
 
+// What the draw between two logic steps does to game state (see EC_MGR). Returns the slots moved: a
+// report of 0 everywhere means the code was not the one read (the two words checked) or never needed.
+u32 efStep()
+{
+    if (*(volatile u32*)0x8005F6BC != 0x48003061 || *(volatile u32*)0x80062728 != 0x38000003)
+        return 0;  // ecMgr's render calling 0x8006271C, and its "li r0, 3"
+    const u32 root = *(volatile u32*)SCENE_ROOT;
+    if (!okAddr(root) || !(*(volatile unsigned char*)(root + LAYER4_FLAGS) & 0x20))
+        return 0;  // the draw would not reach ecMgr's render either
+    const u32 dm = *(volatile u32*)EF_DRAW;
+    if (okAddr(dm) && !*(volatile u32*)(dm + 0x108 + 0xC))
+        *(volatile u32*)(dm + 0x138) = 0;
+    const u32 ec = *(volatile u32*)EC_MGR;
+    if (!okAddr(ec) || !*(volatile u32*)(ec + 0x6C) || !okAddr(*(volatile u32*)(ec + 0x60)))
+        return 0;
+    u32 n = 0, i = *(volatile u32*)(ec + 0x70);
+    const u32 end = *(volatile u32*)(ec + 0x74);
+    for (u32 s = *(volatile u32*)(ec + 0x60) + i * 0x84; i <= end; ++i, s += 0x84)
+        if (*(volatile u32*)(s + 0x7C) && *(volatile u32*)(s + 0x24) == 2) {
+            *(volatile u32*)(s + 0x24) = 3;
+            ++n;
+        }
+    return n;
+}
+
 // Each logic step: a re-run pass makes K steps (the count is read again after each step), each with its
-// frame's pads. From the first step to the render call is timed.
+// frame's pads, and before each step after the first, efStep stands in for the draw the first run made
+// there. From the first step to the render call is timed.
 void onStep(unsigned* r)
 {
     if (!r)
@@ -2015,6 +2055,8 @@ void onStep(unsigned* r)
         }
         multi = 0;
         steps = r[24 - 3];
+    } else if (rerun && !noEf) {
+        by[0][K - 1].marked += efStep();
     }
     if (rerun && padsHeld && i < DEPTHS) {
         const int level = PR_IRQ_OFF();
@@ -2032,7 +2074,7 @@ void onRender()
         return;
     const u32 t = OSGetTick() - stepAt;
     if (rerun) {
-        timed(by[K - 1].resim, t);
+        timed(by[noEf][K - 1].resim, t);
         plugHost->writeCode(AT_CLEAR, AT_CLEAR_WORD);
     }
     else if (steps == 1)
@@ -2054,7 +2096,6 @@ void begin()
     memset(by, 0, sizeof(by));
     memset(&capDrawn, 0, sizeof(capDrawn));
     memset(&logic, 0, sizeof(logic));
-    memset(gaps, 0, sizeof(gaps));
     multi = 0;
     rerun = false;
     if (on && !hooked && plugHost && plugHost->version >= 7)
@@ -2103,7 +2144,7 @@ void top()
         snapMark();
         const u32 t = OSGetTick();
         const int r = snapRestore(S);
-        Depth& d = by[K - 1];
+        Depth& d = by[noEf][K - 1];
         if (r < 0) {
             ++d.skipped;
             phase = IDLE;
@@ -2119,7 +2160,7 @@ void top()
     } else if (phase == RUN2 && f == S + K) {  // run 2 done: the same state again?
         u32 bad[8], extra = 0;
         const u32 sum2 = checksum(), nb = snapCheck(bad, 8, &extra);
-        Depth& d = by[K - 1];
+        Depth& d = by[noEf][K - 1];
         if (sum2 == sum1 && !nb && !extra) {
             ++d.same;
         } else {
@@ -2127,9 +2168,9 @@ void top()
             d.pageDiff += nb || extra;
             if (nDiffs < DIFFS || sum2 != sum1) {  // a checksum difference takes the last line if need be
                 char* o = diffs[nDiffs < DIFFS ? nDiffs++ : DIFFS - 1];
-                o += sprintf(o, "frame %u, %u back: checksum %08x then %08x; pages different %u (written only in the "
+                o += sprintf(o, "frame %u, %u back%s: checksum %08x then %08x; pages different %u (written only in the "
                                 "re-run %u):",
-                             S, K, sum1, sum2, nb, extra);
+                             S, K, noEf ? " (no effect step)" : "", sum1, sum2, nb, extra);
                 for (u32 k = 0; k < nb && k < 8; ++k)
                     o += sprintf(o, " %08x %s", bad[k], snapGroup(bad[k]));
             }
@@ -2146,24 +2187,18 @@ void top()
     // window).
     const u32 g = depth / DEPTHS % GAPS, last = snapNewest();
     if (phase != RUN2 && last != f && (phase == RUN1 || f >= nextAt || (f - last) >> g)) {
-        const u32 t = OSGetTick(), pages = snapStats().capPages;
-        if (snapCapture(f)) {
-            const u32 dt = OSGetTick() - t;
-            timed(capDrawn, dt);
-            if (phase == IDLE && f < nextAt && f - last == 1u << g) {
-                ++gaps[g].n;
-                gaps[g].pages += snapStats().capPages - pages;
-                gaps[g].ticks += dt;
-            }
-        }
+        const u32 t = OSGetTick();
+        if (snapCapture(f))
+            timed(capDrawn, OSGetTick() - t);
     }
     if (phase == IDLE && f >= nextAt && snapNewest() == f) {
         phase = RUN1;
         S = f;
         K = depth % DEPTHS + 1;
+        noEf = depth / DEPTHS & 1;  // rounds of 1-4 frame windows: with efStep, then without
         ++depth;
         done = 0;
-        ++by[K - 1].tried;
+        ++by[noEf][K - 1].tried;
     }
     if (phase == IDLE) {
         holding = 0;
@@ -2258,27 +2293,22 @@ void report()
                            cp % 10, s.capPagesMax, sc / 1000, sc % 1000 / 10);
         putTimed(o, capDrawn);
         prLine(f, line);
-        o = line + sprintf(line, "captures after a gap of 1, 2, 4, 8 frames: pages avg, ms avg:");
-        for (u32 i = 0; i < GAPS; ++i) {
-            const Gap& x = gaps[i];
-            const u32 p = x.n ? x.pages * 10 / x.n : 0, t = x.n ? us(x.ticks / x.n) : 0;
-            o += sprintf(o, " %u: %u.%u, %u.%02u (%u);", 1u << i, p / 10, p % 10, t / 1000, t % 1000 / 10, x.n);
-        }
-        prLine(f, line);
         putTimed(line + sprintf(line, "logic of a pass that makes one step (its first step to the render call): "), logic);
         prLine(f, line);
         prLine(f, "windows by frames rolled back: tried, the same, checksum different, pages different, skipped (no "
                   "capture that old, or a page with no earlier copy); restores, pages written back avg");
-        for (u32 k = 0; k < DEPTHS; ++k) {
-            const Depth& d = by[k];
-            o = line + sprintf(line, "  %u back: %u, %u, %u, %u, %u; restores ", k + 1, d.tried, d.same, d.sumDiff,
-                               d.pageDiff, d.skipped);
-            o = putTimed(o, d.restore);
-            o += sprintf(o, ", pages %u; re-run (%u logic steps in one pass, to the render call) ",
-                         d.restore.n ? d.pages / d.restore.n : 0, k + 1);
-            putTimed(o, d.resim);
-            prLine(f, line);
-        }
+        for (u32 m = 0; m < 2; ++m)
+            for (u32 k = 0; k < DEPTHS; ++k) {
+                const Depth& d = by[m][k];
+                o = line + sprintf(line, "  %u back%s: %u, %u, %u, %u, %u; restores ", k + 1,
+                                   m ? " (no effect step)" : "", d.tried, d.same, d.sumDiff, d.pageDiff, d.skipped);
+                o = putTimed(o, d.restore);
+                o += sprintf(o, ", pages %u; re-run (%u logic steps in one pass, to the render call) ",
+                             d.restore.n ? d.pages / d.restore.n : 0, k + 1);
+                o = putTimed(o, d.resim);
+                sprintf(o, "; effect slots moved to state 3 between steps %u", d.marked);
+                prLine(f, line);
+            }
         sprintf(line, "windows dropped (paused, or two logic steps in one pass): %u", aborted);
         prLine(f, line);
         for (u32 i = 0; i < nDiffs; ++i)
