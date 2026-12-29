@@ -38,6 +38,9 @@ FLAGS="-target powerpc-gekko-ibm-kuribo-eabi -nostdlib -nodefaultlibs -ffreestan
   -I include -I .. -I ../enet/include -DENET_PPW -c"
 # PPS3_DEBUG=1 sh build.sh: the session's 64 KB log file and write journal (session.cpp). Releases leave them out.
 [ "${PPS3_DEBUG:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_DEBUG"
+# Debug builds carry the rollback self-test ("rollbackTest"); PPS3_CENSUS=1 puts the timing probe's page
+# census in its place (the two together are too big for PPS1 to load).
+[ "${PPS3_DEBUG:-0}" = 1 ] && [ "${PPS3_CENSUS:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_CENSUS"
 # PPW_MEMTEST=1 sh build.sh: the memory test build (session.cpp), padded by PPW_MEMTEST_PAD bytes.
 [ "${PPW_MEMTEST:-0}" = 1 ] && FLAGS="$FLAGS -DPPW_MEMTEST -DPPW_MEMTEST_PAD=${PPW_MEMTEST_PAD:-160000}"
 # The modules run from the Network heap in MEM2, more than 32 MB from the game's code in MEM1: a call
@@ -69,6 +72,12 @@ for f in ../https.c ../ranked_report.c update_tcp.c tls_sizes.c $(cd "$BS" && ls
 done
 CXX="-x c++ -fno-rtti -fno-c++-static-destructors -fno-use-cxa-atexit"
 "$LLVM/clang" $CXX $GCS $FLAGS netprobe.cpp -o "$OUT/netprobe.o"
+# Debug builds: the snapshot engine behind the rollback self-test (and the census's list of the state).
+DEBUG_OBJS=
+if [ "${PPS3_DEBUG:-0}" = 1 ]; then
+    "$LLVM/clang" $CXX $GCS $FLAGS snapshot.cpp -o "$OUT/snapshot.o"
+    DEBUG_OBJS="$OUT/snapshot.o"
+fi
 "$LLVM/clang" $CXX $GCS $FLAGS session.cpp -o "$OUT/session.o"
 "$LLVM/clang" $CXX $GCS $FLAGS lowlat.cpp -o "$OUT/lowlat.o"
 "$LLVM/clang" $CXX $GCS $FLAGS lobby.cpp -o "$OUT/lobby.o"
@@ -101,7 +110,7 @@ gc_discard()
 }
 
 # PPWNET_main.rel: the network code, linked into the Network heap by the loader (Project+/pf/ppwnet/).
-MOBJS="$OBJS $OUT/netprobe.o $OUT/session.o $OUT/lowlat.o $OUT/lobby.o $OUT/ppo_backend.o $OUT/chat_load.o"
+MOBJS="$OBJS $OUT/netprobe.o $OUT/session.o $OUT/lowlat.o $OUT/lobby.o $OUT/ppo_backend.o $OUT/chat_load.o${DEBUG_OBJS:+ $DEBUG_OBJS}"
 gc_discard PPWNET_main $MOBJS
 "$LLVM/ld.lld" $MOBJS -T "$OUT/PPWNET_main_discard.ld" -T "$GC/test.ld" --unresolved-symbols=ignore-all -e _prolog -r \
   -Map "$OUT/PPWNET_main.map" -o "$OUT/PPWNET_main.elf"

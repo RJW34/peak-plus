@@ -51,6 +51,9 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "ppo_backend.h"
 #include "lowlat.h"
 #include "chat_load.h"
+#ifdef PPS3_DEBUG
+#include "snapshot.h"
+#endif
 
 namespace {
 
@@ -79,6 +82,7 @@ struct Config {
     SessionConfig sc;
 #ifdef PPS3_DEBUG
     bool timing;  // "timing" (default false): the timing probe's extra measurements in offline matches
+    bool rollbackTest;  // "rollbackTest" (default false): the rollback self-test in offline matches
 #endif
 } cfg;
 const PpwHost* plugHost;
@@ -224,6 +228,10 @@ bool readConfig()
         if (json_get(obj, "timing", &v) == 0)
             json_bool(v, &on);
         cfg.timing = on != 0;
+        on = 0;
+        if (json_get(obj, "rollbackTest", &v) == 0)
+            json_bool(v, &on);
+        cfg.rollbackTest = on != 0;
     }
 #endif
     str(obj, "name", cfg.sc.name, sizeof(cfg.sc.name));
@@ -1087,10 +1095,12 @@ const IrqRestoreFn PR_IRQ_RESTORE = (IrqRestoreFn)0x801DCF38;  // OSRestoreInter
 const CacheFn PR_DC_FLUSH = (CacheFn)0x801D76E8;           // DCFlushRange
 const CacheFn PR_IC_INVALIDATE = (CacheFn)0x801D77CC;      // ICInvalidateRange
 const HeapFreeFn PR_HEAP_FREE = (HeapFreeFn)0x80024A34;    // gfHeapManager::getMaxFreeSize
+#ifdef PPS3_CENSUS
 const HeapAllocFn PR_ALLOC = (HeapAllocFn)0x800249E4;      // gfHeapManager::alloc(HeapType, u32)
 const HeapReleaseFn PR_RELEASE = (HeapReleaseFn)0x80024A4C;  // gfHeapManager::free
-const int PR_HEAP_SYRINGE = 0x3C;
 const int PR_HEAP_NETWORK = 6;
+#endif
+const int PR_HEAP_SYRINGE = 0x3C;
 // Each hook is a sy_core stub in the Syringe heap: none is added below this much free.
 const u32 PR_SYRINGE_FLOOR = 1536;
 
@@ -1155,6 +1165,7 @@ u32 prAfterHidden;  // the pass after a hidden one
 u32 prOnline;       // this match had an online session: no hidden passes, census or copies
 u32 prHidden;       // hidden passes this match
 
+#ifdef PPS3_CENSUS
 // The CPU's performance counters, with the SDK's event codes (PPCArch.h): PMC1 processor cycles, PMC2
 // instructions completed (MMCR0), PMC3 cycles spent in L1 load misses, PMC4 L1 data cache misses (MMCR1).
 const u32 PM_MMCR0 = 0x40 | 0x02, PM_MMCR1 = 0x78000000 | 0x07C00000;
@@ -1181,6 +1192,10 @@ void pmStop()
         asm volatile("mtspr 952,%0; mtspr 956,%1" ::"r"(pmOld0), "r"(pmOld1));
     pmOn = false;
 }
+#else
+inline void pmStart() {}
+inline void pmStop() {}
+#endif
 
 void prAdd(int h, u32 ticks)
 {
@@ -1228,8 +1243,17 @@ Pass* prFind(u32 id)
     return id && r->id == id ? r : 0;
 }
 
+#ifndef PPS3_CENSUS
+namespace rbt {
+void onPad();
+void onRender();
+}
+#endif
 void prOnPad(unsigned*)
 {
+#ifndef PPS3_CENSUS
+    rbt::onPad();
+#endif
     const u32 t = OSGetTick();
     if (prArmed) {
         ++prPadPasses;
@@ -1239,7 +1263,9 @@ void prOnPad(unsigned*)
     prLastPad = t;
 }
 
+#ifdef PPS3_CENSUS
 void cenRender();
+#endif
 
 void prOnRender(unsigned*)
 {
@@ -1252,6 +1278,7 @@ void prOnRender(unsigned*)
         if (prRun) {
             r->work = t - prRun;
             prAdd(r->kind == 1 ? H_HWORK : r->kind == 2 ? H_AWORK : H_WORK, r->work);
+#ifdef PPS3_CENSUS
             if (pmOn && !prOnline && r->kind == 0 && prPass > prQuietTo) {
                 u32 v[4];
                 pmRead(v);
@@ -1260,11 +1287,16 @@ void prOnRender(unsigned*)
                 pmTicks += (r->work + 32) >> 6;
                 ++pmPasses;
             }
+#endif
         }
         const unsigned char* fb = llFrameBuffer();
         r->ws = fb ? *(const u32*)(fb + 0x5C) : 0;
     }
+#ifdef PPS3_CENSUS
     cenRender();
+#else
+    rbt::onRender();
+#endif
     if (prRenders && prFfe0 < prRenders)
         ++prLateGpu;  // the previous frame's draws not done yet: the render start waits for them
     renderIds[prRenders & 7] = prPass;
@@ -1466,6 +1498,7 @@ void noteRoom()
     }
 }
 
+#ifdef PPS3_CENSUS
 // A hidden pass: each scene layer's draw bit, its screen copy slot and the shadow pass's bit cleared for
 // one pass (g_gfSceneRoot), put back at the next loop top unless the game wrote the byte meanwhile.
 struct Cleared {
@@ -1515,40 +1548,18 @@ void unhide()
         }
     hidCount = 0;
 }
+#else
+inline void unhide() {}
+#endif
 
-// The page census: the state a rollback restores is Brawl Online's region set (its heaps by name, its
-// DOL ranges, the data and bss of every loaded module but ours), in 4 KB pages.
+#ifdef PPS3_CENSUS
+// The page census (PPS3_CENSUS=1 builds, in place of the rollback self-test): the state a rollback
+// restores is Brawl Online's region set (its heaps by name, its DOL ranges, the data and bss of every
+// loaded module but ours), in 4 KB pages.
 namespace cen {
 const u32 EVERY = 600, QUIET = 32;
-const char* const HEAPS[] = {
-    "System", "Effect", "Fighter1Instance", "Fighter2Instance", "Fighter3Instance", "Fighter4Instance",
-    "FighterTechqniq", "StageInstance", "ItemInstance", "WeaponInstance", "EnemyInstance", "Physics",
-    "InfoInstance", "GameGlobal", "GlobalMode", "FighterEffect", "Fighter1Resoruce", "Fighter2Resoruce",
-    "Fighter3Resoruce", "Fighter4Resoruce", "Fighter1Resoruce2", "Fighter2Resoruce2", "Fighter3Resoruce2",
-    "Fighter4Resoruce2", "StageResoruce", "IteamResource", "PokemonResource", "AssistFigureResource",
-    "ItemExtraResource", "WiiPad", "Replay", "Tmp", "MenuInstance", "OverlayFighter1", "OverlayFighter2",
-    "OverlayFighter3", "OverlayFighter4", "FighterKirbyResource1", "FighterKirbyResource2",
-    "FighterKirbyResource3", "CommonResource"};
-const u32 NHEAPS = sizeof(HEAPS) / sizeof(HEAPS[0]);
-enum { G_DOL = NHEAPS, G_REL, G_COUNT };
-struct Range {
-    u32 a, n;
-};
-const Range ADDS[] = {
-    {0x805A00B8, 0x8},   {0x805A0420, 0x8},   {0x8059FF58, 0x4},   {0x804977B4, 0xC},   {0x807824D4, 0x4},
-    {0x80494F20, 0x40},  {0x80494FA0, 0x20},  {0x8049E020, 0x40},  {0x8049EDE0, 0x60},  {0x804A3DE0, 0x60},
-    {0x804A3E60, 0x20},  {0x804A3EC0, 0x40},  {0x804A3F20, 0x20},  {0x804A3F60, 0x20},  {0x804A3FE0, 0x20},
-    {0x804A4580, 0x40},  {0x804A4680, 0x20},  {0x804A56C0, 0x20},  {0x804A5700, 0x20},  {0x804A5740, 0x20},
-    {0x804A7F40, 0x40},  {0x804A9A80, 0xB20}, {0x804AA640, 0x40},  {0x804AA6E0, 0x40},  {0x804AA740, 0x2E0},
-    {0x804ADB20, 0x140}, {0x804ADC80, 0x100}, {0x804AFA80, 0x20},  {0x805BAF04, 0x700}, {0x805BB608, 0x238},
-    {0x805BBFC0, 0x100}, {0x805A0000, 0x40},  {0x805A0100, 0x80},  {0x805A0280, 0x80},  {0x805A0340, 0x40},
-    {0x805A03C0, 0x40},  {0x8059C480, 0x40},  {0x8059E900, 0x40},  {0x805B8A00, 0x140}, {0x805B6200, 0x200},
-    {0x805B4E80, 0x2E0}, {0x935F0000, 0x2000}, {0x805A7400, 0x2000}, {0x805B6D20, 0x740}, {0x804953B0, 0x20},
-    {0x805A0080, 0x8},   {0x8059C690, 0x8},   {0x8049E570, 0x30},  {0x8049EE40, 0x20},  {0x805B69E0, 0x280},
-    {0x8049DEDC, 0xC},   {0x805BF860, 0x5760}, {0x805CA1C0, 0xA0}, {0x805BB860, 0x20},  {0x80494E00, 0x3C0},
-    {0x805B7480, 0x1E0}, {0x8049EDD8, 0x5068}, {0x804A3E70, 0x20}, {0x80584080, 0x20},  {0x80588000, 0x4C0},
-    {0x800030C8, 0x8},   {0x805BC0C0, 0x3C8}};
-const u32 NADDS = sizeof(ADDS) / sizeof(ADDS[0]);
+const u32 NHEAPS = SNAP_HEAPS;
+enum { G_DOL = SNAP_G_DOL, G_REL, G_COUNT };
 struct Run {
     u32 p0, n, g;  // pages p0 .. p0 + n - 1 (page = address >> 12), group g
 };
@@ -1576,15 +1587,13 @@ void addRaw(u32 a, u32 e, u32 g)
         ++nRaw;
     }
 }
-bool sameName(const char* a, const char* b)
+void addSet(u32 a, u32 e, u32 g)
 {
-    for (u32 i = 0; i < 40; ++i) {
-        if (a[i] != b[i])
-            return false;
-        if (!a[i])
-            return true;
+    if (g < NHEAPS && !gSize[g]) {
+        gStart[g] = a;
+        gSize[g] = e - a;
     }
-    return false;
+    addRaw(a, e, g);
 }
 
 inline u32 hashPage(const u32* p)
@@ -1623,46 +1632,7 @@ void hashAll(unsigned char bit)
 bool build()
 {
     nRaw = 0;
-    u32 netLo = 0, netHi = 0;
-    for (u32 i = 1; i < 0x47; ++i) {
-        const HeapInfo& h = HEAP_INFOS[i];
-        if (!h.pool || !h.size || !memRange(h.pool, h.pool + h.size) || !okAddr((u32)h.name))
-            continue;
-        if ((int)i == PR_HEAP_NETWORK) {
-            netLo = h.pool;
-            netHi = h.pool + h.size;
-        }
-        for (u32 g = 0; g < NHEAPS; ++g)
-            if (sameName(h.name, HEAPS[g])) {
-                gStart[g] = h.pool;
-                gSize[g] = h.size;
-                addRaw(h.pool, h.pool + h.size, g);
-            }
-    }
-    for (u32 i = 0; i < NADDS; ++i)
-        addRaw(ADDS[i].a, ADDS[i].a + ADDS[i].n, G_DOL);
-    // The OS's module list (0x800030C8): {id, next, prev, section count, section table, ...}, each
-    // section {offset | executable, size}.
-    char* o = modText + sprintf(modText, "modules (id: data and bss bytes):");
-    u32 m = *(volatile u32*)0x800030C8, seen = 0;
-    while (okAddr(m) && seen++ < 64) {
-        const u32* h = (const u32*)m;
-        const u32 id = h[0], next = h[1], ns = h[3], si = h[4];
-        const bool own = (id >= 21297 && id <= 21302) || (m >= netLo && m < netHi);
-        u32 bytes = 0;
-        if (ns <= 64 && okAddr(si))
-            for (u32 s = 0; s < ns; ++s) {
-                const u32 off = ((const u32*)si)[2 * s], size = ((const u32*)si)[2 * s + 1];
-                if (!off || !size || (off & 1))
-                    continue;
-                bytes += size;
-                if (!own)
-                    addRaw(off, off + size, G_REL);
-            }
-        if (o < modText + sizeof(modText) - 48)
-            o += sprintf(o, " %u%s:%u", id, own ? " (ours, left out)" : "", bytes);
-        m = next;
-    }
+    snapRanges(addSet, modText, sizeof(modText));
     // Page runs without overlaps: sorted by first page, a page goes to the first range that has it.
     for (u32 i = 1; i < nRaw; ++i) {
         const Run x = raw[i];
@@ -1877,7 +1847,7 @@ void top()
     timeCopies();
 }
 
-const char* groupName(u32 g) { return g < NHEAPS ? HEAPS[g] : g == G_DOL ? "DOL ranges" : "module data and bss"; }
+const char* groupName(u32 g) { return snapGroupName(g); }
 u32 tenth(u32 sum, u32 n) { return n ? (sum * 10 + n / 2) / n : 0; }
 // tenths of a us per page
 u32 perPage(u32 ticks, u32 pages) { return pages ? (ticks / 243 * 40 + (ticks % 243) * 40 / 243) / pages : 0; }
@@ -1947,6 +1917,380 @@ void report(void* f, char* line)
 }  // namespace cen
 
 void cenRender() { cen::render(); }
+#else
+
+// ---- The rollback self-test (debug builds). With "rollbackTest": true in ppw_net.json, offline matches
+// only (with "timing": true as well, every second match: the first, third, ... are the timing probe's),
+// the snapshot engine (snapshot.h) runs the whole match from game frame 150: a capture at every loop
+// top, as rolling back each frame would. From frame 300, every 90 frames a window checks a rollback:
+//   - run 1: K frames played as usual (K = 1, 2, 3, 4 in turn), each pass making one logic step, the
+//     pads each frame plays held and kept;
+//   - at the loop top after them, a hash of every page the match has written and Brawl Online's frame
+//     checksum, then a restore to the window's first frame;
+//   - run 2: the same K frames again with the same pads, in one loop pass that makes all K logic steps
+//     and draws once (as a rollback re-runs frames: logic only, the last frame's picture); at the loop
+//     top after it, the hashes and the checksum again. Brawl's effect system frees dead effects as it
+//     draws them, so a re-run of more than one step can come out different: the test counts how often.
+// A rollback is right when both are the same. Between windows, captures are taken every 1, 2, 4 or 8
+// frames in turn, as a session that captures only before a frame played on a guess would. Captures,
+// restores, first writes, the logic steps and the re-runs are timed, and everything goes to
+// /Project+/ppw_rollback_<n>.txt after the match (n as the timing probe's).
+const uint8_t* prRead(void*, uint32_t a, uint32_t n);
+namespace rbt {
+const u32 GAME_FRAME = 0x901812A4;  // g_GameFrame.frameCounter
+const u32 PAD_SLOTS = 0x805BAD00, PAD_SLOTS_SIZE = 0x200;
+const u32 PAD_SYSTEM = 0x805A0040, PAD_FROM_QUEUE = 0x08;  // gfPadSystem*; +0x34 bit 0x08: pads from the queue
+const u32 START = 150, FIRST = 300, EVERY = 90, DEPTHS = 4, DIFFS = 6, GAPS = 4;
+// gfApplication's main loop at each logic step's gameProc call: r19 the step, r24 the pass's steps. A pass
+// of more than one step clears the pad system's per-pass state after its first step (the call at
+// AT_CLEAR), as its steps share one pad sample; a re-run's steps each have their own frame's pads, as
+// passes of one step do, so a re-run pass leaves that call out.
+const u32 AT_STEP = 0x80017350, AT_STEP_WORD = 0x7EE3BB78, AT_CLEAR = 0x80017374, AT_CLEAR_WORD = 0x480142B9;
+enum { IDLE, RUN1, RUN2 };
+bool on, tried, padsHeld, reset;
+char why[112];
+u32 startFrame, phase, S, K, done, nextAt, depth, sum1, aborted, hooked;
+u32 multi;            // the next pass's logic steps: a window's re-run (0: as the game counts them)
+u32 stepAt, steps;    // the pass's first step's tick, its steps
+bool rerun;           // this pass is a re-run
+unsigned char pads[DEPTHS][PAD_SLOTS_SIZE] __attribute__((aligned(32)));
+unsigned char held[PAD_SLOTS_SIZE] __attribute__((aligned(32))), fresh[PAD_SLOTS_SIZE] __attribute__((aligned(32)));
+volatile u32 holding;
+struct Timed {
+    u32 n, sum, max;  // ticks
+};
+struct Depth {
+    u32 tried, same, sumDiff, pageDiff, skipped;
+    Timed restore, resim;
+    u32 pages;
+};
+Depth by[DEPTHS];
+Timed capDrawn, logic;  // captures; one logic step of a pass that makes one
+struct Gap {
+    u32 n, pages, ticks;
+};
+Gap gaps[GAPS];
+char diffs[DIFFS][400];
+u32 nDiffs;
+
+void timed(Timed& x, u32 t)
+{
+    ++x.n;
+    x.sum += t;
+    if (t > x.max)
+        x.max = t;
+}
+
+u32 checksum()
+{
+    BoMem m;
+    memset(&m, 0, sizeof(m));
+    m.r.ptr = prRead;
+    return bo_frame_checksum(&m, 0);
+}
+
+// The pad thread, right after it filled the slots: while a window holds them, what it read is kept
+// and the slots get the held pads back.
+void onPad()
+{
+    if (holding) {
+        memcpy(fresh, (const void*)PAD_SLOTS, PAD_SLOTS_SIZE);
+        memcpy((void*)PAD_SLOTS, held, PAD_SLOTS_SIZE);
+    }
+}
+
+// Each logic step: a re-run pass makes K steps (the count is read again after each step), each with its
+// frame's pads. From the first step to the render call is timed.
+void onStep(unsigned* r)
+{
+    if (!r)
+        return;
+    const u32 i = r[19 - 3];
+    if (!i) {
+        stepAt = OSGetTick();
+        rerun = multi != 0;
+        if (multi) {
+            r[24 - 3] = multi;
+            plugHost->writeCode(AT_CLEAR, 0x60000000);
+        }
+        multi = 0;
+        steps = r[24 - 3];
+    }
+    if (rerun && padsHeld && i < DEPTHS) {
+        const int level = PR_IRQ_OFF();
+        memcpy(held, pads[i], PAD_SLOTS_SIZE);
+        memcpy((void*)PAD_SLOTS, held, PAD_SLOTS_SIZE);
+        PR_IRQ_RESTORE(level);
+        const u32 sys = *(volatile u32*)PAD_SYSTEM;
+        if (okAddr(sys))
+            *(volatile unsigned char*)(sys + 0x34) &= ~PAD_FROM_QUEUE;
+    }
+}
+void onRender()
+{
+    if (!snapOn() || !stepAt)
+        return;
+    const u32 t = OSGetTick() - stepAt;
+    if (rerun) {
+        timed(by[K - 1].resim, t);
+        plugHost->writeCode(AT_CLEAR, AT_CLEAR_WORD);
+    }
+    else if (steps == 1)
+        timed(logic, t);
+    rerun = false;
+    stepAt = 0;
+}
+
+void begin()
+{
+    on = cfg.rollbackTest && !sessionMode() && (!cfg.timing || !(prMatch & 1));
+    tried = reset = false;
+    phase = IDLE;
+    holding = 0;
+    nextAt = FIRST;
+    depth = aborted = nDiffs = startFrame = 0;
+    why[0] = 0;
+    padsHeld = !cfg.record && prAt[0];  // record mode: PPS1 drives the pads from the frame number
+    memset(by, 0, sizeof(by));
+    memset(&capDrawn, 0, sizeof(capDrawn));
+    memset(&logic, 0, sizeof(logic));
+    memset(gaps, 0, sizeof(gaps));
+    multi = 0;
+    rerun = false;
+    if (on && !hooked && plugHost && plugHost->version >= 7)
+        hooked = 2 | (*(volatile u32*)AT_STEP == AT_STEP_WORD && *(volatile u32*)AT_CLEAR == AT_CLEAR_WORD &&
+                      plugHost->hookAt(AT_STEP, onStep));
+    if (on && !(hooked & 1)) {
+        on = false;
+        logLine("rollback self-test: off (the main loop is not the one expected, or no hooks)");
+    }
+}
+
+void stop()
+{
+    holding = 0;
+    if (phase != IDLE)
+        ++aborted;
+    phase = IDLE;
+    snapStop();
+}
+
+// Every loop top of a test match (after the probe's, before step()).
+void top()
+{
+    if (!on)
+        return;
+    BoMem m;
+    memset(&m, 0, sizeof(m));
+    m.r.ptr = prRead;
+    u32 f = *(volatile u32*)GAME_FRAME;
+    const bool ending = bo_game_set(&m) || bo_quit_requested(&m);
+    if (!snapOn()) {
+        reset |= f < START;  // the match's frame count starts again from 1 once it is under way
+        if (!tried && reset && f >= START && !ending) {
+            tried = true;
+            if (snapStart(why))
+                startFrame = f;
+        }
+        return;
+    }
+    if (ending) {  // the storage goes back to the game before the scene ends
+        stop();
+        return;
+    }
+    if (phase == RUN1 && f == S + K) {  // run 1 done: the state as it is, then back to the start
+        sum1 = checksum();
+        snapMark();
+        const u32 t = OSGetTick();
+        const int r = snapRestore(S);
+        Depth& d = by[K - 1];
+        if (r < 0) {
+            ++d.skipped;
+            phase = IDLE;
+            nextAt = f + EVERY;
+        } else {
+            timed(d.restore, OSGetTick() - t);
+            d.pages += (u32)r;
+            phase = RUN2;
+            done = 0;
+            f = *(volatile u32*)GAME_FRAME;
+            multi = K;
+        }
+    } else if (phase == RUN2 && f == S + K) {  // run 2 done: the same state again?
+        u32 bad[8], extra = 0;
+        const u32 sum2 = checksum(), nb = snapCheck(bad, 8, &extra);
+        Depth& d = by[K - 1];
+        if (sum2 == sum1 && !nb && !extra) {
+            ++d.same;
+        } else {
+            d.sumDiff += sum2 != sum1;
+            d.pageDiff += nb || extra;
+            if (nDiffs < DIFFS || sum2 != sum1) {  // a checksum difference takes the last line if need be
+                char* o = diffs[nDiffs < DIFFS ? nDiffs++ : DIFFS - 1];
+                o += sprintf(o, "frame %u, %u back: checksum %08x then %08x; pages different %u (written only in the "
+                                "re-run %u):",
+                             S, K, sum1, sum2, nb, extra);
+                for (u32 k = 0; k < nb && k < 8; ++k)
+                    o += sprintf(o, " %08x %s", bad[k], snapGroup(bad[k]));
+            }
+        }
+        phase = IDLE;
+        nextAt = f + EVERY;
+    }
+    if (phase != IDLE && f != S + done) {  // paused or a second logic step: the window is dropped
+        ++aborted;
+        phase = IDLE;
+        nextAt = f + EVERY;
+    }
+    // The loop top's capture: every frame of a window, between windows every 1, 2, 4 or 8 frames (by the
+    // window).
+    const u32 g = depth / DEPTHS % GAPS, last = snapNewest();
+    if (phase != RUN2 && last != f && (phase == RUN1 || f >= nextAt || (f - last) >> g)) {
+        const u32 t = OSGetTick(), pages = snapStats().capPages;
+        if (snapCapture(f)) {
+            const u32 dt = OSGetTick() - t;
+            timed(capDrawn, dt);
+            if (phase == IDLE && f < nextAt && f - last == 1u << g) {
+                ++gaps[g].n;
+                gaps[g].pages += snapStats().capPages - pages;
+                gaps[g].ticks += dt;
+            }
+        }
+    }
+    if (phase == IDLE && f >= nextAt && snapNewest() == f) {
+        phase = RUN1;
+        S = f;
+        K = depth % DEPTHS + 1;
+        ++depth;
+        done = 0;
+        ++by[K - 1].tried;
+    }
+    if (phase == IDLE) {
+        holding = 0;
+        return;
+    }
+    // A window's pass: in run 1 its pads kept and one logic step; run 2 is one pass of K steps, each
+    // given its pads by the step hook.
+    if (phase == RUN2) {
+        done = K;
+        if (plugHost->paceOnce)
+            plugHost->paceOnce();
+        return;
+    }
+    if (padsHeld) {
+        const int level = PR_IRQ_OFF();
+        memcpy(held, done ? fresh : (const void*)PAD_SLOTS, PAD_SLOTS_SIZE);
+        memcpy(pads[done], held, PAD_SLOTS_SIZE);
+        memcpy((void*)PAD_SLOTS, held, PAD_SLOTS_SIZE);
+        holding = 1;
+        PR_IRQ_RESTORE(level);
+        const u32 sys = *(volatile u32*)PAD_SYSTEM;
+        if (okAddr(sys))
+            *(volatile unsigned char*)(sys + 0x34) &= ~PAD_FROM_QUEUE;
+    }
+    if (plugHost->paceOnce)
+        plugHost->paceOnce();
+    ++done;
+}
+
+u32 us(u32 ticks) { return ticks / 243 * 4; }
+// "avg / max ms" of a Timed, into o
+char* putTimed(char* o, const Timed& x)
+{
+    const u32 a = x.n ? us(x.sum / x.n) : 0, m = us(x.max);
+    return o + sprintf(o, "%u, avg %u.%02u ms, max %u.%02u ms", x.n, a / 1000, a % 1000 / 10, m / 1000, m % 1000 / 10);
+}
+
+void report()
+{
+    if (!on)
+        return;
+    stop();
+    char path[64], line[400];
+    sprintf(path, "%sppw_rollback_%u.txt", MOD_PATCH_DIR, prMatch);
+    void* f = FAFopen(path, "w");
+    sprintf(line, "Peak+ rollback self-test, match %u since boot.", prMatch);
+    prLine(f, line);
+    const SnapStats& s = snapStats();
+    if (!startFrame) {
+        sprintf(line, "engine: not started: %s", why[0] ? why : "the match ended before game frame 150");
+        prLine(f, line);
+    } else {
+        static const char* const MODES[3] = {
+            "off", "first-write faults and C bits",
+            "C bits only (no protection fault came: first writes are found late, so windows that need one are skipped)"};
+        sprintf(line, "engine: started at game frame %u; written pages found by %s; pads %s; copies by %s (HID2 %08x)",
+                startFrame, MODES[s.mode % 3], padsHeld ? "held by the test" : cfg.record ? "from record mode" : "not held (no pad hook)",
+                s.dma ? "the locked cache's DMA" : "the CPU (the locked cache is off)", s.hid2);
+        prLine(f, line);
+        u32 b[4];
+        for (u32 i = 0; i < 4; ++i)
+            b[i] = us(s.bench[i] * 10) / 32;  // tenths of a us a page
+        sprintf(line, "copy speed at the start, us per 4 KB page (32 pages; DMA counts putting Brawl's locked cache aside "
+                      "and back): MEM1 to MEM2, CPU %u.%u, DMA %u.%u; MEM2 to MEM1, CPU %u.%u, DMA %u.%u; DMA copies not "
+                      "exact %u",
+                b[0] / 10, b[0] % 10, b[1] / 10, b[1] % 10, b[2] / 10, b[2] % 10, b[3] / 10, b[3] % 10, s.benchBad);
+        prLine(f, line);
+        char* o = line + sprintf(line, "memory: data BATs before");
+        for (u32 i = 0; i < 16; i += 2)
+            o += sprintf(o, " %08x/%08x", s.bats[i], s.bats[i + 1]);
+        o += sprintf(o, "; during");
+        for (u32 i = 0; i < 16; i += 2)
+            if (s.batsSet[i] != s.bats[i])
+                o += sprintf(o, " DBAT%u %08x", i / 2, s.batsSet[i]);
+        sprintf(o, "; page table %08x (SDR1 %08x); stack %08x, main loop frame %08x", s.htab, s.sdr1, s.r1, s.stackFrom);
+        prLine(f, line);
+        sprintf(line, "set: %u pages tracked (%u KB), %u of them shared with other data, from %u ranges; left out: %u pages "
+                      "in the borrowed heaps, %u below 4 MB",
+                s.pages, s.pages * 4, s.part, s.runs, s.borrowed, s.low);
+        prLine(f, line);
+        sprintf(line, "storage: %u copies of 4 KB (%u KB), the fewest free %u; captures dropped for room %u; pages not "
+                      "copied for room %u",
+                s.slots, s.slots * 4, s.slotsLow, s.dropped, s.full);
+        prLine(f, line);
+        const u32 fa = s.faults ? us(s.faultTicks / s.faults) : 0;
+        sprintf(line, "first writes: %u faults, avg %u us, max %u us; spurious %u; lost (no room for the copy) %u; found "
+                      "late %u",
+                s.faults, fa, us(s.faultMax), s.spurious, s.lost, s.late);
+        prLine(f, line);
+        const u32 cp = s.captures ? s.capPages * 10 / s.captures : 0, sc = s.captures ? us(s.scanTicks / s.captures) : 0;
+        o = line + sprintf(line, "captures: pages avg %u.%u max %u, finding them avg %u.%02u ms; at drawn passes ", cp / 10,
+                           cp % 10, s.capPagesMax, sc / 1000, sc % 1000 / 10);
+        putTimed(o, capDrawn);
+        prLine(f, line);
+        o = line + sprintf(line, "captures after a gap of 1, 2, 4, 8 frames: pages avg, ms avg:");
+        for (u32 i = 0; i < GAPS; ++i) {
+            const Gap& x = gaps[i];
+            const u32 p = x.n ? x.pages * 10 / x.n : 0, t = x.n ? us(x.ticks / x.n) : 0;
+            o += sprintf(o, " %u: %u.%u, %u.%02u (%u);", 1u << i, p / 10, p % 10, t / 1000, t % 1000 / 10, x.n);
+        }
+        prLine(f, line);
+        putTimed(line + sprintf(line, "logic of a pass that makes one step (its first step to the render call): "), logic);
+        prLine(f, line);
+        prLine(f, "windows by frames rolled back: tried, the same, checksum different, pages different, skipped (no "
+                  "capture that old, or a page with no earlier copy); restores, pages written back avg");
+        for (u32 k = 0; k < DEPTHS; ++k) {
+            const Depth& d = by[k];
+            o = line + sprintf(line, "  %u back: %u, %u, %u, %u, %u; restores ", k + 1, d.tried, d.same, d.sumDiff,
+                               d.pageDiff, d.skipped);
+            o = putTimed(o, d.restore);
+            o += sprintf(o, ", pages %u; re-run (%u logic steps in one pass, to the render call) ",
+                         d.restore.n ? d.pages / d.restore.n : 0, k + 1);
+            putTimed(o, d.resim);
+            prLine(f, line);
+        }
+        sprintf(line, "windows dropped (paused, or two logic steps in one pass): %u", aborted);
+        prLine(f, line);
+        for (u32 i = 0; i < nDiffs; ++i)
+            prLine(f, diffs[i]);
+    }
+    if (f)
+        FAFclose(f);
+    sprintf(line, "rollback self-test: match %u written to %sppw_rollback_%u.txt", prMatch, MOD_PATCH_DIR, prMatch);
+    logLine(line);
+}
+}  // namespace rbt
+#endif
 
 void prWrite()
 {
@@ -2008,6 +2352,12 @@ void prWrite()
             o += sprintf(o, " %d %s %u %u;", ROOM_HEAPS[i], roomName[i] ? roomName[i] : "-", roomSize[i], roomFree[i]);
         prLine(f, line);
     }
+#ifndef PPS3_CENSUS
+    if (rbt::on)
+        prLine(f, "this match ran the rollback self-test (its report: the ppw_rollback file of the same number): the "
+                  "loop top times include its captures and restores, and its re-run passes make 1 to 4 logic steps");
+#endif
+#ifdef PPS3_CENSUS
     if (cfg.timing && !prOnline) {
         sprintf(line, "hidden passes: %u (one in 60 from pass 240; their picture shows for one refresh with the scene "
                       "left out). The histograms leave out each census pass and the %u after it; the counts above "
@@ -2035,6 +2385,7 @@ void prWrite()
         PR_RELEASE(cen::block);
         cen::block = 0;
     }
+#endif
     if (f)
         FAFclose(f);
     sprintf(line, "timing probe: match %u written to %sppw_timing_%u.txt%s", prMatch, MOD_PATCH_DIR, prMatch,
@@ -2061,8 +2412,10 @@ void prTop()
         prInstall();
     unhide();
     const bool match = prInMatch();
+#ifdef PPS3_CENSUS
     if (match && prArmed)
         cen::top();
+#endif
     const u32 t = OSGetTick();
     if (match && !prArmed) {
         memset(hist, 0, sizeof(hist));
@@ -2072,7 +2425,9 @@ void prTop()
         memset(roomSize, 0, sizeof(roomSize));
         memset(roomFree, 0, sizeof(roomFree));
         prQuietTo = prAfterHidden = prOnline = prHidden = 0;
+#ifdef PPS3_CENSUS
         cen::reset();
+#endif
         if (cfg.timing)
             pmStart();
         prPass = prRun = prPadPasses = prVis = prOtherTok = prNoRegs = prShows = prShowMiss = prReplaced = prLateGpu = 0;
@@ -2084,10 +2439,16 @@ void prTop()
         prLead = 0;
         ++prMatch;
         prArmed = 1;
+#ifndef PPS3_CENSUS
+        rbt::begin();
+#endif
     } else if (!match && prArmed) {
         prArmed = 0;
         pmStop();
         prWrite();
+#ifndef PPS3_CENSUS
+        rbt::report();
+#endif
     }
     if (!prArmed)
         return;
@@ -2133,12 +2494,15 @@ void prTopDone()
     if (!prArmed)
         return;
     prRun = OSGetTick();
+#ifdef PPS3_CENSUS
     if (pmOn)
         pmRead(pmAt);
+#endif
     Pass& r = ring[prPass & 7];
     prAdd(H_HOLD, prRun - r.top);
     if (!prTaken && r.pad)
         prAdd(H_AGE, r.top - r.pad);  // no session input this pass (offline): the loop top's sample
+#ifdef PPS3_CENSUS
     if (!cfg.timing || prOnline)
         return;
     if (prPass >= 240 && prPass % 60 == 45 && prPass > prQuietTo && hide()) {
@@ -2147,6 +2511,7 @@ void prTopDone()
         ++prHidden;
     }
     cen::topDone();
+#endif
 }
 }  // namespace
 
@@ -2177,6 +2542,9 @@ void mainStep()
         llPadPass();
 #ifdef PPS3_DEBUG
     prTop();
+#ifndef PPS3_CENSUS
+    rbt::top();
+#endif
     step();
     prTopDone();
 #else
