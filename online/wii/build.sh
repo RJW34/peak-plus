@@ -38,9 +38,12 @@ FLAGS="-target powerpc-gekko-ibm-kuribo-eabi -nostdlib -nodefaultlibs -ffreestan
   -I include -I .. -I ../enet/include -DENET_PPW -c"
 # PPS3_DEBUG=1 sh build.sh: the session's 64 KB log file and write journal (session.cpp). Releases leave them out.
 [ "${PPS3_DEBUG:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_DEBUG"
-# Debug builds carry the rollback self-test ("rollbackTest"); PPS3_CENSUS=1 puts the timing probe's page
-# census in its place (the two together are too big for PPS1 to load).
+# PPS3_CENSUS=1 with PPS3_DEBUG=1: the timing probe's page census. PPS3_RBT=1 (below): the rollback
+# self-test ("rollbackTest") in its place; the two together are too big for PPS1 to load.
 [ "${PPS3_DEBUG:-0}" = 1 ] && [ "${PPS3_CENSUS:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_CENSUS"
+# PPS3_RBT=1 with PPS3_DEBUG=1: the rollback test build, without the session's log, journal and test latency
+# (online-only debugging), which leaves room for the self-test.
+[ "${PPS3_DEBUG:-0}" = 1 ] && [ "${PPS3_RBT:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_RBT"
 # PPW_MEMTEST=1 sh build.sh: the memory test build (session.cpp), padded by PPW_MEMTEST_PAD bytes.
 [ "${PPW_MEMTEST:-0}" = 1 ] && FLAGS="$FLAGS -DPPW_MEMTEST -DPPW_MEMTEST_PAD=${PPW_MEMTEST_PAD:-160000}"
 # The modules run from the Network heap in MEM2, more than 32 MB from the game's code in MEM1: a call
@@ -72,9 +75,9 @@ for f in ../https.c ../ranked_report.c update_tcp.c tls_sizes.c $(cd "$BS" && ls
 done
 CXX="-x c++ -fno-rtti -fno-c++-static-destructors -fno-use-cxa-atexit"
 "$LLVM/clang" $CXX $GCS $FLAGS netprobe.cpp -o "$OUT/netprobe.o"
-# Debug builds: the snapshot engine behind the rollback self-test (and the census's list of the state).
+# The census and rollback test builds: the snapshot engine behind the self-test (and the census's list of the state).
 DEBUG_OBJS=
-if [ "${PPS3_DEBUG:-0}" = 1 ]; then
+if [ "${PPS3_DEBUG:-0}" = 1 ] && [ "${PPS3_CENSUS:-0}${PPS3_RBT:-0}" != 00 ]; then
     "$LLVM/clang" $CXX $GCS $FLAGS snapshot.cpp -o "$OUT/snapshot.o"
     DEBUG_OBJS="$OUT/snapshot.o"
 fi

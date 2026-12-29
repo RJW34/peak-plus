@@ -57,6 +57,12 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "lobby.h"
 #include "lowlat.h"
 
+// The session log, journal and test latency: debug builds, but not the rollback test build (PPS3_RBT),
+// whose matches are offline.
+#if defined(PPS3_DEBUG) && !defined(PPS3_RBT)
+#define PPS3_SESSION_DEBUG
+#endif
+
 #ifdef PPS3_DEBUG
 void probeTake();  // netprobe.cpp's timing probe
 #endif
@@ -69,7 +75,7 @@ const MaxFreeFn HEAP_MAX_FREE = (MaxFreeFn)0x80024A34;  // gfHeapManager::getMax
 const int HEAP_NETWORK = 6;
 const u32 TICKS_PER_MS = 60750;  // 243 MHz bus / 4
 
-#ifdef PPS3_DEBUG
+#ifdef PPS3_SESSION_DEBUG
 const u32 LOG_SIZE = 64 * 1024;
 const u32 JOURNAL_MAX = 512;
 #else
@@ -254,7 +260,7 @@ void flushJournal(const char* where)
 
 // ---- the session's environment
 
-#ifdef PPS3_DEBUG
+#ifdef PPS3_SESSION_DEBUG
 // testLatencyMs: datagrams both ways wait in one queue until due (a full queue, or a datagram over
 // 320 bytes, goes at once). Kept small: on a Wii the session's block has ~40 KB to spare, and the
 // match's datagrams are short; only the menus' setup pieces are longer.
@@ -317,7 +323,7 @@ void sendNow(uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 
 void sendFn(void*, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 {
-#ifdef PPS3_DEBUG
+#ifdef PPS3_SESSION_DEBUG
     if (hold(true, ip, port, d, n))
         return;
 #endif
@@ -350,14 +356,14 @@ void drain(u64 now)
     uint16_t p;
     int n;
     while ((n = ppw_fast_recv(&h, &p, buf, sizeof(buf))) > 0) {
-#ifdef PPS3_DEBUG
+#ifdef PPS3_SESSION_DEBUG
         if (hold(false, h, p, buf, (u32)n))
             continue;
 #endif
         bo_session_recv(S, h, p, buf, (u32)n, now);
         ++received;
     }
-#ifdef PPS3_DEBUG
+#ifdef PPS3_SESSION_DEBUG
     releaseHeld(nowUs());
 #endif
 }
@@ -385,7 +391,7 @@ void peerLine(const char* what)
 void crumb(const char* text)
 {
     logLine(text);
-#ifndef PPS3_DEBUG
+#ifndef PPS3_SESSION_DEBUG
     ppw_log(text);
 #endif
 }
@@ -643,7 +649,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
         sprintf(why, "could not open the socket on local port %u", c->localPort);
         return false;
     }
-#ifdef PPS3_DEBUG
+#ifdef PPS3_SESSION_DEBUG
     const u32 heldBytes = c->testLatencyMs ? HELD_MAX * sizeof(Held) : 0;
 #else
     const u32 heldBytes = 0;
@@ -689,7 +695,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     scratch = (u32*)p;
     p += SCRATCH_WORDS * 4;
     journal = JOURNAL_MAX ? (JEntry*)p : 0;
-#ifdef PPS3_DEBUG
+#ifdef PPS3_SESSION_DEBUG
     p += (JOURNAL_MAX * sizeof(JEntry) + 31) & ~31u;
     held = heldBytes ? (Held*)p : 0;
     heldHead = heldCount = heldFull = 0;
@@ -705,7 +711,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
             c->host ? "host" : "joiner", ppw_sock_port(), c->peer[0] ? c->peer : "(whoever sends first)", c->pad,
             delayText, c->testInput ? ", our player plays generated test input" : "");
     logLine(line);
-#ifdef PPS3_DEBUG
+#ifdef PPS3_SESSION_DEBUG
     if (c->testLatencyMs) {
         sprintf(line, "test latency: every datagram held %u ms each way", c->testLatencyMs);
         logLine(line);
@@ -858,7 +864,7 @@ void sessionMatchEnded()
     }
     if (llMatchLine(line))
         crumb(line);
-#ifdef PPS3_DEBUG
+#ifdef PPS3_SESSION_DEBUG
     if (conf->testLatencyMs) {
         sprintf(line, "test latency: %u datagrams went at once (queue full or over 320 bytes)", heldFull);
         logLine(line);
