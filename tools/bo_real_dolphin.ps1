@@ -82,6 +82,7 @@ $args_ = @("-u", $user,
     "-C", "Logger.Logs.MASTER=True", "-C", "Logger.Logs.BOOT=True", "-C", "Logger.Logs.CORE=True",
     "-C", "Logger.Logs.OSREPORT=True",
     "-C", "SYSCONF.IPL.AR=True",
+    "-C", "Dolphin.DSP.Volume=0",
     # port 1 on the keyboard profile (6 = standard controller): the copied config reads a GC adapter
     "-C", "Dolphin.Core.SIDevice0=6",
     "-C", "Dolphin.General.WiiSDCardPath=$sd", "-C", "Dolphin.Core.WiiSDCard=True",
