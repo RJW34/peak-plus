@@ -44,7 +44,8 @@ struct SnapStats {
     u32 bats[16], batsSet[16];                    // DBAT0-7 (upper, lower) before and during
     u32 faults, faultTicks, faultMax, lost, spurious;
     u32 late;                 // pages found written with no copy from before
-    u32 hid2, captures;
+    u32 hid2, captures, anew;  // snapAnew's calls
+    u32 irqMax;               // the longest time interrupts waited for a capture or restore, in ticks
     SnapOp op[2][2];          // [captures, restores][every written page, those the logic wrote (snapLogicOnly)]
     u32 draws, drawPages, drawTicks;  // snapDraw's calls, the pages only draws wrote, its time
     u32 verified, badAt;      // pages snapVerify compared; the last one that differed
@@ -55,14 +56,18 @@ struct SnapStats {
 bool snapStart(char* why);
 void snapStop();
 bool snapOn();
+u32 snapStubs();  // room for a few short stubs in MEM1 while the engine is on (128 bytes, 32-byte aligned)
 const SnapStats& snapStats();
-// Captures the state now, as `tag` (the caller's frame), in place of the last capture. false: the engine
-// lost a page (no room for a copy) and is off for the match.
+// Captures the state now, as `tag` (the caller's frame), in place of the last capture. false: there was no room
+// for a page's copy, and there is nothing to go back to until the next capture, which starts anew.
 bool snapCapture(u32 tag);
 u32 snapTag();  // the capture's tag (~0u: none)
-// Back to the capture. Returns the pages looked at, or -1 when there is no capture, -2 when a page
-// written since then had no copy from before (only without first-write faults).
+// Back to the capture. Returns the pages looked at, or -1 when a page had no room for its copy, -2 when one
+// written since then had no copy from before (only without first-write faults), -3 when there is no capture.
 int snapRestore();
+// Every copy let go of, the last capture with them, and a new start: after something wrote to the state that
+// is not the CPU (the disc), which marks no page as written.
+void snapAnew();
 // Leaves out the pages only a draw has written: no logic reads what a draw writes, and the next draw
 // writes it again. The caller says when each draw starts and ends (snapDraw).
 void snapLogicOnly(bool on);

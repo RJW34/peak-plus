@@ -1,12 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Builds, with Brawl Online's toolchains (kuribo-llvm, elf2rel), as s1/build.sh builds PPS1:
-#   PPWNET_main.rel  netprobe.cpp, session.cpp, lobby.cpp, ppo_backend.cpp, the network and online/match's
-#                    Brawl Online session (with Ranked's GameSetup, ranked_setup.c), the online
-#                    connection to mm (online.c) and Ranked's reports (ranked_report.c over https.c: the
-#                    vendored BearSSL in online/third_party/bearssl, and update_tcp.c's TCP socket, a copy
-#                    of the updater's); linked at run time into the Network heap by PPS1.rel
-#                    (s1/build.sh), and there for the whole session.
+#   PPWNET_main.rel  netprobe.cpp, session.cpp, lowlat.cpp, snapshot.cpp and rollback_sound.cpp (rollback), lobby.cpp,
+#                    ppo_backend.cpp, the network and online/match's Brawl Online session (with Ranked's
+#                    GameSetup, ranked_setup.c), the online connection to mm (online.c) and Ranked's reports
+#                    (ranked_report.c over https.c: the vendored BearSSL in online/third_party/bearssl, and
+#                    update_tcp.c's TCP socket, a copy of the updater's); linked at run time into the Network
+#                    heap by PPS1.rel (s1/build.sh), and there for the whole session.
 #   PPWUPD.rel       the updater (update.cpp, update_tcp.c, the updater's online/update*.c, card.c, online/crypto,
 #                    json.c): linked by PPS1 during the plugin load at boot, before PPOnline and the main
 #                    module, run until its check is over and unlinked again. It starts the network itself and links against the game's symbols
@@ -38,6 +38,8 @@ FLAGS="-target powerpc-gekko-ibm-kuribo-eabi -nostdlib -nodefaultlibs -ffreestan
   -I include -I .. -I ../enet/include -DENET_PPW -c"
 # PPS3_DEBUG=1 sh build.sh: the session's 64 KB log file and write journal (session.cpp). Releases leave them out.
 [ "${PPS3_DEBUG:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_DEBUG"
+# PPS3_NOPPO=1 with PPS3_DEBUG=1: without PPOnline's backend and chat, which direct test matches do not use.
+[ "${PPS3_DEBUG:-0}" = 1 ] && [ "${PPS3_NOPPO:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_NOPPO"
 # PPS3_CENSUS=1 with PPS3_DEBUG=1: the timing probe's page census. PPS3_RBT=1 (below): the rollback
 # self-test ("rollbackTest") in its place; the two together are too big for PPS1 to load.
 [ "${PPS3_DEBUG:-0}" = 1 ] && [ "${PPS3_CENSUS:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_CENSUS"
@@ -75,14 +77,10 @@ for f in ../https.c ../ranked_report.c update_tcp.c tls_sizes.c $(cd "$BS" && ls
 done
 CXX="-x c++ -fno-rtti -fno-c++-static-destructors -fno-use-cxa-atexit"
 "$LLVM/clang" $CXX $GCS $FLAGS netprobe.cpp -o "$OUT/netprobe.o"
-# The census and rollback test builds: the snapshot engine behind the self-test (and the census's list of the state).
-DEBUG_OBJS=
-if [ "${PPS3_DEBUG:-0}" = 1 ] && [ "${PPS3_CENSUS:-0}${PPS3_RBT:-0}" != 00 ]; then
-    "$LLVM/clang" $CXX $GCS $FLAGS snapshot.cpp -o "$OUT/snapshot.o"
-    DEBUG_OBJS="$OUT/snapshot.o"
-fi
 "$LLVM/clang" $CXX $GCS $FLAGS session.cpp -o "$OUT/session.o"
 "$LLVM/clang" $CXX $GCS $FLAGS lowlat.cpp -o "$OUT/lowlat.o"
+"$LLVM/clang" $CXX $GCS $FLAGS snapshot.cpp -o "$OUT/snapshot.o"
+"$LLVM/clang" $CXX $GCS $FLAGS rollback_sound.cpp -o "$OUT/rollback_sound.o"
 "$LLVM/clang" $CXX $GCS $FLAGS lobby.cpp -o "$OUT/lobby.o"
 "$LLVM/clang" $CXX $GCS $FLAGS ppo_backend.cpp -o "$OUT/ppo_backend.o"
 "$LLVM/clang" $CXX $GCS $FLAGS chat_load.cpp -o "$OUT/chat_load.o"
@@ -113,7 +111,7 @@ gc_discard()
 }
 
 # PPWNET_main.rel: the network code, linked into the Network heap by the loader (Project+/pf/ppwnet/).
-MOBJS="$OBJS $OUT/netprobe.o $OUT/session.o $OUT/lowlat.o $OUT/lobby.o $OUT/ppo_backend.o $OUT/chat_load.o${DEBUG_OBJS:+ $DEBUG_OBJS}"
+MOBJS="$OBJS $OUT/netprobe.o $OUT/session.o $OUT/lowlat.o $OUT/snapshot.o $OUT/rollback_sound.o $OUT/lobby.o $OUT/ppo_backend.o $OUT/chat_load.o"
 gc_discard PPWNET_main $MOBJS
 "$LLVM/ld.lld" $MOBJS -T "$OUT/PPWNET_main_discard.ld" -T "$GC/test.ld" --unresolved-symbols=ignore-all -e _prolog -r \
   -Map "$OUT/PPWNET_main.map" -o "$OUT/PPWNET_main.elf"

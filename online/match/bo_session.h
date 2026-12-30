@@ -139,9 +139,14 @@ typedef struct {
 	BoMirrorFn mirror;    /* the live mirror (online/mirror.h), or 0 */
 	/* Rollback (both or neither): save keeps the game's state as it is now, the start of GekkoNet frame
 	 * `frame`, in place of the last one kept (0: it cannot, and the match goes on without rollback); load
-	 * goes back to it (0: it cannot, and the game ends as a desync). */
+	 * goes back to it (0: it cannot, and the game ends as a desync). arm (may be 0): at the match's
+	 * barrier, with the game loaded and held; 0: save and load will not work in this match. loading (may be
+	 * 0): the game has asked for a file, and io_wait has not begun to read it: load takes that back, but
+	 * nothing io_wait has read. */
 	int (*save)(void *ctx, int32_t frame);
 	int (*load)(void *ctx);
+	int (*arm)(void *ctx);
+	int (*loading)(void *ctx);
 } BoSessionEnv;
 
 typedef struct {
@@ -245,14 +250,14 @@ typedef struct {
 	uint32_t num_stages;
 } BoLobby;
 
-/* A window of BO_PACE_WINDOW frames: the middle one of how late the inputs came, and how many came after
- * patience_us. */
+/* A window of BO_PACE_WINDOW frames: the middle one of how late the inputs came, how many came after
+ * patience_us, and how many would have with a frame less of input delay. */
 #define BO_PACE_WINDOW 16
 #define BO_PACE_RING 32
 typedef struct {
 	int32_t window; /* -1: none yet */
 	int32_t late_us;
-	uint8_t missed, delay;
+	uint8_t missed, tight, delay;
 } BoPace;
 
 #define BO_LINK_SAMPLES 8 /* GameplaySession.h PING_CHECK_SAMPLES */
@@ -367,6 +372,7 @@ typedef struct {
 	uint64_t wait_since;
 	/* Rollback. kept: the frame whose start is saved (at or before run.sure while a guess is open); guess:
 	 * the pad the peer's port got in each guessed frame. */
+	uint8_t armed;         /* from the barrier on: this side can roll back in this match */
 	uint8_t rerun;         /* this pass runs a frame again: nothing of it is shown */
 	uint8_t loose;         /* past the game set, without the peer's input: nothing is checked any more */
 	int32_t kept, final_n; /* final_n: frames whose checksum went to GekkoNet */
@@ -385,7 +391,7 @@ typedef struct {
 	int32_t pace_scatter;       /* how well our window's middle is known */
 	int32_t hold_frame, delay_frame; /* the last frame held back; the frame the delay last changed at */
 	uint32_t hold_left, hold_step, held_us;
-	uint8_t short_windows;
+	uint8_t short_windows, loose_windows, loose_need; /* in a row, for more and for less input delay */
 	int32_t counter_base;  /* game frame counter - GekkoNet frame at the start (119) */
 	/* counters for the caller's log */
 	uint32_t run_frames, run_waits, wait_ms_max, wait_ms_total, frames_unchecked, counter_moved;

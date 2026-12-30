@@ -30,6 +30,8 @@ typedef void (*FbFn)(void* fb);
 typedef void (*CbFn)(void* fn);
 typedef void (*VoidFn)();
 typedef int (*ResumeFn)(void* thread);
+typedef void (*RetraceFn)(u32 count);
+typedef RetraceFn (*SetRetraceFn)(RetraceFn fn);
 const IrqOffFn IRQ_OFF = (IrqOffFn)0x801DCF10;           // OSDisableInterrupts
 const IrqRestoreFn IRQ_RESTORE = (IrqRestoreFn)0x801DCF38;  // OSRestoreInterrupts
 const CacheFn DC_FLUSH = (CacheFn)0x801D76E8;            // DCFlushRange
@@ -38,7 +40,8 @@ const FbFn FB_COPY = (FbFn)0x80023ECC;                   // gfFrameBuffer's copy
 const CbFn SET_DRAW_DONE_CB = (CbFn)0x801F0CE8;          // GXSetDrawDoneCallback
 const VoidFn SET_DRAW_DONE = (VoidFn)0x801F0998;         // GXSetDrawDone
 const ResumeFn RESUME = (ResumeFn)0x801E1364;            // OSResumeThread
-const u32 DRAW_DONE_CB = 0x80023D90;                     // marks the last copied slot copied (2)
+const SetRetraceFn SET_RETRACE_CB = (SetRetraceFn)0x801E8034;  // the callback gfFrameBuffer's is set with
+const VoidFn DRAW_DONE_CB = (VoidFn)0x80023D90;          // marks the last copied slot copied (2)
 const u32 TICKS_PER_MS = 243000 / 4;                     // the bus clock / 4 / 1000
 
 struct Patch {
@@ -50,7 +53,16 @@ const Patch P_B[3] = {
     {0x80023BDC, 0x40820048, 0x48000048},  // sync: no slot bookkeeping
     {0x80023C24, 0x481CCD75, 0x60000000},  // sync: no GXSetDrawDone
 };
+const Patch P_S = {0x80017918, 0x4800C1CD, 0x60000000};  // paced: the drawn pass without sync
 const Patch P_NOCLEAR = {0x80023FD0, 0x38800001, 0x38800000};  // the copy without its EFB clear
+// A pass without a picture: the main loop takes the path of Brawl's own undrawn pass (gfApplication+0xED
+// bit 0x10, read here), without the wait for a frame buffer at its start (only the one for the GPU, as what it
+// draws from may be freed next: GXDrawDone) and the draw-sync token at its end.
+const Patch P_U[3] = {
+    {0x80017404, 0x881700ED, 0x38000010},
+    {0x80017420, 0x4800C6C5, 0x481D9611},
+    {0x800174F0, 0x4800C781, 0x60000000},
+};
 volatile u32* const SI_POLL = (volatile u32*)0xCC006430;       // Wii Serial Interface poll register (X/Y/EN/VBCPY)
 
 u32 want_ = 3;  // ppw_net.json's bits (default: A + B)
@@ -59,6 +71,16 @@ bool running_, aOff, bOff, cOff, everOn;
 bool waited;    // the session waited for the peer in this pass
 u32 lastRetrace, passes, copies, skips, skipRun, late, lateAt[3], stepDown, padPasses, padNotRun, refused;
 u32 siSavedXY, siTargetXY, siOrig, siNew, siReapply;
+// A match that rolls back (paced). One of the two buffers is on the TV, so a picture can be copied once the
+// one before it is shown. When SURPLUS pictures in a row were drawn 2 ms or more before that refresh, the next
+// one replaces the one that waits for it, or all of them would come a refresh late from then on.
+const u32 SURPLUS = 30;
+bool pacedWant, paced, undrawn;
+bool pending;          // the last picture is not copied yet
+volatile u32 drawnAt;  // ... and when the GPU was done with it (0: not yet)
+RetraceFn retraceWas;
+volatile u32 retraceAt;
+u32 surplus, replaced, undrawnPasses;
 
 u32 sda()
 {
@@ -163,6 +185,98 @@ bool setC(bool on)
     return true;
 }
 
+void onRetrace(u32 count)
+{
+    retraceAt = OSGetTick();
+    if (retraceWas)
+        retraceWas(count);
+}
+
+volatile u32& slotState(u8* fb, u32 slot) { return *(volatile u32*)(fb + 0xC + 8 * slot); }
+
+// The GPU is done (paced): with a copy, or with the drawing of a picture that has no buffer yet.
+void onFinish()
+{
+    u8* fb = frameBuffer();
+    if (slotState(fb, fb[6]) == 1) {
+        DRAW_DONE_CB();  // (takes itself out)
+        SET_DRAW_DONE_CB((void*)onFinish);
+    } else if (pending && !drawnAt) {
+        drawnAt = OSGetTick() | 1;
+    }
+}
+
+// The picture that ended last, into this slot, the EFB cleared after it (paced; interrupts off).
+void copyTo(u8* fb, u32 slot)
+{
+    fb[7] = (u8)slot;
+    FB_COPY(fb);
+    slotState(fb, slot) = 1;
+    fb[6] = (u8)slot;
+    fb[7] = (u8)((slot + 1) % fb[4]);
+    SET_DRAW_DONE();
+    if (llCopyHook)
+        llCopyHook(slot);
+    ++copies;
+    pending = false;
+}
+
+void tryCopy()
+{
+    if (!pending)
+        return;
+    u8* fb = frameBuffer();
+    const int level = IRQ_OFF();
+    if (slotState(fb, fb[7]) == 0) {
+        surplus = drawnAt && (int)(retraceAt - drawnAt) >= (int)(2 * TICKS_PER_MS) ? surplus + 1 : 0;
+        copyTo(fb, fb[7]);
+    } else if (surplus >= SURPLUS && drawnAt && slotState(fb, fb[6]) == 2) {
+        surplus = 0;
+        ++replaced;
+        copyTo(fb, fb[6]);
+    }
+    IRQ_RESTORE(level);
+}
+
+void setPaced()
+{
+    const u8* fb = frameBuffer();
+    if (pacedWant && (!fb || !(fb[0x74] & 0x08) || fb[4] < 2 || fb[7] >= fb[4] || !swap(P_S, true)))
+        return;
+    if (!pacedWant)
+        swap(P_S, false);
+    paced = pacedWant;
+    pending = false;
+    surplus = replaced = undrawnPasses = 0;
+    if (paced) {
+        retraceAt = OSGetTick();
+        retraceWas = SET_RETRACE_CB(onRetrace);
+        SET_DRAW_DONE_CB((void*)onFinish);
+    } else {
+        SET_RETRACE_CB(retraceWas);
+        const u8* f = frameBuffer();  // (its callback only for a copy still under way)
+        SET_DRAW_DONE_CB(f && slotState((u8*)f, f[6]) == 1 ? (void*)DRAW_DONE_CB : 0);
+    }
+}
+
+// Paced, at the loop top. The game's own way back only with a picture in the EFB, which its sync copies.
+void picture(bool drew)
+{
+    if (pacedWant != paced && drew)
+        setPaced();
+    if (!paced)
+        return;
+    if (drew) {
+        drawnAt = 0;
+        pending = true;
+    }
+    tryCopy();
+    if (pending && drew)
+        SET_DRAW_DONE();  // (sets drawnAt)
+    if (!pacedWant)
+        llFlush();
+}
+
 // B at the loop top: the frame that just ended goes to the free slot now, as sync would have done
 // at the next render.
 void earlyCopy()
@@ -222,8 +336,44 @@ unsigned char* llFrameBuffer() { return frameBuffer(); }
 unsigned llRetraces() { return retraces(); }
 void llNoteWait() { waited = true; }
 
+void llPaced(bool on) { pacedWant = on; }
+
+bool llDraw(bool draw)
+{
+    if (draw != undrawn)
+        return true;
+    for (u32 i = 0; i < 3; ++i)
+        if (*(volatile u32*)P_U[i].at != (draw ? P_U[i].patched : P_U[i].stock)) {
+            ++refused;
+            return false;
+        }
+    for (u32 i = 0; i < 3; ++i)
+        swap(P_U[i], !draw);
+    undrawn = !draw;
+    undrawnPasses += undrawn;
+    return true;
+}
+
+void llFlush()
+{
+    if (!paced || !pending)
+        return;
+    for (const u32 t0 = OSGetTick(); !drawnAt && OSGetTick() - t0 < 50 * TICKS_PER_MS;)
+        ;
+    tryCopy();
+    if (!pending)
+        return;
+    u8* fb = frameBuffer();
+    const int level = IRQ_OFF();
+    ++replaced;
+    copyTo(fb, slotState(fb, fb[7]) == 0 ? fb[7] : fb[6]);
+    IRQ_RESTORE(level);
+}
+
 void llLoopTop(bool running)
 {
+    const bool drew = !undrawn;
+    llDraw(true);
     if (running && !running_) {
         aOff = bOff = cOff = false;
         lastRetrace = passes = copies = skips = skipRun = late = stepDown = padPasses = padNotRun = 0;
@@ -231,7 +381,8 @@ void llLoopTop(bool running)
         everOn = false;
     }
     running_ = running;
-    const u32 want = running ? want_ & ~((aOff ? 1u : 0u) | (bOff ? 2u : 0u) | (cOff ? 4u : 0u)) : 0;
+    picture(drew);
+    const u32 want = running ? (pacedWant ? (want_ | 1u) & ~2u : want_) & ~((aOff ? 1u : 0u) | (bOff ? 2u : 0u) | (cOff ? 4u : 0u)) : 0;
     if (running)
         ++passes;
     if (want != mode_) {
@@ -275,8 +426,10 @@ void llLoopTop(bool running)
     waited = false;
 }
 
+u32 padAt;  // the last pad pass made here
 void llPadPass()
 {
+    padAt = OSGetTick();
     if (!(mode_ & 1))
         return;
     u8* t = padThread();
@@ -296,24 +449,21 @@ void llPadPass()
 
 void llWaitTick()
 {
-    static u32 last;
-    if (!(mode_ & 1))
-        return;
-    const u32 t = OSGetTick();
-    if (t - last >= 16 * TICKS_PER_MS) {
-        last = t;
+    tryCopy();
+    // (a paced match makes its own when a frame is due)
+    if (mode_ & 1 && OSGetTick() - padAt >= (paced ? 50 : 16) * TICKS_PER_MS)
         llPadPass();
-    }
 }
 
 bool llMatchLine(char* out)
 {
     if (!everOn && !want_)
         return false;
+    const u8* fb = frameBuffer();
     sprintf(out,
             "low latency: asked %u, end %u; copies %u, skip %u, late %u%s%u; pad %u, miss %u; "
-            "SI %08x->%08x (re %u); passes %u; ref %u",
+            "SI %08x->%08x (re %u); passes %u; ref %u; buffers %u; replaced %u, undrawn %u",
             want_, mode_, copies, skips, late, stepDown ? ", off@" : ", sd ", stepDown,
-            padPasses, padNotRun, siOrig, siNew, siReapply, passes, refused);
+            padPasses, padNotRun, siOrig, siNew, siReapply, passes, refused, fb ? fb[4] : 0, replaced, undrawnPasses);
     return true;
 }

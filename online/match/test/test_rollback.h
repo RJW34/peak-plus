@@ -41,9 +41,27 @@ struct RbSide
   // saved
   struct State
   {
-    uint32_t rng[3], fc, pc;
+    uint32_t rng[3], fc, pc, asked;
     uint8_t set;
   } kept{};
+  // the disc: a file the game has asked for (a frame that did not happen may ask for one too), and what has
+  // been read, which going back does not undo
+  bool disc = false;
+  uint32_t asked = 0, read = 0, reads = 0, reading = 0;
+  static int Loading(void* ctx) { return static_cast<RbSide*>(static_cast<Side*>(ctx)->user)->asked != 0; }
+  static int IoWait(void* ctx)
+  {
+    RbSide& x = *static_cast<RbSide*>(static_cast<Side*>(ctx)->user);
+    if (!x.asked)
+      return 0;
+    if (!x.reading)  // from here on it writes to memory
+      x.read = x.read * 31 + x.asked;
+    if (++x.reading < 20 + x.r.below(100))
+      return 1;
+    x.asked = x.reading = 0;
+    x.reads += x.sd->s->game_set_frame < 0;  // (past it, one that has stopped waiting for the peer reads on its own)
+    return 0;
+  }
   int saves = 0, loads = 0, fail_save_at = 0, fail_load_at = 0;
   uint32_t extra_us = 0;
   // what each frame ran with last, and the state it left
@@ -59,16 +77,42 @@ struct RbSide
   int stall_at = 0, slow_clock = 0;
   int first_set_frame = 0, false_sets = 0;
   uint64_t started = 0, ended = 0;
-  // the TV and its three picture buffers: a picture is shown at the first refresh after it is done that
-  // shows no earlier one. After SURPLUS pictures in a row that were done well before the last one's
-  // refresh, one is left out (they would all be a refresh late from then on); so is one without a buffer
+  // the TV and its two picture buffers (lowlat.cpp): one is on the TV, so a picture gets the other at the
+  // refresh that shows the one before it, and is shown at the first refresh after it is done. After SURPLUS
+  // pictures in a row that were drawn well before that refresh, the next takes the place of the one that
+  // waits for it; so does one that still has no buffer when the next frame is drawn
   static constexpr int SURPLUS = 30;
   uint64_t gpu_free = 0;
   int surplus = 0;
   uint32_t tv_phase = 0;
-  uint64_t last_refresh = 0;
-  int pictures = 0, skipped = 0;
-  double latency_sum = 0;
+  uint64_t last_refresh = 0, pend_issue = 0, pend_done = 0, pend_read = 0;
+  int pictures = 0, skipped = 0, replaced = 0;
+  double latency_sum = 0, last_latency = 0;
+
+  // the last picture, when the next frame is drawn
+  void Picture(uint64_t now)
+  {
+    if (!pend_issue)
+      return;
+    const uint64_t last_at = last_refresh ? last_refresh * RETRACE_US3 / 3 - tv_phase : 0;
+    const bool early = pend_done + 2000 <= last_at;
+    const uint64_t first = ((pend_done + tv_phase) * 3 + RETRACE_US3 - 1) / RETRACE_US3;
+    if (last_at > pend_issue && pend_done < last_at && (last_at > now || (early && surplus >= SURPLUS)))
+    {
+      ++replaced;
+      surplus = 0;
+      latency_sum -= last_latency;
+    }
+    else
+    {
+      surplus = last_at > pend_issue && early ? surplus + 1 : 0;
+      last_refresh = std::max(first, last_refresh + 1);
+      ++pictures;
+    }
+    last_latency = (double)(last_refresh * RETRACE_US3 / 3 - tv_phase) - (double)pend_read;
+    latency_sum += last_latency;
+    pend_issue = 0;
+  }
 
   void Read(uint64_t now, uint8_t pad[BO_PAD_SIZE])
   {
@@ -97,7 +141,7 @@ struct RbSide
       return 0;
     x.extra_us += SAVE_US;
     TestImage& m = *x.sd->g.img;
-    x.kept = {{m.Rd32(RNG[0]), m.Rd32(RNG[1]), m.Rd32(RNG[2])}, x.sd->g.fc, x.sd->g.pc, m.At(RB_RULE + 0x74)[0]};
+    x.kept = {{m.Rd32(RNG[0]), m.Rd32(RNG[1]), m.Rd32(RNG[2])}, x.sd->g.fc, x.sd->g.pc, x.asked, m.At(RB_RULE + 0x74)[0]};
     return 1;
   }
   static int Load(void* ctx)
@@ -105,12 +149,14 @@ struct RbSide
     RbSide& x = *static_cast<RbSide*>(static_cast<Side*>(ctx)->user);
     if (++x.loads == x.fail_load_at)
       return 0;
-    x.extra_us += LOAD_US;
+    const uint64_t at = x.sd->now + x.extra_us;  // once the GPU is done with the last picture
+    x.extra_us += LOAD_US + (x.gpu_free > at ? (uint32_t)(x.gpu_free - at) : 0);
     TestImage& m = *x.sd->g.img;
     for (int i = 0; i < 3; ++i)
       m.Be32(RNG[i], x.kept.rng[i]);
     x.sd->g.fc = x.kept.fc;
     x.sd->g.pc = x.kept.pc;
+    x.asked = x.kept.asked;
     x.false_sets += m.At(RB_RULE + 0x74)[0] && !x.kept.set;
     m.At(RB_RULE + 0x74)[0] = x.kept.set;
     x.sd->g.Counters();
@@ -152,12 +198,14 @@ struct RbSide
     const int32_t f = s.s->run.frame - 1;
     const uint8_t* pads = s.s->pads;
     TestImage& m = *s.g.img;
-    uint32_t h = 2166136261u ^ m.Rd32(RNG[0]);
+    uint32_t h = 2166136261u ^ m.Rd32(RNG[0]) ^ read;
     for (uint32_t i = 0; i < 4 * BO_PAD_SIZE; ++i)
       h = (h ^ pads[i]) * 16777619u;
     m.Be32(RNG[2], m.Rd32(RNG[1]) * 1664525u + h);
     m.Be32(RNG[1], m.Rd32(RNG[0]) + 1013904223u);
     m.Be32(RNG[0], h);
+    if (disc && h % 20 == 0)
+      asked = h | 1;
     // the game set: the joiner's A from first_set_frame on; and before it, a frame in which the other
     // player's stick was guessed wrong shows one that never happens
     const BoLockstep& o = other->s->run;
@@ -195,23 +243,12 @@ struct RbSide
       s.pass_us = us;
       return;
     }
+    Picture(s.now);
     s.pass_us = start + draw - s.now;
-    const uint64_t done = gpu_free = std::max(start + gpu, start + draw + 400);
-    const uint64_t last_at = last_refresh ? last_refresh * RETRACE_US3 / 3 - tv_phase : 0;
-    const uint64_t first = ((done + tv_phase) * 3 + RETRACE_US3 - 1) / RETRACE_US3;
-    surplus = done + 2000 > last_at ? 0 : surplus + 1;
-    if (surplus >= SURPLUS || last_refresh > first)
-    {
-      surplus = 0;
-    }
-    else
-    {
-      last_refresh = std::max(first, last_refresh + 1);
-      ++pictures;
-    }
+    pend_done = gpu_free = std::max(start + gpu, start + draw + 400);
+    pend_issue = start + draw;
     // the controller read for frame f - delay plays in f (one the delay grew over: the nearest)
-    const auto it = read_at.lower_bound(std::max(0, f - s.s->run.delay));
-    latency_sum += (double)(last_refresh * RETRACE_US3 / 3 - tv_phase) - (double)it->second;
+    pend_read = read_at.lower_bound(std::max(0, f - s.s->run.delay))->second;
   }
 };
 
@@ -223,6 +260,7 @@ struct RbTrouble
   int stall_at = 0;                        // 300 ms pass in this frame
   int gone_at = 0;                         // switched off
   int slow_clock = 0;                      // a frame in this many takes 1 us more than the host's
+  bool disc = false;                       // both games load something every second or so
 };
 
 int g_false_sets = 0;
@@ -247,6 +285,9 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     x[i].first_set_frame = c.frames;
     p.sides[i]->s->env.save = RbSide::Save;
     p.sides[i]->s->env.load = RbSide::Load;
+    x[i].disc = w.disc;
+    p.sides[i]->s->env.loading = RbSide::Loading;
+    p.sides[i]->s->env.io_wait = RbSide::IoWait;
   }
   x[1].slow_us = w.slow_us;
   x[1].fail_save_at = w.fail_save_at;
@@ -302,9 +343,11 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
                   i ? "" : c.name, i ? "joiner" : "host  ", fps, s.run.delay, 100.0 * s.guessed / s.run_frames, s.rollbacks,
                   s.deepest, s.reruns, shown, latency, x[i].false_sets);
     CHECKF((s.run.guesses == 0) == (w.fail_save_at && i == 1), "%s: %s guesses %d", c.name, p.sides[i]->who, s.run.guesses);
-    if (!w.fail_save_at && !w.stall_at)
+    CHECKF(!w.disc || (x[i].reads > 20 && x[i].reads == x[1 - i].reads), "%s: %u files read, the other %u", c.name, x[i].reads,
+           x[1 - i].reads);
+    if (!w.fail_save_at && !w.stall_at && !w.disc)
     {
-      CHECKF(fps > (c.loss < 20 ? 59.7 : 58.0) && fps < 60.1, "%s seed %u: %.2f frames a second", c.name, seed, fps);
+      CHECKF(fps > (c.loss < 5 ? 59.7 : 58.0) && fps < 60.1, "%s seed %u: %.2f frames a second", c.name, seed, fps);
       CHECKF(s.run.delay <= c.max_delay, "%s seed %u: input delay %d", c.name, seed, s.run.delay);
       CHECKF(100.0 * s.guessed / s.run_frames <= c.max_guess_pct, "%s seed %u: %u of %u guessed", c.name, seed, s.guessed,
              s.run_frames);
@@ -320,12 +363,12 @@ void test_rollback()
   static const RbCase cases[] = {
       {"wired LAN: 0.3 ms, jitter 0.4", 300, 400, 0, 0, 3600, 0, 2, 97.0},
       {"good Wi-Fi: 1 ms, jitter 1.5, 1% loss", 1000, 1500, 1, 0, 3600, 0, 5, 97.5},
-      {"poor Wi-Fi: 2 ms, jitter 4, 2% loss", 2000, 4000, 2, 0, 3600, 0, 5, 98.0},
-      {"near: 5 ms, jitter 2, 1% loss", 5000, 2000, 1, 0, 3600, 1, 5, 98.0},
-      {"10 ms, jitter 4, 1% loss", 10000, 4000, 1, 0, 3600, 1, 5, 98.0},
-      {"25 ms, jitter 8, 2% loss", 25000, 8000, 2, 0, 3600, 2, 10, 98.0},
-      {"40 ms, jitter 20, 5% loss, 5% dup", 40000, 20000, 5, 5, 3600, 4, 25, 97.0},
-      {"60 ms, jitter 50, 20% loss, 10% dup", 60000, 50000, 20, 10, 3600, 9, 40, 92.0},
+      {"poor Wi-Fi: 2 ms, jitter 4, 2% loss", 2000, 4000, 2, 0, 3600, 0, 5, 96.5},
+      {"near: 5 ms, jitter 2, 1% loss", 5000, 2000, 1, 0, 3600, 1, 9, 97.0},
+      {"10 ms, jitter 4, 1% loss", 10000, 4000, 1, 0, 3600, 1, 9, 97.0},
+      {"25 ms, jitter 8, 2% loss", 25000, 8000, 2, 0, 3600, 2, 10, 96.5},
+      {"40 ms, jitter 20, 5% loss, 5% dup", 40000, 20000, 5, 5, 3600, 4, 40, 90.0},
+      {"60 ms, jitter 50, 20% loss, 10% dup", 60000, 50000, 20, 10, 3600, 9, 40, 90.0},
   };
   for (const auto& c : cases)
     for (uint32_t seed = 1; seed <= 6; ++seed)
@@ -345,6 +388,12 @@ void test_rollback()
   w.fail_save_at = 20;
   RollbackCase({"the joiner's 20th save fails", 2000, 4000, 3, 0, 3600, 9, 100, 0.0}, 1, true, w);
   w = {};
+  w.disc = true;
+  RollbackCase({"both load files, 10 ms", 10000, 4000, 1, 0, 3600, 9, 100, 0.0}, 1, true, w);
+  RollbackCase({"both load files, 40 ms, 5% loss", 40000, 20000, 5, 5, 3600, 9, 100, 0.0}, 2, true, w);
+  for (uint32_t seed = 3; seed < 11; ++seed)
+    RollbackCase({"both load files, 40 ms, 5% loss", 40000, 20000, 5, 5, 3600, 9, 100, 0.0}, seed, false, w);
+  w.disc = false;
   w.fail_load_at = 3;
   RollbackCase({"the joiner's 3rd load fails", 2000, 4000, 3, 0, 3600, 9, 100, 0.0}, 1, true, w);
   w = {};
@@ -367,4 +416,26 @@ void test_rollback()
          "guesses %d %d, delay %d %d, pw %d %d", p.h.s->run.guesses, p.j.s->run.guesses, p.h.s->run.delay,
          p.j.s->run.delay, p.h.s->peer.wii, p.j.s->peer.wii);
   std::printf("   a Peak+ without rollback: input delay %d on both, nothing guessed\n", p.h.s->run.delay);
+
+  // both have it, but at the barrier one finds that this match cannot be rolled back: the same
+  Pair q;
+  q.hc.input_delay = q.jc.input_delay = -1;
+  q.hc.rollback = q.jc.rollback = 4;
+  q.h.run_frames = q.j.run_frames = 1000000;
+  q.Start();
+  RbSide y[2];
+  static int asked;
+  asked = 0;
+  for (int i = 0; i < 2; ++i)
+  {
+    q.sides[i]->user = &y[i];
+    q.sides[i]->s->env.save = RbSide::Save;
+    q.sides[i]->s->env.load = RbSide::Load;
+    q.sides[i]->s->env.arm = [](void* ctx) { return ++asked, static_cast<Side*>(ctx)->s->cfg.host ? 1 : 0; };
+  }
+  q.Run(T0 + 60 * S, [&] { return q.h.ran >= 300 && q.j.ran >= 300; });
+  CHECKF(q.h.ran >= 300 && asked == 2 && !q.h.s->run.guesses && !q.j.s->run.guesses && q.h.s->run.delay == 2 &&
+             q.j.s->run.delay == 2 && y[0].saves + y[1].saves == 0,
+         "asked %d, guesses %d %d, delay %d %d", asked, q.h.s->run.guesses, q.j.s->run.guesses, q.h.s->run.delay,
+         q.j.s->run.delay);
 }

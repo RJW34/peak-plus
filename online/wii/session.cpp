@@ -56,6 +56,8 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "session.h"
 #include "lobby.h"
 #include "lowlat.h"
+#include "rollback_sound.h"
+#include "snapshot.h"
 
 // The session log, journal and test latency: debug builds, but not the rollback test build (PPS3_RBT),
 // whose matches are offline.
@@ -74,6 +76,10 @@ const AllocFn HEAP_ALLOC = (AllocFn)0x800249E4;        // gfHeapManager::alloc(H
 const MaxFreeFn HEAP_MAX_FREE = (MaxFreeFn)0x80024A34;  // gfHeapManager::getMaxFreeSize (PPOnline special_box.cpp)
 const int HEAP_NETWORK = 6;
 const u32 TICKS_PER_MS = 60750;  // 243 MHz bus / 4
+typedef void (*VoidFn)();
+typedef void (*MotorFn)(int port, u32 command);
+const MotorFn PAD_MOTOR = (MotorFn)0x802162A4;   // PADControlMotor: 0 off, 1 on
+const VoidFn GX_DRAW_DONE = (VoidFn)0x801F0A30;  // GXDrawDone: waits until the GPU has drawn everything
 
 #ifdef PPS3_SESSION_DEBUG
 const u32 LOG_SIZE = 64 * 1024;
@@ -120,6 +126,12 @@ u64 lastPollAt;
 u32 maxGap[8];  // per phase, us
 u32 syncSends, received;
 u32 longHolds;  // the running match's waits of two frames or more (logged up to 40 a match)
+u64 padFor;     // rollback: the frame (when it is due) our controller was read for
+u32 loadWaits;  // retraces spent waiting for loads
+int guessFrom;  // tests in Dolphin: no guesses before this frame
+u32 undrawn;    // ... new frames that ran without a picture, because they would have ended too late
+u64 drawnFrom;  // ... when the drawn pass that runs now went on after our loop top (0: it draws nothing)
+u32 drawnUs;    // ... how long such a pass takes, about
 
 // the lobby glue
 u32 localPad;      // our controller: the config's "pad", then the one the CSS player held
@@ -278,14 +290,16 @@ void sendNow(uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n);
 
 bool hold(bool out, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 {
-    if (!held || !conf->testLatencyMs)
+    if (!held)
         return false;
+    if (out && ppw_random() % 100 < conf->testLossPct)
+        return true;
     if (heldCount == HELD_MAX || n > sizeof(held[0].d)) {
         ++heldFull;
         return false;
     }
     Held& h = held[(heldHead + heldCount++) % HELD_MAX];
-    h.due = nowUs() + conf->testLatencyMs * 1000u;
+    h.due = nowUs() + conf->testLatencyMs * 1000u + ppw_random() % (conf->testJitterMs * 1000u + 1);
     h.ip = ip;
     h.port = port;
     h.n = (u16)n;
@@ -330,7 +344,42 @@ void sendFn(void*, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
     sendNow(ip, port, d, n);
 }
 
-int ioWaitFn(void*) { return host && host->ioStep ? host->ioStep() : 0; }
+// The game's file manager (0x8059FFF4) has a request in one of its two queues.
+int loadingFn(void*)
+{
+    const u32 files = *(volatile u32*)0x8059FFF4;
+    for (u32 off = 8; files && off <= 0xC; off += 4) {
+        const u32 queue = *(volatile u32*)(files + off), entries = queue ? *(volatile u32*)(queue + 0x18) : 0;
+        if (entries && *(volatile unsigned short*)(entries + 2))
+            return 1;
+    }
+    return 0;
+}
+
+// After the disc has written to memory (which marks no page as written) the copies start anew.
+bool discReads;
+void discDone()
+{
+    if (!discReads)
+        return;
+    discReads = false;
+    snapAnew();
+}
+
+int ioWaitFn(void*)
+{
+    static bool busy;
+    static u32 at;  // one step a retrace
+    if (!host || !host->ioStep || (busy && llRetraces() == at))
+        return busy;
+    at = llRetraces();
+    discReads = discReads || loadingFn(0);
+    busy = host->ioStep() != 0;
+    loadWaits += busy;
+    if (!busy)
+        discDone();
+    return busy;
+}
 
 void logFn(void*, const char* line) { logLine(line); }
 
@@ -483,9 +532,103 @@ void giveLocalInput()
     if (host->localPad(conf->testInput ? -1 : (int)S->cfg.local_pad, S->local_slot, pad)) {
 #ifdef PPS3_DEBUG
         probeTake();
+        // pause, then L+R+A+START (counted in the session's frames: the game's own stop in the pause)
+        if (conf->testQuitFrame && S->phase == BO_PH_RUNNING && (u32)S->run.head >= conf->testQuitFrame) {
+            const u32 at = ((u32)S->run.head - conf->testQuitFrame) % 240;
+            memset(pad, 0, sizeof(pad));
+            const u32 b = at < 9 ? 0x1000 : at >= 90 && at < 126 ? 0x1160 : 0;
+            pad[2] = pad[6] = pad[10] = (u8)(b >> 8);
+            pad[3] = pad[7] = pad[11] = (u8)b;
+        }
 #endif
         bo_session_set_local_input(S, pad);
     }
+}
+
+// ---- rollback: the session's save and load are the snapshot engine's, which runs from the match's barrier
+// until the session's part of the match is over.
+
+bool rolls() { return S->phase == BO_PH_RUNNING && S->run.guesses; }
+
+int armFn(void*)
+{
+    char why[120], line[200];
+    const bool ok = snapStart(why);
+    guessFrom = 30;
+    const bool snd = ok && sndStart(snapStubs());
+    sprintf(line, "rollback: %s%s", !ok ? "not in this match: " : snd ? "ready" : "ready, but the sound code is not Brawl's",
+            ok ? "" : why);
+    crumb(line);
+    return ok;
+}
+
+int saveFn(void*, int32_t frame) { return snapCapture((u32)frame); }
+
+int loadFn(void*)
+{
+    GX_DRAW_DONE();  // what the last picture is drawn from changes now
+    const int r = snapRestore();
+    if (r < 0) {
+        const SnapStats& s = snapStats();
+        char line[160];
+        sprintf(line, "rollback: cannot go back: %s (copies %u of %u, lost %u, late %u, started anew %u)",
+                r == -1 ? "no room for a page's copy" : r == -2 ? "a page written with no copy from before it (a Dolphin)"
+                                                                : "no save since the copies started anew",
+                s.copies, s.slots, s.lost, s.late, s.anew);
+        crumb(line);
+    }
+    return r >= 0;
+}
+
+void rollbackEnd()
+{
+    if (!snapOn() || (S && (S->phase == BO_PH_BARRIER ||
+                            ((S->phase == BO_PH_COUNTDOWN || S->phase == BO_PH_START_BARRIER || S->phase == BO_PH_RUNNING) &&
+                             S->run.guesses))))
+        return;
+    sndStop();
+    snapStop();
+    const SnapStats& s = snapStats();
+    const SnapOp &c = s.op[0][0], &r = s.op[1][0];
+    char line[480];
+    sprintf(line, "rollback: engine off; copies %u of %u, first writes %u (longest %u us), lost %u, late %u; saves %u: %u us, "
+                  "longest %u, pages %u; loads %u: %u us, longest %u, pages %u; interrupts held up to %u us; new frames not drawn (late) %u, retraces waited for loads %u, started anew %u",
+            s.copies, s.slots, s.faults, s.faultMax * 4 / 243, s.lost, s.late, c.n, c.n ? c.ticks / c.n * 4 / 243 : 0,
+            c.ticksMax * 4 / 243, c.n ? c.pages / c.n : 0, r.n, r.n ? r.ticks / r.n * 4 / 243 : 0, r.ticksMax * 4 / 243,
+            r.n ? r.pages / r.n : 0, s.irqMax * 4 / 243, undrawn, loadWaits, s.anew);
+    crumb(line);
+    sprintf(line, "rollback: sounds started %u, kept through a re-run %u, over by then %u, faded out %u, stops left out %u, "
+                  "not noted %u",
+            sndCounts.starts, sndCounts.kept, sndCounts.ended, sndCounts.faded, sndCounts.stopsLeft, sndCounts.lost);
+    crumb(line);
+    undrawn = loadWaits = 0;
+}
+
+// A rumble that only a wrong guess started goes on: the frames that ran again never knew of it. Once they
+// have run, the controllers do what the game's pad system thinks they do (after Brawl Online's SyncLocalMotor).
+void motorsAfterRerun()
+{
+    static bool ranAgain;
+    if (S->rerun) {
+        ranAgain = true;
+    } else if (ranAgain) {
+        ranAgain = false;
+        const u32 pads = *(volatile u32*)0x805A0040;  // gfPadSystem
+        for (u32 p = 0; p < 4 && pads; ++p)
+            PAD_MOTOR(p, *(volatile unsigned short*)(pads + 0xB58 + 2 * p) ? 1 : 0);
+    }
+}
+
+// A match that rolls back reads our controller when its next frame is due, not before.
+void localInputNow()
+{
+    if (S->phase == BO_PH_RUNNING && S->run.guesses) {
+        if (nowUs() < S->due || padFor == S->due)
+            return;
+        padFor = S->due;
+    }
+    llPadPass();
+    giveLocalInput();
 }
 
 // The game held at the loop top (or in the stage constructor) until the session says BO_RUN. In the
@@ -509,10 +652,13 @@ void waitLoop(bool stage)
     for (;;) {
         llWaitTick();
         const u32 tk = OSGetTick();
-        // running: the peer's input is what we wait for, so poll every 0.5 ms
+        // running: the peer's input is what we wait for (or our next frame's time), so poll every 0.5 ms
+        const bool early = running && rolls() && nowUs() < S->due;
         do
             drain(nowUs());
-        while (OSGetTick() - tk < (running ? TICKS_PER_MS / 2 : 2 * TICKS_PER_MS));
+        while (OSGetTick() - tk < (running ? TICKS_PER_MS / 2 : 2 * TICKS_PER_MS) && !(early && nowUs() >= S->due));
+        if (running && rolls())
+            localInputNow();
         const u64 now = nowUs();
         gapNote(now);
         const int r = stage ? bo_session_stage_create(S, now) : bo_session_loop_top(S, now);
@@ -568,6 +714,10 @@ bool lockIn(u16 stage, u16 asl)
         logLine(line);
         return false;
     }
+#ifdef PPS3_DEBUG
+    if (conf->testFighter)
+        l.kind = (u8)conf->testFighter;
+#endif
     l.asl = asl;
     localPad = pad & 7;  // the session reads our player's input from the controller they played the CSS with
     S->cfg.local_pad = (uint8_t)localPad;
@@ -650,7 +800,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
         return false;
     }
 #ifdef PPS3_SESSION_DEBUG
-    const u32 heldBytes = c->testLatencyMs ? HELD_MAX * sizeof(Held) : 0;
+    const u32 heldBytes = c->testLatencyMs || c->testJitterMs || c->testLossPct ? HELD_MAX * sizeof(Held) : 0;
 #else
     const u32 heldBytes = 0;
 #endif
@@ -712,8 +862,9 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
             delayText, c->testInput ? ", our player plays generated test input" : "");
     logLine(line);
 #ifdef PPS3_SESSION_DEBUG
-    if (c->testLatencyMs) {
-        sprintf(line, "test latency: every datagram held %u ms each way", c->testLatencyMs);
+    if (heldBytes) {
+        sprintf(line, "test latency: every datagram held %u ms each way, up to %u ms longer, %u%% of ours lost", c->testLatencyMs,
+                c->testJitterMs, c->testLossPct);
         logLine(line);
     }
 #endif
@@ -753,6 +904,8 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     cfg.ranked = c->ranked ? 1 : 0;
     cfg.room_slot = (uint8_t)c->roomSlot;
     cfg.initial_pickers = (uint8_t)c->roomPickers;
+    cfg.rollback = (uint8_t)c->rollback;
+    cfg.patience_us = 8000;  // a drawn pass leaves about this much of a frame
     BoSessionEnv env;
     memset(&env, 0, sizeof(env));
     env.send = sendFn;
@@ -767,6 +920,10 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     env.scratch_words = SCRATCH_WORDS;
     env.decide = c->ranked ? ppo_serve_decide : 0;  // GameSetup (ppo_serve.c, ranked_setup.c)
     env.mirror = mirror_on() ? mirrorFn : 0;
+    env.save = saveFn;
+    env.load = loadFn;
+    env.arm = armFn;
+    env.loading = loadingFn;
     if (bo_session_init(S, &cfg, &env, nowUs()) != 0) {
         sprintf(why, "bo_session_init refused the config");
         S = 0;
@@ -794,18 +951,60 @@ void sessionLoopTop()
     if (!S)
         return;
     u64 now = nowUs();
+    if (drawnFrom) {  // (20 ms at most: a frame that starts on time always draws)
+        const u32 us = (u32)(now - drawnFrom);
+        drawnUs = (drawnUs * 7 + (us < 20000 ? us : 20000)) / 8;
+    }
+    if (rolls())
+        motorsAfterRerun();
     gapNote(now);
     drain(now);
     now = nowUs();
     if (conf->lobby)
         lobbyStep();
-    llPadPass();
-    giveLocalInput();
+    localInputNow();
     const int r = bo_session_loop_top(S, now);
     flushJournal("loop top");
     noteState();
     if (r == BO_WAIT)
         waitLoop(false);
+    // s->due is the next frame's time by now. A frame that would end long after it gives its picture up: our
+    // input for the next one would reach the peer late.
+    drawnFrom = 0;
+    if (rolls())
+        sndFrame(S->run.frame - 1, S->rerun);
+    if (rolls() && (S->rerun || (long long)(nowUs() + drawnUs - S->due) > 8000)) {
+        llDraw(false);
+        undrawn += !S->rerun;
+    } else {
+        llFlush();
+        if (rolls())
+            drawnFrom = nowUs();
+    }
+    // the countdown's copies are never used: they make room for the pages a match writes, before it starts
+    if (S->phase == BO_PH_COUNTDOWN && snapOn()) {
+        if (loadingFn(0))
+            discReads = true;
+        else
+            discDone();
+        if (gameFrame() % 4 == 0)
+            snapCapture(0);
+    }
+#ifdef PPS3_DEBUG
+    // In Dolphin a page first written after a save has no copy, and a match's first frames write many, as do
+    // those after the copies started anew: no guesses until they have theirs.
+    if (rolls() && snapStats().mode != SNAP_FAULTS) {
+        static u32 anew;
+        if (anew != snapStats().anew) {
+            anew = snapStats().anew;
+            guessFrom = S->run.head + 30;
+        }
+        S->cfg.patience_us = S->run.head < guessFrom ? 500000 : 8000;
+        if (S->run.head < guessFrom && S->run.sure >= S->run.frame)
+            snapCapture(0);
+    }
+#endif
+    rollbackEnd();
     maybeWriteLog();
 }
 
@@ -851,6 +1050,7 @@ void sessionMatchEnded()
     sprintf(line, "the match scene ended at game frame %u (session phase %s)", gameFrame(), phaseName(S->phase));
     logLine(line);
     bo_session_end_match(S, "the match scene ended");
+    rollbackEnd();
     flushJournal("match end");
     noteState();
     statsLine("after the match");
@@ -865,7 +1065,7 @@ void sessionMatchEnded()
     if (llMatchLine(line))
         crumb(line);
 #ifdef PPS3_SESSION_DEBUG
-    if (conf->testLatencyMs) {
+    if (held) {
         sprintf(line, "test latency: %u datagrams went at once (queue full or over 320 bytes)", heldFull);
         logLine(line);
         heldFull = 0;
@@ -894,6 +1094,7 @@ void sessionStop()
     lastLogWrite = 0;
     maybeWriteLog();
     S = 0;
+    rollbackEnd();
 }
 
 int sessionPhase() { return S ? S->phase : PPW_PH_NONE; }

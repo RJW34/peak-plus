@@ -233,7 +233,7 @@ static void send_state(BoSession *s, uint64_t now, int tick)
 	st.match_setup = &s->setup; /* (the host's, once decided) */
 	st.winner = s->last_winner;
 	st.no_sp = !s->cfg.advertise_sp;
-	st.wii = s->cfg.rollback && s->env.save && s->env.load ? 2 : 1;
+	st.wii = s->armed ? 2 : 1;
 	if (s->at_s) {
 		st.hold = s->hold;
 		st.cdl = 0; /* deviation: no live countdown input (S3 scope) */
@@ -299,7 +299,8 @@ static void send_state(BoSession *s, uint64_t now, int tick)
 	s->state_sent_once = 1;
 }
 
-#define BO_PACE_SIZE 12
+#define BO_PACE_SIZE 13
+#define PACE_LOOSE 4 /* windows in a row before a frame less of delay; after a raise 64, then 255 */
 static void on_pace(BoSession *s, const uint8_t *d);
 
 /* GekkoNet's messages of this poll (GekkoSend, GekkoBatch): one 'B' datagram to a peer that takes
@@ -1264,6 +1265,7 @@ static void end_running(BoSession *s, const char *reason)
 	p->cd_ahead = 0;
 	s->phase = seen && !s->peer_left ? BO_PH_CONNECTED : BO_PH_ENDED;
 	s->at_s = s->applied = s->at_start = s->go = 0;
+	s->armed = 0;
 	s->holds_valid = 0;
 	s->holds_until = 0;
 	s->did_frame0 = 0;
@@ -1537,6 +1539,7 @@ static int barrier_entry(BoSession *s, uint64_t now)
 	s->barrier_host_left = (uint8_t)host;
 	s->barrier_since = now;
 	s->phase = BO_PH_BARRIER;
+	s->armed = s->cfg.rollback && s->env.save && s->env.load && (!s->env.arm || s->env.arm(s->env.ctx));
 	send_state(s, now, 0);
 	ls(&l, "bo_session: at the barrier (P");
 	lu(&l, s->local_slot + 1u);
@@ -1642,7 +1645,7 @@ static int barrier(BoSession *s, uint64_t now)
 			Line l = {{0}, 0};
 			/* a Peak+ Wii on the other side waits for inputs as we do: neither rolls back, so the
 			 * whole ping is input delay on both, the same on both (no lead: it could not run ahead) */
-			const int both = s->peer.wii >= 2 && s->cfg.rollback && s->env.save && s->env.load;
+			const int both = s->peer.wii >= 2 && s->armed;
 			if (delay < 0 && both)
 				delay = bo_rollback_delay(clamp_rtt(p));
 			else if (delay < 0 && (s->cfg.no_lead || s->peer.wii))
@@ -1739,7 +1742,8 @@ static int countdown(BoSession *s, uint64_t now)
 		s->pace.window = s->peer_pace.window = s->pace_done = -1;
 		s->hold_frame = s->delay_frame = -1;
 		s->hold_left = s->held_us = 0;
-		s->short_windows = 0;
+		s->short_windows = s->loose_windows = 0;
+		s->loose_need = PACE_LOOSE;
 		s->guessed = s->rollbacks = s->reruns = s->deepest = s->redo_differ = 0;
 		s->game_set_frame = s->sd_tie_frame = s->sd_clear_frame = -1;
 		s->sd_stage = s->game_set_quit = s->desync_told = 0;
@@ -2059,18 +2063,23 @@ static void match_quality(BoSession *s, int32_t frame, uint64_t now)
  * frames each tells the other how late the inputs came ('W', the match, the window, the lateness, the
  * missed ones, the input delay), and the one ahead holds its next frames back by that. Then both wait the
  * one-way trip for the other's input in every frame, which is what a LAN leaves room for. Where it does
- * not fit into patience_us, both raise their input delay by a frame. */
+ * not fit into patience_us, the host raises the input delay by what is missing, and where it would fit
+ * with a frame less, lowers it (the round trip known at the barrier counts the loops' own waits); the joiner
+ * takes over the host's. In the first windows both take the larger one. A delay from the settings stays. */
 
 #define PACE_DEAD_US 800        /* closer than this is together, or than the window's own scatter tells */
 #define PACE_STEP_US 1000u      /* held back a frame, unless it takes more to be done in a window */
 #define PACE_TOGETHER_US 3000   /* only then the missed inputs are the network's */
 #define PACE_MISSED 10          /* of both windows' 32 frames */
+#define PACE_FIRST 4            /* windows */
 
 static void pace_act(BoSession *s)
 {
 	const BoPace *p = &s->pace, *q = &s->peer_pace;
-	const int32_t first = p->window * BO_PACE_WINDOW, ahead = (p->late_us - q->late_us) / 2;
-	int raise = 0;
+	const int32_t first = p->window * BO_PACE_WINDOW;
+	/* (the inputs that come to us are the peer's, and so is their delay) */
+	const int32_t ahead = (p->late_us - q->late_us + ((int32_t)q->delay - (int32_t)p->delay) * (int32_t)FRAME_US) / 2;
+	int want = s->run.delay;
 	if (p->window < 0 || p->window != q->window || p->window == s->pace_done)
 		return;
 	s->pace_done = p->window;
@@ -2078,20 +2087,30 @@ static void pace_act(BoSession *s)
 		s->hold_left = (uint32_t)ahead;
 		s->hold_step = (uint32_t)ahead / BO_PACE_WINDOW > PACE_STEP_US ? (uint32_t)ahead / BO_PACE_WINDOW : PACE_STEP_US;
 	}
-	if (first <= s->delay_frame)
+	if (first <= s->delay_frame || s->cfg.input_delay >= 0)
 		return;
-	if (q->delay > s->run.delay) {
-		raise = 1;
-	} else if (ahead < PACE_TOGETHER_US && ahead > -PACE_TOGETHER_US && p->missed + q->missed >= PACE_MISSED) {
-		raise = ++s->short_windows >= 2 && q->delay == s->run.delay;
-	} else {
-		s->short_windows = 0;
+	if (q->delay > want ? !is_host(s) || p->window < PACE_FIRST : !is_host(s) && p->window >= PACE_FIRST) {
+		want = q->delay;
+	} else if (is_host(s) && q->delay == want && ahead < PACE_TOGETHER_US && ahead > -PACE_TOGETHER_US) {
+		s->short_windows = p->missed + q->missed >= PACE_MISSED ? s->short_windows + 1 : 0;
+		s->loose_windows = p->tight + q->tight <= 1 ? s->loose_windows + 1 : 0;
+		if (s->short_windows >= 2) {
+			/* as many frames as the middle input was too late by, one at least */
+			const int32_t over = (p->late_us + q->late_us) / 2 - (int32_t)s->cfg.patience_us;
+			want += over > 0 ? 1 + over / (int32_t)FRAME_US : 1;
+			if (want > BO_LS_MAX_DELAY)
+				want = BO_LS_MAX_DELAY;
+			s->loose_need = s->loose_need == PACE_LOOSE ? PACE_LOOSE * 16 : 255;
+		} else if (s->loose_windows >= s->loose_need) {
+			--want;
+		}
 	}
-	if (raise && s->run.delay < BO_LS_MAX_DELAY) {
+	if (want != s->run.delay && want >= 0 && want <= BO_LS_MAX_DELAY) {
 		Line l = {{0}, 0};
-		++s->run.delay;
-		s->short_windows = 0;
-		s->delay_frame = s->run.head + s->run.delay;
+		/* (raised: this input for the frame added as well; lowered: one input less) */
+		s->run.delay = want;
+		s->short_windows = s->loose_windows = 0;
+		s->delay_frame = s->run.head + want;
 		ls(&l, "bo_session: input delay now ");
 		lu(&l, (uint32_t)s->run.delay);
 		ls(&l, " at frame ");
@@ -2111,14 +2130,15 @@ static void pace_window(BoSession *s)
 	const int32_t w = s->pace.window + 1;
 	int32_t v[BO_PACE_WINDOW];
 	uint8_t *d = s->dgram;
-	int i, j, missed = 0;
+	int i, j, missed = 0, tight = 0;
 	if (s->run.sure < (w + 1) * BO_PACE_WINDOW)
 		return;
 	for (i = 0; i < BO_PACE_WINDOW; ++i) {
 		int32_t x = s->late_us[(w * BO_PACE_WINDOW + i) % BO_PACE_RING];
-		if (x < -(int32_t)FRAME_US) /* the match's start, or our own stall: not the peer's pace */
-			x = -(int32_t)FRAME_US;
+		if (x < -2 * (int32_t)FRAME_US) /* the match's start, or our own stall: not the peer's pace */
+			x = -2 * (int32_t)FRAME_US;
 		missed += x > (int32_t)s->cfg.patience_us;
+		tight += x > (int32_t)s->cfg.patience_us - (int32_t)FRAME_US;
 		for (j = i; j > 0 && v[j - 1] > x; --j)
 			v[j] = v[j - 1];
 		v[j] = x;
@@ -2127,6 +2147,7 @@ static void pace_window(BoSession *s)
 	s->pace.late_us = v[BO_PACE_WINDOW / 2];
 	s->pace_scatter = (v[BO_PACE_WINDOW * 3 / 4] - v[BO_PACE_WINDOW / 4]) / 4;
 	s->pace.missed = (uint8_t)missed;
+	s->pace.tight = (uint8_t)tight;
 	s->pace.delay = (uint8_t)s->run.delay;
 	d[0] = BO_DG_PACE;
 	d[1] = (uint8_t)s->match_index;
@@ -2136,6 +2157,7 @@ static void pace_window(BoSession *s)
 	}
 	d[10] = s->pace.missed;
 	d[11] = s->pace.delay;
+	d[12] = s->pace.tight;
 	s->env.send(s->env.ctx, s->peer.ip, s->peer.port, d, BO_PACE_SIZE);
 	pace_act(s);
 }
@@ -2156,6 +2178,7 @@ static void on_pace(BoSession *s, const uint8_t *d)
 	s->peer_pace.late_us = (int32_t)late;
 	s->peer_pace.missed = d[10];
 	s->peer_pace.delay = d[11];
+	s->peer_pace.tight = d[12];
 	pace_act(s);
 }
 
@@ -2250,6 +2273,18 @@ static int running(BoSession *s, uint64_t now)
 		}
 		frame = r->frame;
 		s->pass_reran = 1;
+	}
+	if (r->guesses && !s->loose && s->env.io_wait) {
+		/* What the last frame asked the disc for is there before the next one, as in the countdown; and it
+		 * is only read once every frame so far has run with the real inputs. Past the game set the peer may
+		 * be gone: the result is final, and nothing is taken back any more. */
+		if (r->sure < frame && s->env.loading && s->env.loading(s->env.ctx)) {
+			if (s->game_set_frame < 0 || s->game_set_frame >= r->sure)
+				return BO_WAIT;
+			s->loose = 1;
+		} else if (s->env.io_wait(s->env.ctx)) {
+			return BO_WAIT;
+		}
 	}
 	if (early && frame == r->head)
 		return BO_WAIT;

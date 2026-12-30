@@ -22,9 +22,10 @@
 //   store. snapFault copies the page as it is (its copy), makes it writable and from then on the
 //   page is found by its C bit. Any other DSI goes on into the OS's vector as before.
 //
-//   Captures and restores (move), with interrupts off: each written page is loaded into the locked
-//   cache by its DMA engine and hashed there in blocks of 256 bytes, while the engine loads the next
-//   pages; only blocks whose hash is not their copy's go on to memory. See snapshot.h.
+//   Captures and restores (move): each written page is loaded into the locked cache by its DMA engine
+//   and hashed there in blocks of 256 bytes, while the engine loads the next pages; only blocks whose
+//   hash is not their copy's go on to memory. See snapshot.h. No other thread runs meanwhile, and
+//   interrupts wait for a few pages at most: the sound hardware needs its next 3 ms of sound in time.
 //
 // Storage: the page table, the per-page tables and the 4 KB copies come from the fighter 3 and 4
 // heaps (20, 21, 24, 25 in MEM2; 29, 30 in MEM1), taken whole at the start and given back at the end.
@@ -118,6 +119,9 @@ inline u32 irqOff()
     asm volatile("mtmsr %0" ::"r"(m & ~0x8000u) : "memory");
     return m;
 }
+typedef int (*SchedFn)();
+const SchedFn SCHED_OFF = (SchedFn)0x801E0760;  // OSDisableScheduler
+const SchedFn SCHED_ON = (SchedFn)0x801E079C;   // OSEnableScheduler
 inline void irqRestore(u32 m) { asm volatile("mtmsr %0" ::"r"(m) : "memory"); }
 inline void tlbie(u32 ea) { asm volatile("tlbie %0" ::"r"(ea) : "memory"); }
 inline void syncAll() { asm volatile("sync; isync" ::: "memory"); }
@@ -163,7 +167,9 @@ const u32 HTAB_SIZE = 0x40000, HTAB_GROUPS = HTAB_SIZE / 64;
 const u32 VSID8 = 0xA000, VSID9 = 0xB000;  // low 12 bits clear: a page's group is its page number's low 12
 const u32 PTE_R = 0x100, PTE_C = 0x80, PP_RW = 2, PP_RO = 3;
 const u16 NONE = 0xFFFF;
-const u32 MAXCOPY = 2048;                  // pages with a copy at most (a 1v1 writes about 700)
+const u32 MAXCOPY = 2560;                  // pages with a copy at most (a 1v1 writes about 700)
+// ... of them free at each capture: Zelda's or Sheik's change writes 1,100 of a fighter's pages in one frame
+const u32 ROOM = 1300;
 const u32 BLOCK = 256, BLOCKS = 0x1000 / BLOCK;  // what is compared and copied of a page
 enum { F_TRACKED = 1, F_PART = 2, F_PROT = 4 };  // a page
 // A copy: no hashes yet; behind its page (which only draws have written since, snapLogicOnly); its page
@@ -201,6 +207,7 @@ struct Engine {
     void* blocks[MAXBLOCKS];
     u32 nBlocks;
     u32* stub;  // the DSI stub, in MEM1
+    u32 stubs;  // ... and room for the caller's
     // Per page (NPAGES): its copy, flags, PTE index.
     u16* slotOf;
     u8* flags;
@@ -208,7 +215,7 @@ struct Engine {
     u16* tracked;  // tracked pages, in page order
     u32 nTracked;
     // Per copy, in the order the pages got one: its page, C_ flags, address, blocks' hashes.
-    u32 nCopies, nSlots;
+    u32 nCopies, nSlots, nOwn;  // the first nOwn are the engine's own pages
     u16* pageAt;
     u8* cflags;
     u32* slotAddr;
@@ -492,12 +499,24 @@ const u32 STUB[27] = {
     0x7C7142A6,  // mfsprg r3, 1
     0x48000306,  // ba 0x304
 };
+// gfFrameBuffer, in main()'s frame, so in that range: which picture the TV shows and which wait for it is the
+// hardware's business, not the game's state, and is never put back.
+const u32 FRAME_BUFFER_SIZE = 0x78;
 const u32 VECTOR_DSI = 0x80000300, VECTOR_DSI_FIRST = 0x7C9043A6;
 
 void addRaw(u32 a, u32 end, u32 g)
 {
-    if (g == SNAP_G_DOL && a == STACK_TOP_RANGE && e.stackFrom > a)
-        a = e.stackFrom;
+    if (g == SNAP_G_DOL && a == STACK_TOP_RANGE) {
+        if (e.stackFrom > a)
+            a = e.stackFrom;
+        u32 r13;
+        asm volatile("mr %0,13" : "=r"(r13));
+        const u32 fb = *(const u32*)(r13 - 0x4424);
+        if (fb > a && fb + FRAME_BUFFER_SIZE < end) {
+            addRaw(a, fb, SNAP_G_REL);
+            a = fb + FRAME_BUFFER_SIZE;
+        }
+    }
     if (e.nRaw < MAXRAW && memRange(a, end)) {
         e.raw[e.nRaw].a = a;
         e.raw[e.nRaw].e = end;
@@ -586,10 +605,17 @@ const char* snapGroup(u32 addr)
 }
 
 bool snapOn() { return e.on; }
-const SnapStats& snapStats() { return e.st; }
+const SnapStats& snapStats()
+{
+    if (e.on)
+        e.st.copies = e.nCopies;
+    return e.st;
+}
 u32 snapTag() { return e.tag; }
 
-// The tracked pages over [a, a + n) given their copy now, before the page table is in use.
+static void fallBack();
+
+// The tracked pages over [a, a + n) given their copy now.
 static void keepWritable(u32 a, u32 n)
 {
     for (u32 x = a & ~0xFFFu; x < a + n; x += 0x1000) {
@@ -598,6 +624,21 @@ static void keepWritable(u32 a, u32 n)
             giveCopy(p);
     }
 }
+
+#ifdef PPS3_DEBUG
+// Tests in Dolphin: a page first written after a capture has no copy to go back to, so the parts of the
+// set that matches write all over have theirs from the start.
+static void copyAhead()
+{
+    for (u32 r = 0; r < e.nRaw; ++r) {
+        const char* n = e.raw[r].g < SNAP_HEAPS ? HEAPS[e.raw[r].g] : "";
+        while (*n && !(n[0] == 'R' && n[1] == 'e' && n[2] == 's'))
+            ++n;
+        if (!*n && e.nCopies + 400 + ((e.raw[r].e - e.raw[r].a) >> 12) < e.nSlots)
+            keepWritable(e.raw[r].a, e.raw[r].e - e.raw[r].a);
+    }
+}
+#endif
 
 bool snapStart(char* why)
 {
@@ -715,13 +756,14 @@ bool snapStart(char* why)
     e.raw = (Run*)take(MAXRAW * sizeof(Run));
     e.parts = (Part*)take(MAXPART * sizeof(Part));
     e.stub = (u32*)take(sizeof(STUB));
+    e.stubs = (u32)take(128);
     e.pageAt = (u16*)take(MAXCOPY * 2);
     e.cflags = (u8*)take(MAXCOPY);
     e.slotAddr = (u32*)take(MAXCOPY * 4);
     e.lcSave = (u32)take(0x4000);
     e.fence = (u32)take(32);
     if (!e.hashes || !e.lcSave || !e.fence || !e.slotOf || !e.flags || !e.pteOf || !e.tracked || !e.work || !e.workPte ||
-        !e.raw || !e.parts || !e.stub || !e.pageAt || !e.cflags || !e.slotAddr)
+        !e.raw || !e.parts || !e.stub || !e.stubs || !e.pageAt || !e.cflags || !e.slotAddr)
         return fail(why, "no room for the engine's tables");
     e.nSlots = 0;
     for (u32 i = 0; i < nSeg; ++i)
@@ -804,6 +846,7 @@ bool snapStart(char* why)
     keepWritable((u32)&e, sizeof(e));
     keepWritable((u32)snapSave, sizeof(snapSave));
     keepWritable(r1 - 0x2000, e.stackFrom - r1 + 0x2000);
+    e.nOwn = e.nCopies;
     // The page table: every page in its primary group, the tracked ones read-only and unwritten.
     e.htabC = htab;
     e.st.htab = htab;
@@ -870,7 +913,24 @@ bool snapStart(char* why)
     e.on = true;
     e.st.mode = SNAP_FAULTS;
     irqRestore(msr);
+    // A write to a protected page, to see the first-write faults work (Dolphin raises none).
+    for (u32 k = 0; k < e.nTracked; ++k)
+        if (e.flags[e.tracked[k]] & F_PROT) {
+            volatile u32* w = (volatile u32*)pageEa(e.tracked[k]);
+            *w = *w;
+            break;
+        }
+    if (e.st.faults)
+        return true;
+#ifdef PPS3_DEBUG
+    fallBack();
+    copyAhead();
     return true;
+#else
+    snapStop();
+    sprintf(why, "a write to a protected page did not fault (a Dolphin?)");
+    return false;
+#endif
 }
 
 void snapStop()
@@ -909,6 +969,36 @@ static void fallBack()
         }
     }
     syncAll();
+}
+
+void snapAnew()
+{
+    if (!e.on)
+        return;
+    const u32 msr = irqOff(), t0 = tick();
+    for (u32 k = 0; k < e.nTracked; ++k) {  // (a page may be writable with no copy: there was no room for one)
+        const u32 p = e.tracked[k], s = e.slotOf[p];
+        if (s < e.nOwn || (e.flags[p] & F_PROT))
+            continue;
+        e.slotOf[p] = NONE;
+        const u32 w = pteRead(p) & ~PTE_C;
+        if (e.st.mode == SNAP_FAULTS)
+            e.flags[p] |= F_PROT;
+        pteWrite(p, e.st.mode == SNAP_FAULTS ? (w & ~3u) | PP_RO : w);
+    }
+    syncAll();
+    e.nCopies = e.nOwn;
+    e.nWork = 0;
+    e.tag = ~0u;
+    e.broken = false;
+#ifdef PPS3_DEBUG
+    if (e.st.mode == SNAP_CBITS)
+        copyAhead();
+#endif
+    ++e.st.anew;
+    if (tick() - t0 > e.st.irqMax)
+        e.st.irqMax = tick() - t0;
+    irqRestore(msr);
 }
 
 inline u32 pteAt(u32 copy) { return e.pteOf[e.pageAt[copy]] * 8 + 4; }
@@ -959,14 +1049,31 @@ static void putParts(u32 p, u32 off, u32 n, u32 from)
     }
 }
 
+// Interrupts let in between two pages, as they were (msr) before the engine shut them out at irqAt.
+static u32 irqAt;
+static void irqGap(u32 msr)
+{
+    const u32 t = tick() - irqAt;
+    if (t > e.st.irqMax)
+        e.st.irqMax = t;
+    irqRestore(msr);
+    irqOff();
+    irqAt = tick();
+}
+
 // work[]'s pages into their copies (a capture) or back from them (a restore): the blocks that differ.
 // A page is in one of the locked cache's four 4 KB buffers from its load until its last transfer; two
 // pages are being loaded while the one before them is hashed.
-static void move(bool restore, SnapOp& op)
+static void move(bool restore, SnapOp& op, u32 msr)
 {
+    irqGap(msr);
     lcSwap(STORE);
     u32 last[4], used = 0, kb = 0;
     for (u32 k = 0; k < e.nWork + 2; ++k) {
+        if (k % 16 == 15) {
+            dmaWait(e.sent - 1);  // no page half in memory
+            irqGap(msr);
+        }
         u32 t = tick();
         if (k < e.nWork) {
             const u32 b = k & 3, ea = pageEa(e.pageAt[e.work[k]]);
@@ -1031,6 +1138,7 @@ static void move(bool restore, SnapOp& op)
     }
     dmaWait(e.sent - 1);
     lcSwap(LOAD);
+    irqGap(msr);
     op.blocks += kb;
 }
 
@@ -1038,7 +1146,6 @@ static void timed(SnapOp& op, u32 t0, u32 t1)
 {
     for (u32 k = 0; k < e.nWork; ++k)
         e.cflags[e.work[k]] &= ~(C_STALE | C_LOGIC);
-    clearC(e.nWork);
     const u32 t = tick() - t0;
     ++op.n;
     op.ticks += t;
@@ -1052,48 +1159,60 @@ static void timed(SnapOp& op, u32 t0, u32 t1)
 
 bool snapCapture(u32 tag)
 {
-    if (!e.on || e.broken)
+    if (!e.on)
         return false;
-    const u32 msr = irqOff(), t0 = tick();
-    // A few captures in and no fault: this machine raises none (Dolphin).
-    if (e.st.mode == SNAP_FAULTS && e.st.captures == 8 && !e.st.faults)
-        fallBack();
-    if (e.st.mode == SNAP_CBITS)
+    // room for what the frames until the next capture may write for the first time
+    if (e.broken || (e.st.mode == SNAP_FAULTS && e.nCopies + ROOM > e.nSlots))
+        snapAnew();
+    SCHED_OFF();
+    const u32 msr = irqOff(), t0 = irqAt = tick();
+    if (e.st.mode == SNAP_CBITS) {
         for (u32 k = 0; k < e.nTracked; ++k)
             if (e.slotOf[e.tracked[k]] == NONE && (pteRead(e.tracked[k]) & PTE_C)) {
                 ++e.st.late;
                 e.broken |= !giveCopy(e.tracked[k]);
             }
+        if (e.broken)
+            snapAnew();
+    }
     e.nWork = written(!e.logicOnly);
+    clearC(e.nWork);  // (first: an interrupt let in below may write to one of them)
     const u32 t1 = tick();
     SnapOp& op = e.st.op[0][e.logicOnly];
-    move(false, op);
+    move(false, op, msr);
     timed(op, t0, t1);
     ++e.st.captures;
     e.tag = tag;
     irqRestore(msr);
-    return true;
+    SCHED_ON();
+    return !e.broken;
 }
 
 int snapRestore()
 {
     if (!e.on || e.broken || e.tag == ~0u)
-        return -1;
-    const u32 msr = irqOff(), t0 = tick();
+        return !e.on || e.broken ? -1 : -3;
+    SCHED_OFF();
+    const u32 msr = irqOff(), t0 = irqAt = tick();
     if (e.st.mode == SNAP_CBITS)
         for (u32 k = 0; k < e.nTracked; ++k)  // a page written with no copy from before it cannot go back
             if (e.slotOf[e.tracked[k]] == NONE && (pteRead(e.tracked[k]) & PTE_C)) {
                 irqRestore(msr);
+                SCHED_ON();
                 return -2;
             }
     e.nWork = written(!e.logicOnly);
+    clearC(e.nWork);
     const u32 t1 = tick();
     SnapOp& op = e.st.op[1][e.logicOnly];
-    move(true, op);
+    move(true, op, msr);
     timed(op, t0, t1);
     irqRestore(msr);
+    SCHED_ON();
     return (int)e.nWork;
 }
+
+u32 snapStubs() { return e.stubs; }
 
 void snapLogicOnly(bool on) { e.logicOnly = on; }
 

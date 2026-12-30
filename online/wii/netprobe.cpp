@@ -51,12 +51,15 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "ppo_backend.h"
 #include "lowlat.h"
 #include "chat_load.h"
-// Debug builds: the census (PPS3_CENSUS) or the rollback self-test (PPS3_RBT) use the snapshot engine.
-#if defined(PPS3_CENSUS) || defined(PPS3_RBT)
+#include "rollback_sound.h"
 #include "snapshot.h"
-#endif
-#if defined(PPS3_RBT) && !defined(PPS3_CENSUS)
+// Debug builds: matches that play themselves, and in the rollback test build (PPS3_RBT) the self-test; not
+// with the census (PPS3_CENSUS), which leaves no room.
+#if defined(PPS3_DEBUG) && !defined(PPS3_CENSUS)
+#define PPS3_AUTOPLAY
+#ifdef PPS3_RBT
 #define PPS3_SELFTEST
+#endif
 #endif
 
 namespace {
@@ -87,7 +90,7 @@ struct Config {
 #ifdef PPS3_DEBUG
     bool timing;  // "timing" (default false): the timing probe's extra measurements in offline matches
     bool rollbackTest;  // "rollbackTest" (default false): the rollback self-test in offline matches
-    u32 autoPlay;       // "autoPlay" (default 0; rollback test builds): offline matches the game plays by itself
+    u32 autoPlay;       // "autoPlay" (default 0): matches the game plays by itself
     u32 autoSecs;       // "autoPlaySeconds" (default 0, no limit): each of them is quit after this long
     u32 autoSeed;       // "autoPlaySeed": other fighters and other random input
 #endif
@@ -195,8 +198,11 @@ bool readConfig()
     if (json_get(obj, "testInput", &v) == 0)
         json_bool(v, &testInput);
     cfg.sc.testInput = testInput != 0;
-    cfg.sc.testLatencyMs = 0;
+    cfg.sc.testLatencyMs = cfg.sc.testJitterMs = cfg.sc.testLossPct = cfg.sc.testFighter = cfg.sc.testQuitFrame = 0;
     cfg.sc.testStage = 0;
+    cfg.sc.rollback = 0;
+    if (json_get(obj, "rollback", &v) == 0 && (json_u32(v, &cfg.sc.rollback) != 0 || cfg.sc.rollback > 7))
+        cfg.sc.rollback = 0;
     {
         int lead = 1;
         if (json_get(obj, "lead", &v) == 0)
@@ -230,6 +236,12 @@ bool readConfig()
         json_u32(v, &cfg.sc.testLatencyMs);
     if (cfg.sc.testLatencyMs > 500)
         cfg.sc.testLatencyMs = 500;
+    if (json_get(obj, "testFighter", &v) == 0)
+        json_u32(v, &cfg.sc.testFighter);
+    if (json_get(obj, "testJitterMs", &v) == 0)
+        json_u32(v, &cfg.sc.testJitterMs);
+    if (json_get(obj, "testLossPct", &v) == 0)
+        json_u32(v, &cfg.sc.testLossPct);
     {
         int on = 0;
         if (json_get(obj, "timing", &v) == 0)
@@ -239,7 +251,7 @@ bool readConfig()
         if (json_get(obj, "rollbackTest", &v) == 0)
             json_bool(v, &on);
         cfg.rollbackTest = on != 0;
-#ifdef PPS3_SELFTEST
+#ifdef PPS3_AUTOPLAY
         cfg.autoPlay = cfg.autoSecs = cfg.autoSeed = 0;
         if (json_get(obj, "autoPlay", &v) == 0)
             json_u32(v, &cfg.autoPlay);
@@ -247,6 +259,7 @@ bool readConfig()
             json_u32(v, &cfg.autoSecs);
         if (json_get(obj, "autoPlaySeed", &v) == 0)
             json_u32(v, &cfg.autoSeed);
+        cfg.sc.testQuitFrame = cfg.autoPlay ? cfg.autoSecs * 60 : 0;
 #endif
     }
 #endif
@@ -722,6 +735,7 @@ void begin()
     // starts from the config. Its backend takes the config's
     // account (readConfig fills it in record mode too), starts the network when it is complete, and
     // searches when PPOnline's CSS asks (FIND_OPPONENT); the session on the released port is ours.
+#ifndef PPS3_NOPPO
     if (ppoFind()) {
         cfg.session = cfg.play = false;
         PpoAccount a;
@@ -744,6 +758,7 @@ void begin()
         phase = PPO;
         return;
     }
+#endif
     if (!configured) {
         // Record mode: nothing is logged through ppw_log (its first line takes 68 KB of the Network
         // heap), the network is not started, and PPS1 records as v5 does.
@@ -849,7 +864,9 @@ void step()
 {
     char line[256];
     hookStageFileLoad();
+#ifndef PPS3_NOPPO
     ppoStep();  // PPOnline's mailbox (nothing unless ppoStart ran)
+#endif
     switch (phase) {
     case NO_CONFIG:
         begin();
@@ -874,10 +891,13 @@ void step()
                     enter(SESSION, "Direct session started");
                 else
                     enter(FAILED, why);
-            } else if (cfg.cap[0])
+            }
+#ifndef PPS3_DEBUG  // (left out of debug builds, which need the room)
+            else if (cfg.cap[0])
                 startCap();
             else if (cfg.echo[0])
                 startEcho();
+#endif
             else
                 startSearch();
         } else if (r < 0) {
@@ -991,12 +1011,14 @@ void step()
             enter(FAILED, why);
         break;
     }
+#ifndef PPS3_DEBUG
     case ECHOING:
         echoStep();
         break;
     case CAPACITY:
         capStep();
         break;
+#endif
     case SESSION: {
         sessionLoopTop();
         break;
@@ -1133,7 +1155,7 @@ typedef int (*IrqRestoreFn)(int level);
 typedef u32 (*HeapFreeFn)(int heap);
 typedef void* (*HeapAllocFn)(int heap, u32 size);
 typedef void (*HeapReleaseFn)(void* p);
-#ifdef PPS3_SELFTEST
+#ifdef PPS3_AUTOPLAY
 const IrqOffFn PR_IRQ_OFF = (IrqOffFn)0x801DCF10;          // OSDisableInterrupts
 const IrqRestoreFn PR_IRQ_RESTORE = (IrqRestoreFn)0x801DCF38;  // OSRestoreInterrupts
 #endif
@@ -1199,6 +1221,7 @@ volatile u32 prArmed, prLastPad, prLastVi;
 volatile u32 prRenders, prFfe0, prF000;
 volatile u32 prSlotPass[4];  // the pass whose picture each XFB slot holds
 u32 prPass, prRun, prMatch, prPadPasses, prVis, prOtherTok, prNoRegs, prShows, prShowMiss, prReplaced, prLateGpu;
+u32 prDrawn;  // the last pass that drew a picture
 u32 prLastWs, prLastRetrace, prSpan2, prTaken, prOnTime, prLater;
 int prDelay = -1, prLead;
 u32 prAt[5], prSyrBefore, prSyrAfter;
@@ -1286,21 +1309,25 @@ Pass* prFind(u32 id)
     return id && r->id == id ? r : 0;
 }
 
-#ifdef PPS3_SELFTEST
+#ifdef PPS3_AUTOPLAY
 namespace autoplay {
 void onPad();
 void top();
 }
+#endif
+#ifdef PPS3_SELFTEST
 namespace rbt {
 void onPad();
-bool onRender(unsigned* r);  // true: a pass without a draw, which the probe leaves out
+bool onRender();  // true: a pass without a draw, which the probe leaves out
 bool onDone();
 }
 #endif
 void prOnPad(unsigned*)
 {
-#ifdef PPS3_SELFTEST
+#ifdef PPS3_AUTOPLAY
     autoplay::onPad();
+#endif
+#ifdef PPS3_SELFTEST
     rbt::onPad();
 #endif
     const u32 t = OSGetTick();
@@ -1322,7 +1349,7 @@ void prOnRender(unsigned* regs)
         return;
     u32 t = OSGetTick();
 #ifdef PPS3_SELFTEST
-    if (rbt::onRender(regs))
+    if (rbt::onRender())
         return;
     prRun += OSGetTick() - t;  // the test's own time here is not the frame's
     t = OSGetTick();
@@ -1352,7 +1379,7 @@ void prOnRender(unsigned* regs)
 #endif
     if (prRenders && prFfe0 < prRenders)
         ++prLateGpu;  // the previous frame's draws not done yet: the render start waits for them
-    renderIds[prRenders & 7] = prPass;
+    renderIds[prRenders & 7] = prDrawn = prPass;
     ++prRenders;
 }
 
@@ -1426,7 +1453,8 @@ void prOnCopy(unsigned slot)
     if (prArmed && slot < 4) {
         if (prSlotPass[slot])
             ++prReplaced;
-        prSlotPass[slot] = prPass;  // the loop top's copy: the pass that just ended
+        prF000 = prRenders;  // (a paced match's renders have no copy of their own)
+        prSlotPass[slot] = prDrawn;  // the loop top's copy, or one in the session's wait after it
     }
 }
 
@@ -1496,7 +1524,8 @@ void prInstall()
         OSReport("[PROBE] no hooks: PPS1 older than API 7\n");
         return;
     }
-    static const u32 PAD[2] = {0x8002BA88, 0x8002BA8C}, REND[2] = {0x80017404, 0x80017400},
+    // (the render call's own words are lowlat.cpp's, for the passes without a draw)
+    static const u32 PAD[2] = {0x8002BA88, 0x8002BA8C}, REND[2] = {0x800173FC, 0x800173F4},
                      SYNC[1] = {0x80023DD4}, VI[1] = {0x80023CA8}, DONE[1] = {0x80017470};
     llCopyHook = prOnCopy;
     prSyrBefore = PR_HEAP_FREE(PR_HEAP_SYRINGE);
@@ -1959,7 +1988,7 @@ void report(void* f, char* line)
 }  // namespace cen
 
 void cenRender() { cen::render(); }
-#elif defined(PPS3_SELFTEST)
+#elif defined(PPS3_AUTOPLAY)
 
 // ---- The rollback self-test (debug builds). With "rollbackTest": true in ppw_net.json, offline matches
 // only (with "timing": true as well, every second match: the first, third, ... are the timing probe's),
@@ -1980,11 +2009,11 @@ void cenRender() { cen::render(); }
 // (n as the timing probe's).
 const uint8_t* prRead(void*, uint32_t a, uint32_t n);
 
-// ---- Matches that play themselves (rollback test builds). With "autoPlay": n in ppw_net.json, the game's
+// ---- Matches that play themselves. With "autoPlay": n in ppw_net.json, the game's
 // first two GameCube pads are ours from the first menu on, no controller needed: the menus' presses below,
 // by scene and by loop passes since the scene began, then random input in the match, until n matches were
 // played. "autoPlaySeconds" quits each match after that long (pause, then L+R+A+START); "autoPlaySeed" picks other
-// fighters and input.
+// fighters and input. A session's match takes its input from the session ("testInput"), only the menus from here.
 namespace autoplay {
 const u32 SLOTS = 0x805BAD00, SLOT = 0x40;  // the pad thread's pads
 enum { A = 0x100, B = 0x200, START = 0x1000, Z = 0x10, R = 0x20, L = 0x40 };
@@ -2031,7 +2060,7 @@ u32 random(u32& x)
 // Every loop top.
 void top()
 {
-    on = cfg.autoPlay && !done && prAt[0] && !sessionMode();
+    on = cfg.autoPlay && !done && prAt[0];
     if (!on)
         return;
     const u32 mgr = *(volatile u32*)0x805A0060, o = okAddr(mgr) ? *(volatile u32*)(mgr + 4) : 0;
@@ -2054,6 +2083,10 @@ void top()
             rng[p] = 0x9E3779B9 * (cfg.autoSeed * 64 + played * 2 + p + 1);
             hold[p] = 0;
         }
+    }
+    if (scene == MATCH && sessionMode()) {
+        on = false;
+        return;
     }
     const u32 at = PERIOD[scene] ? t % PERIOD[scene] : t;
     ++t;
@@ -2112,23 +2145,18 @@ void top()
 }
 }  // namespace autoplay
 
+#ifdef PPS3_SELFTEST
 namespace rbt {
 const u32 GAME_FRAME = 0x901812A4;  // g_GameFrame.frameCounter
 const u32 PAD_SLOTS = 0x805BAD00, PAD_SLOTS_SIZE = 0x200;
 const u32 PAD_SYSTEM = 0x805A0040, PAD_FROM_QUEUE = 0x08;  // gfPadSystem*; +0x34 bit 0x08: pads from the queue
 const u32 START = 150, FIRST = 300, EVERY = 30, DEPTHS = 4, KINDS = 2, DIFFS = 6;
-// The main loop's words a run 2 changes: the call that starts a draw (it waits for a frame buffer) and the
-// one that ends it.
-struct Patch {
-    u32 at, was, to;
-};
-const Patch PATCHES[2] = {{0x80017420, 0x4800C6C5, 0x60000000}, {0x800174F0, 0x4800C781, 0x60000000}};
 enum { IDLE, RUN1, RUN2 };
 bool on, tried, padsHeld, reset;
 char why[112];
 u32 startFrame, phase, S, K, kind, done, nextAt, depth, sum1, aborted;
 bool noDraw;       // this pass is a run 2's
-u32 drawn;         // run 2 passes that drew all the same (r0 not where it should be)
+u32 drawn;         // run 2 passes that drew all the same (llDraw refused)
 u32 passAt, pathAt, restoreAt, restored;  // ticks: a run 2 pass's start, its path without a draw; the restore's ends
 unsigned char pads[DEPTHS][PAD_SLOTS_SIZE] __attribute__((aligned(32)));
 unsigned char held[PAD_SLOTS_SIZE] __attribute__((aligned(32))), fresh[PAD_SLOTS_SIZE] __attribute__((aligned(32)));
@@ -2172,20 +2200,11 @@ void onPad()
     }
 }
 
-// The render call. The main loop has just read the byte with the bit into r0 (the hook runs the
-// instruction it replaced first), so the bit is set there: r0 is kept right below r3-r31. true: a
-// pass without a draw.
-bool onRender(unsigned* r)
+// Right before the render call. true: a pass without a draw.
+bool onRender()
 {
-    if (noDraw) {
+    if (noDraw)
         timed(logic[kind], OSGetTick() - passAt);
-        if (r && okAddr(r[23 - 3]) && r[-1] == *(const unsigned char*)(r[23 - 3] + 0xED))
-            r[-1] |= 0x10;
-        else {
-            noDraw = false;
-            ++drawn;
-        }
-    }
     if (snapOn())
         snapDraw(false);
     pathAt = OSGetTick();
@@ -2202,12 +2221,6 @@ bool onDone()
     return noDraw;
 }
 
-void patch(bool in)
-{
-    for (u32 i = 0; i < 2; ++i)
-        plugHost->writeCode(PATCHES[i].at, in ? PATCHES[i].to : PATCHES[i].was);
-}
-
 void begin()
 {
     on = cfg.rollbackTest && !sessionMode() && (!cfg.timing || !(prMatch & 1));
@@ -2222,9 +2235,7 @@ void begin()
     memset(by, 0, sizeof(by));
     memset(logic, 0, sizeof(logic));
     memset(path, 0, sizeof(path));
-    bool ok = plugHost && plugHost->version >= 7 && prAt[1] && prAt[4];
-    for (u32 i = 0; i < 2; ++i)
-        ok = ok && *(volatile u32*)PATCHES[i].at == PATCHES[i].was;
+    const bool ok = plugHost && plugHost->version >= 7 && prAt[1] && prAt[4];
     if (on && !ok) {
         on = false;
         logLine("rollback self-test: off (the main loop is not the one expected, or no hooks)");
@@ -2234,8 +2245,6 @@ void begin()
 // The window is over: the next one's kind from here on, so that its captures have settled by then.
 void idle(u32 f)
 {
-    if (phase == RUN2)
-        patch(false);
     phase = IDLE;
     holding = 0;
     nextAt = f + EVERY;
@@ -2249,6 +2258,7 @@ void stop()
     if (phase != IDLE)
         ++aborted;
     idle(0);
+    sndStop();
     snapStop();
 }
 
@@ -2268,8 +2278,10 @@ void top()
         reset |= f < START;  // the match's frame count starts again from 1 once it is under way
         if (!tried && reset && f >= START && !ending) {
             tried = true;
-            if (snapStart(why))
+            if (snapStart(why)) {
                 startFrame = f;
+                sndStart(snapStubs());
+            }
         }
         return;
     }
@@ -2280,20 +2292,23 @@ void top()
     Depth& d = by[kind][K - 1];
     if (phase == RUN1 && f == S + K) {  // run 1 done: back to the start
         sum1 = checksum();
+        // (interrupts let in between pages as in a match, except where the result is compared)
+        const int level = K == DEPTHS ? PR_IRQ_OFF() : 0;
+        ((void (*)())0x801F0A30)();  // GXDrawDone: what the last picture is drawn from changes now
         restoreAt = OSGetTick();
-        const int level = PR_IRQ_OFF();
         const int r = snapRestore();
         restored = OSGetTick() - restoreAt;
-        if (r >= 0 && K == DEPTHS)
-            badRestores += snapVerify();
-        PR_IRQ_RESTORE(level);
+        if (K == DEPTHS) {
+            if (r >= 0)
+                badRestores += snapVerify();
+            PR_IRQ_RESTORE(level);
+        }
         if (r < 0) {
             ++d.skipped;
             idle(f);
         } else {
             timed(d.restore, restored);
             phase = RUN2;
-            patch(true);
             done = 0;
             f = *(volatile u32*)GAME_FRAME;
             restoreAt = OSGetTick();
@@ -2314,13 +2329,19 @@ void top()
     }
     if (phase == IDLE) {
         const bool check = f >= nextAt && depth % DEPTHS + 1 == DEPTHS;
-        const int level = PR_IRQ_OFF();
+        if (f >= nextAt && depth % 3 == 2 && snapStats().mode == SNAP_FAULTS)
+            snapAnew();  // as after a load in a match
+        const int level = check ? PR_IRQ_OFF() : 0;
         const bool ok = snapCapture(f);
-        if (ok && check)
-            badCaptures += snapVerify();
-        PR_IRQ_RESTORE(level);
-        if (!ok || f < nextAt)
+        if (check) {
+            if (ok)
+                badCaptures += snapVerify();
+            PR_IRQ_RESTORE(level);
+        }
+        if (!ok || f < nextAt) {
+            sndFrame(f, false);
             return;
+        }
         phase = RUN1;
         S = f;
         K = depth++ % DEPTHS + 1;
@@ -2328,7 +2349,11 @@ void top()
         ++by[kind][K - 1].tried;
     }
     // A window's pass: one logic step with its frame's pads, in run 1 kept.
-    noDraw = phase == RUN2;
+    sndFrame(f, phase == RUN2);
+    if (phase == RUN2) {
+        noDraw = llDraw(false);
+        drawn += !noDraw;
+    }
     if (padsHeld) {
         const int level = PR_IRQ_OFF();
         if (phase == RUN2)
@@ -2421,6 +2446,11 @@ void report()
         sprintf(line, "windows dropped (paused, or not one logic step in a pass): %u; re-run passes that drew: %u", aborted,
                 drawn);
         prLine(f, line);
+        sprintf(line, "copies started anew: %u; interrupts held up to %s; sounds started %u, kept through a re-run %u, over by "
+                      "then %u, faded out %u, stops left out %u, not noted %u",
+                s.anew, ms(s.irqMax, 1).t, sndCounts.starts, sndCounts.kept, sndCounts.ended, sndCounts.faded,
+                sndCounts.stopsLeft, sndCounts.lost);
+        prLine(f, line);
         for (u32 i = 0; i < nDiffs; ++i)
             prLine(f, diffs[i]);
     }
@@ -2430,6 +2460,7 @@ void report()
     logLine(line);
 }
 }  // namespace rbt
+#endif
 #endif
 
 void prWrite()
@@ -2677,13 +2708,16 @@ void mainStep()
     const BoSession* s = phase == SESSION || phase == PPO ? sessionHandle() : 0;
     const bool onlineRunning = s && s->phase == BO_PH_RUNNING;
     const bool offlineRunning = !onlineRunning && cfg.lowLatOffline && inMatch();
+    llPaced(onlineRunning && s->run.guesses);
     llLoopTop(onlineRunning || offlineRunning);
     if (offlineRunning)
         llPadPass();
 #ifdef PPS3_DEBUG
     prTop();
-#ifdef PPS3_SELFTEST
+#ifdef PPS3_AUTOPLAY
     autoplay::top();
+#endif
+#ifdef PPS3_SELFTEST
     rbt::top();
 #endif
     step();
