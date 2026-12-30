@@ -1,10 +1,10 @@
 {
  "format": 1,
- "serial": 27,
+ "serial": 28,
  "channel": "stable",
- "version": "v0.7.3",
- "brawlOnline": "0.2.77",
- "brawlOnlineCommit": "41240e3622081c7bf3190ba360336395034ffae8",
+ "version": "v0.7.4",
+ "brawlOnline": "0.2.78",
+ "brawlOnlineCommit": "2182c985684b3efbf6b0735bbed38c1903d578d2",
  "netcode": 2,
  "ppom": 15,
  "api": 7,
@@ -12,9 +12,9 @@
  "files": [
   {
    "name": "PPWNET_main.rel",
-   "size": 347576,
-   "sha256": "b4716f5005a70ef26658d68ead0201a5b5e05967714382dc9592b66510c05cdc",
-   "url": "f/b4716f5005a70ef26658d68ead0201a5b5e05967714382dc9592b66510c05cdc.rel"
+   "size": 347752,
+   "sha256": "779e02a48e7eae5032d45ab63e731edaf0c72df52e62547c8ffc6c1c693d0e45",
+   "url": "f/779e02a48e7eae5032d45ab63e731edaf0c72df52e62547c8ffc6c1c693d0e45.rel"
   },
   {
    "name": "PPWUPD.rel",
@@ -24,9 +24,9 @@
   },
   {
    "name": "PPOnlineMain.rel",
-   "size": 410712,
-   "sha256": "e9e15bd12292194677ccebc58524999823db1f85eef4b8392269d87f3a18c102",
-   "url": "f/e9e15bd12292194677ccebc58524999823db1f85eef4b8392269d87f3a18c102.rel"
+   "size": 413112,
+   "sha256": "248f7d95bc3b86fc6e33386e445bb77b04eed0df306746983ce5f9e0d4576597",
+   "url": "f/248f7d95bc3b86fc6e33386e445bb77b04eed0df306746983ce5f9e0d4576597.rel"
   }
  ],
  "extraFiles": [
@@ -38,8 +38,8 @@
   }
  ],
  "card": {
-  "size": 1450,
-  "sha256": "2b2235cc59e94e01be1150177e7f0297d68297d44bceb200d8eb972a818e893e",
-  "url": "f/2b2235cc59e94e01be1150177e7f0297d68297d44bceb200d8eb972a818e893e.json"
+  "size": 1420,
+  "sha256": "7ec53290d678cbe6a0012f5bce87c756317e43f0c77cb4f3137427d050efa34d",
+  "url": "f/7ec53290d678cbe6a0012f5bce87c756317e43f0c77cb4f3137427d050efa34d.json"
  }
 }

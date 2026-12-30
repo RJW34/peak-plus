@@ -1,0 +1,43 @@
+{
+ "format": 1,
+ "launcher": "v0.7.4",
+ "news": "Online play works again with Brawl Online 0.2.78.",
+ "files": [
+  {
+   "group": "launcher",
+   "path": "apps/project+online/boot.dol",
+   "size": 1773792,
+   "sha256": "ccbe611c84e6282aa47b44280021e8f92c70917ffe7a5bd7e68ebb9ac610797e",
+   "url": "f/ccbe611c84e6282aa47b44280021e8f92c70917ffe7a5bd7e68ebb9ac610797e.dol"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/meta.xml",
+   "size": 691,
+   "sha256": "2ad99bf9070d2996561967bcd35991035930ab27ac481a98c52b949030a71b63",
+   "url": "f/2ad99bf9070d2996561967bcd35991035930ab27ac481a98c52b949030a71b63.xml"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/icon.png",
+   "size": 9997,
+   "sha256": "978c7429c6525f8555b1ddf88933036c381d927c806365cf299903920af48447",
+   "url": "f/978c7429c6525f8555b1ddf88933036c381d927c806365cf299903920af48447.png"
+  },
+  {
+   "group": "launcher",
+   "path": "apps/project+online/textures.tpl",
+   "size": 396032,
+   "sha256": "1923d75c7561caa7b9ab3e5820dc7e0d9364c0fecbd9622b75140302cec943c3",
+   "url": "f/1923d75c7561caa7b9ab3e5820dc7e0d9364c0fecbd9622b75140302cec943c3.tpl"
+  },
+  {
+   "group": "pps1",
+   "path": "Project+/pf/plugins/PPS1.rel",
+   "api": 7,
+   "size": 46768,
+   "sha256": "b3a6bf2ac21802581da4e1fdd26009fef29be95124ae30c222c519452bafc56c",
+   "url": "f/b3a6bf2ac21802581da4e1fdd26009fef29be95124ae30c222c519452bafc56c.rel"
+  }
+ ]
+}
