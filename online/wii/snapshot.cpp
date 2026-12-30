@@ -19,10 +19,12 @@
 //   to a small stub in MEM1 (real mode cannot reach MEM2 with a branch): a protection fault in
 //   segment 8 or 9 is ours, so the stub turns translation back on and enters snapTrampoline, which
 //   saves every register in its own area, runs snapFault on its own stack and returns to the faulting
-//   store. snapFault copies the page as it is (its base), makes it writable and from then on the
+//   store. snapFault copies the page as it is (its copy), makes it writable and from then on the
 //   page is found by its C bit. Any other DSI goes on into the OS's vector as before.
 //
-//   Captures and restores (snapCapture, snapRestore), with interrupts off: see snapshot.h.
+//   Captures and restores (move), with interrupts off: each written page is loaded into the locked
+//   cache by its DMA engine and hashed there in blocks of 256 bytes, while the engine loads the next
+//   pages; only blocks whose hash is not their copy's go on to memory. See snapshot.h.
 //
 // Storage: the page table, the per-page tables and the 4 KB copies come from the fighter 3 and 4
 // heaps (20, 21, 24, 25 in MEM2; 29, 30 in MEM1), taken whole at the start and given back at the end.
@@ -35,6 +37,7 @@ typedef unsigned char u8;
 extern "C" {
 void* memset(void* d, int c, unsigned long n);
 void* memcpy(void* d, const void* s, unsigned long n);
+int memcmp(const void* a, const void* b, unsigned long n);
 int sprintf(char* out, const char* fmt, ...);
 }
 
@@ -160,10 +163,12 @@ const u32 HTAB_SIZE = 0x40000, HTAB_GROUPS = HTAB_SIZE / 64;
 const u32 VSID8 = 0xA000, VSID9 = 0xB000;  // low 12 bits clear: a page's group is its page number's low 12
 const u32 PTE_R = 0x100, PTE_C = 0x80, PP_RW = 2, PP_RO = 3;
 const u16 NONE = 0xFFFF;
-const u32 RING = 6;       // captures held at most
-const u32 MAXREC = 4096;  // undo records (page, older copy) of the captures held
-const u32 RESERVE = 48;   // copies kept free for first writes
-enum { F_TRACKED = 1, F_PART = 2, F_PROT = 4, F_MARK = 8, F_SEEN = 16 };
+const u32 MAXCOPY = 2048;                  // pages with a copy at most (a 1v1 writes about 700)
+const u32 BLOCK = 256, BLOCKS = 0x1000 / BLOCK;  // what is compared and copied of a page
+enum { F_TRACKED = 1, F_PART = 2, F_PROT = 4 };  // a page
+// A copy: no hashes yet; behind its page (which only draws have written since, snapLogicOnly); its page
+// written by this frame's logic.
+enum { C_NOHASH = 1, C_STALE = 2, C_LOGIC = 4 };
 
 inline u32 pageEa(u32 i) { return i < N1 ? MEM1_LO + (i << 12) : MEM2_LO + ((i - N1) << 12); }
 inline u32 pageOf(u32 ea)
@@ -178,11 +183,8 @@ inline u32 pageOf(u32 ea)
 struct Part {
     u16 page, off, len;
 };
-struct Rec {
-    u16 page, slot;
-};
-struct Cap {
-    u32 tag, first, n, late;
+struct Hash {
+    u32 a, b;
 };
 struct Run {
     u32 a, e, g;
@@ -199,23 +201,22 @@ struct Engine {
     void* blocks[MAXBLOCKS];
     u32 nBlocks;
     u32* stub;  // the DSI stub, in MEM1
-    // Per page (NPAGES): its copy, flags, PTE index, the hash a check compares.
+    // Per page (NPAGES): its copy, flags, PTE index.
     u16* slotOf;
     u8* flags;
     u16* pteOf;
-    u32* hashOf;
     u16* tracked;  // tracked pages, in page order
     u32 nTracked;
-    u16* mirrored;  // pages with a copy, in the order they got one
-    u32 nMirrored;
-    u16* freeSlot;
-    u32 nFree, nSlots;
+    // Per copy, in the order the pages got one: its page, C_ flags, address, blocks' hashes.
+    u32 nCopies, nSlots;
+    u16* pageAt;
+    u8* cflags;
     u32* slotAddr;
-    u16* work;  // a capture's or restore's pages
-    Rec* recs;
-    u32 recHead, recUsed;
-    Cap caps[RING];
-    u32 capFirst, nCaps;
+    Hash* hashes;
+    u16* work;  // a capture's or restore's copies, and their PTEs' second words
+    u32* workPte;
+    u32 nWork, tag;
+    bool logicOnly;
     Part* parts;
     u32 nParts;
     Run* raw;
@@ -223,8 +224,7 @@ struct Engine {
     u32 stackFrom;  // the main loop's frame: where the set's stack range starts for us
     u8* arena[2];   // the MEM1 blocks while the tables are taken from them
     u32 arenaLeft[2];
-    u32 lcSave, fence, lcNext;  // the locked cache's contents while the engine uses it; a DMA fence
-    bool lcHeld;
+    u32 lcSave, fence, sent;  // the locked cache's contents while the engine uses it; a DMA fence; transfers queued
 } e;
 
 // ---- small helpers ----
@@ -241,19 +241,21 @@ void* take(u32 n)
     return 0;
 }
 
-inline u32 hashWords(const u32* p, u32 n, u32 a)
+// A block's hash: each round takes in two words and can be undone given them, so a change within one pair
+// of words is always seen, and others are missed about once in 2^64. Unrolled: this is most of a
+// capture's CPU time (3 cycles a pair on Broadway, from the locked cache).
+#define HASH2(i)                             \
+    t = ((a << 5) | (a >> 27)) + p[i];       \
+    a = (b ^ p[(i) + 1]) + t;                \
+    b = t;
+#define HASH8(i) HASH2(i) HASH2((i) + 2) HASH2((i) + 4) HASH2((i) + 6)
+Hash hashBlock(const u32* p)
 {
-    u32 b = 0x01000193u;
-    for (u32 i = 0; i + 1 < n; i += 2) {
-        a = (a ^ p[i]) * 0x01000193u;
-        b = (b ^ p[i + 1]) * 0x01000193u;
+    u32 a = 0x811C9DC5u, b = 0x9E3779B1u, t;
+    for (const u32* end = p + BLOCK / 4; p != end; p += 32) {
+        HASH8(0) HASH8(8) HASH8(16) HASH8(24)
     }
-    return a ^ (b * 0x9E3779B1u);
-}
-u32 hashBytes(const u8* p, u32 n, u32 h)
-{
-    for (u32 i = 0; i < n; ++i)
-        h = (h ^ p[i]) * 0x01000193u;
+    const Hash h = {a, b};
     return h;
 }
 
@@ -277,11 +279,9 @@ void copyPage(u32 d, u32 s)
 
 // ---- the locked cache's DMA ----
 // Brawl keeps Broadway's locked cache on (HID2 LCE, 16 KB mapped at 0xE0000000 by DBAT3). Its DMA engine
-// copies a page as a load into the locked cache and a store out of it, about three times as fast as the
-// CPU, with four 4 KB buffers in turn (a buffer is reused only with at most 4 transfers queued, so its
-// last store is done). Brawl's contents of the locked cache are kept aside while the engine uses it and
-// put back after each batch. A batch ends with a 32-byte store behind the rest: the engine runs its
-// queue in order, so once it has taken that store, every copy before it is done.
+// moves up to 4 KB at a time between it and memory while the CPU works on, in the order queued. A
+// transfer is done once the engine has taken the one after it. Brawl's contents of the locked cache are
+// kept aside while the engine uses it and put back after.
 const u32 LC = 0xE0000000;
 inline u32 phys(u32 ea) { return ea & 0x1FFFFFFF; }
 inline u32 lcQueue()
@@ -290,70 +290,33 @@ inline u32 lcQueue()
     asm volatile("mfspr %0,920" : "=r"(v));
     return v >> 24 & 0xF;
 }
-// One transfer of `blocks` 32-byte blocks (1-128) between locked-cache address lc and physical mem; load:
-// 0x10 (into the locked cache) or 0 (out of it).
-inline void lcDma(u32 lc, u32 mem, u32 blocks, u32 load)
+// Queues `lines` 32-byte lines (1-128) from physical mem into the locked cache at lc (LOAD) or out of it.
+// Returns the transfer's number, for dmaWait.
+enum { STORE = 0, LOAD = 0x10 };
+u32 dma(u32 lc, u32 mem, u32 lines, u32 load)
 {
-    while (lcQueue() > 4) {
+    while (lcQueue() > 12) {
     }
-    asm volatile("mtspr 922,%0; mtspr 923,%1" ::"r"(mem | (blocks >> 2 & 0x1F)), "r"(lc | (blocks & 3) << 2 | load | 2)
+    asm volatile("mtspr 922,%0; mtspr 923,%1" ::"r"(mem | (lines >> 2 & 0x1F)), "r"(lc | (lines & 3) << 2 | load | 2)
                  : "memory");
+    return e.sent++;
 }
-void lcWait()
+// Until transfer n is done: a line to nowhere behind it if it is the last one.
+void dmaWait(u32 n)
 {
-    while (lcQueue()) {
+    if (e.sent == n + 1)
+        dma(LC, phys(e.fence), 1, STORE);
+    while (e.sent - lcQueue() < n + 2) {
     }
-    lcDma(LC, phys(e.fence), 1, 0);
-    while (lcQueue()) {
-    }
+    asm volatile("" ::: "memory");
 }
-// The locked cache's 16 KB to lcSave or back (to: 0 out to lcSave, 0x10 back in).
-void lcSwap(u32 in)
+// The locked cache's 16 KB to lcSave (STORE) or back (LOAD).
+void lcSwap(u32 load)
 {
+    u32 n = 0;
     for (u32 i = 0; i < 4; ++i)
-        lcDma(LC + i * 0x1000, phys(e.lcSave + i * 0x1000), 128, in);
-}
-// 4 KB from s to d by DMA: s out of the data cache to memory first, d's cached lines dropped (it is all
-// replaced; nothing reads it before the batch ends).
-void dmaPage(u32 d, u32 s)
-{
-    if (!e.lcHeld) {
-        lcSwap(0);
-        e.lcHeld = true;
-    }
-    for (u32 a = 0; a < 0x1000; a += 32)
-        asm volatile("dcbst 0,%0; dcbi 0,%1" ::"r"(s + a), "r"(d + a) : "memory");
-    asm volatile("sync" ::: "memory");
-    const u32 lc = LC + (e.lcNext++ & 3) * 0x1000;
-    lcDma(lc, phys(s), 128, 0x10);
-    lcDma(lc, phys(d), 128, 0);
-}
-// The end of a batch: every copy done, Brawl's locked cache back.
-void dmaDone()
-{
-    if (!e.lcHeld)
-        return;
-    lcWait();
-    lcSwap(0x10);
-    lcWait();
-    e.lcHeld = false;
-}
-inline void copy(u32 d, u32 s)
-{
-    if (e.st.dma)
-        dmaPage(d, s);
-    else
-        copyPage(d, s);
-}
-
-inline bool samePage(u32 a, u32 b)
-{
-    const u32* x = (const u32*)a;
-    const u32* y = (const u32*)b;
-    for (u32 i = 0; i < 1024; ++i)
-        if (x[i] != y[i])
-            return false;
-    return true;
+        n = dma(LC + i * 0x1000, phys(e.lcSave + i * 0x1000), 128, load);
+    dmaWait(n);
 }
 
 // The first of page p's part entries (parts are sorted by page), or nParts.
@@ -368,34 +331,6 @@ u32 firstPart(u32 p)
             hi = mid;
     }
     return lo;
-}
-
-// Page p of the game from its copy: whole, or only the set's bytes of a shared page.
-void writeBack(u32 p)
-{
-    const u32 ea = pageEa(p), src = e.slotAddr[e.slotOf[p]];
-    if (!(e.flags[p] & F_PART)) {
-        copy(ea, src);
-        if (e.st.dma)
-            return;  // written in memory itself
-    } else {
-        for (u32 k = firstPart(p); k < e.nParts && e.parts[k].page == p; ++k)
-            memcpy((void*)(ea + e.parts[k].off), (const void*)(src + e.parts[k].off), e.parts[k].len);
-    }
-    // Out to memory as well: the GPU and DMA read memory, not the cache.
-    for (u32 a = ea; a < ea + 0x1000; a += 32)
-        asm volatile("dcbst 0,%0" ::"r"(a) : "memory");
-}
-
-u32 hashPage(u32 p)
-{
-    const u32 ea = pageEa(p);
-    if (!(e.flags[p] & F_PART))
-        return hashWords((const u32*)ea, 1024, 0x811C9DC5u);
-    u32 h = 0x811C9DC5u;
-    for (u32 k = firstPart(p); k < e.nParts && e.parts[k].page == p; ++k)
-        h = hashBytes((const u8*)(ea + e.parts[k].off), e.parts[k].len, h);
-    return h;
 }
 
 // PTE word 1 of page p, from memory (its line out of the data cache first).
@@ -417,17 +352,21 @@ inline void pteWrite(u32 p, u32 w1)
     tlbie(pageEa(p));
 }
 
-inline u32 takeSlot() { return e.nFree ? e.freeSlot[--e.nFree] : NONE; }
-inline void giveSlot(u32 s) { e.freeSlot[e.nFree++] = (u16)s; }
-
-void dropOldest()
+// A copy for page p, from what the page holds now (its own lines out of the cache: from here on the
+// copy is only reached by DMA). false: no room.
+bool giveCopy(u32 p)
 {
-    const Cap& c = e.caps[e.capFirst];
-    for (u32 k = 0; k < c.n; ++k)
-        giveSlot(e.recs[(c.first + k) % MAXREC].slot);
-    e.recUsed -= c.n;
-    e.capFirst = (e.capFirst + 1) % RING;
-    --e.nCaps;
+    if (e.nCopies == e.nSlots)
+        return false;
+    const u32 s = e.nCopies++, d = e.slotAddr[s];
+    copyPage(d, pageEa(p));
+    for (u32 a = d; a < d + 0x1000; a += 32)
+        dcbf(a);
+    asm volatile("sync" ::: "memory");
+    e.pageAt[s] = (u16)p;
+    e.cflags[s] = C_NOHASH;
+    e.slotOf[p] = (u16)s;
+    return true;
 }
 
 // ---- first writes ----
@@ -437,16 +376,9 @@ void firstWrite(u32 p)
         return;
     if (!(e.flags[p] & F_PROT)) {
         ++e.st.spurious;  // not ours to protect (an old TLB entry): writable again anyway
-    } else if (e.slotOf[p] == NONE) {
-        const u32 s = takeSlot();
-        if (s == NONE) {
-            ++e.st.lost;
-            e.broken = true;
-        } else {
-            copyPage(e.slotAddr[s], pageEa(p));
-            e.slotOf[p] = (u16)s;
-            e.mirrored[e.nMirrored++] = (u16)p;
-        }
+    } else if (e.slotOf[p] == NONE && !giveCopy(p)) {
+        ++e.st.lost;
+        e.broken = true;
     }
     e.flags[p] &= ~F_PROT;
     pteWrite(p, (pteRead(p) & ~3u) | PP_RW);
@@ -655,20 +587,15 @@ const char* snapGroup(u32 addr)
 
 bool snapOn() { return e.on; }
 const SnapStats& snapStats() { return e.st; }
-u32 snapHeld() { return e.nCaps; }
-u32 snapNewest() { return e.nCaps ? e.caps[(e.capFirst + e.nCaps - 1) % RING].tag : ~0u; }
+u32 snapTag() { return e.tag; }
 
 // The tracked pages over [a, a + n) given their copy now, before the page table is in use.
 static void keepWritable(u32 a, u32 n)
 {
     for (u32 x = a & ~0xFFFu; x < a + n; x += 0x1000) {
         const u32 p = pageOf(x);
-        if (p != NONE && (e.flags[p] & F_TRACKED) && e.slotOf[p] == NONE && e.nFree) {
-            const u32 s = takeSlot();
-            copyPage(e.slotAddr[s], x);
-            e.slotOf[p] = (u16)s;
-            e.mirrored[e.nMirrored++] = (u16)p;
-        }
+        if (p != NONE && (e.flags[p] & F_TRACKED) && e.slotOf[p] == NONE)
+            giveCopy(p);
     }
 }
 
@@ -778,46 +705,32 @@ bool snapStart(char* why)
     }
     if (!e.htabUc)
         return fail(why, "the memory layout is not the one expected (no uncached BAT over MEM2)");
-    u32 total = (e.arenaLeft[0] + e.arenaLeft[1]) >> 12;
-    for (u32 i = 0; i < nSeg; ++i)
-        total += segN[i];
-    if (total > 0xFF00)
-        total = 0xFF00;
+    e.hashes = (Hash*)take(MAXCOPY * BLOCKS * sizeof(Hash));
     e.slotOf = (u16*)take(NPAGES * 2);
     e.flags = (u8*)take(NPAGES);
     e.pteOf = (u16*)take(NPAGES * 2);
-    e.hashOf = (u32*)take(NPAGES * 4);
     e.tracked = (u16*)take(NPAGES * 2);
-    e.work = (u16*)take(NPAGES * 2);
+    e.work = (u16*)take(MAXCOPY * 2);
+    e.workPte = (u32*)take(MAXCOPY * 4);
     e.raw = (Run*)take(MAXRAW * sizeof(Run));
     e.parts = (Part*)take(MAXPART * sizeof(Part));
-    e.recs = (Rec*)take(MAXREC * sizeof(Rec));
     e.stub = (u32*)take(sizeof(STUB));
-    e.freeSlot = (u16*)take(total * 2);
-    e.mirrored = (u16*)take(total * 2);
-    e.slotAddr = (u32*)take(total * 4);
+    e.pageAt = (u16*)take(MAXCOPY * 2);
+    e.cflags = (u8*)take(MAXCOPY);
+    e.slotAddr = (u32*)take(MAXCOPY * 4);
     e.lcSave = (u32)take(0x4000);
     e.fence = (u32)take(32);
-    if (!e.lcSave || !e.fence || !e.slotOf || !e.flags || !e.pteOf || !e.hashOf || !e.tracked || !e.work || !e.raw || !e.parts || !e.recs || !e.stub ||
-        !e.freeSlot || !e.mirrored || !e.slotAddr)
+    if (!e.hashes || !e.lcSave || !e.fence || !e.slotOf || !e.flags || !e.pteOf || !e.tracked || !e.work || !e.workPte ||
+        !e.raw || !e.parts || !e.stub || !e.pageAt || !e.cflags || !e.slotAddr)
         return fail(why, "no room for the engine's tables");
-    // What is left of the MEM1 blocks becomes copies too.
-    for (u32 i = 0; i < 2; ++i) {
-        const u32 a = ((u32)e.arena[i] + 0xFFF) & ~0xFFFu, end = ((u32)e.arena[i] + e.arenaLeft[i]) & ~0xFFFu;
-        if (end > a) {
-            segA[nSeg] = a;
-            segN[nSeg++] = (end - a) >> 12;
-        }
-    }
     e.nSlots = 0;
     for (u32 i = 0; i < nSeg; ++i)
-        for (u32 k = 0; k < segN[i] && e.nSlots < total; ++k)
+        for (u32 k = 0; k < segN[i] && e.nSlots < MAXCOPY; ++k)
             e.slotAddr[e.nSlots++] = segA[i] + (k << 12);
-    e.nFree = 0;
-    for (u32 s = e.nSlots; s > 0; --s)
-        giveSlot(s - 1);
     e.st.slots = e.nSlots;
-    e.st.slotsLow = e.nSlots;
+    // Only the DMA engine touches these: nothing of them may be left in the data cache.
+    DC_FLUSH((void*)e.lcSave, 0x4000);
+    DC_FLUSH((void*)e.fence, 32);
 
     // The set, less the borrowed heaps (only the engine's storage is in them).
     e.nRaw = 0;
@@ -885,7 +798,9 @@ bool snapStart(char* why)
 
     // What the engine itself writes (its state, the fault handler's save area and stack, our stack
     // frames) never takes a first write: those of its pages in the set are copied now and left writable.
-    e.nMirrored = 0;
+    e.nCopies = e.nWork = e.sent = 0;
+    e.tag = ~0u;
+    e.logicOnly = false;
     keepWritable((u32)&e, sizeof(e));
     keepWritable((u32)snapSave, sizeof(snapSave));
     keepWritable(r1 - 0x2000, e.stackFrom - r1 + 0x2000);
@@ -894,7 +809,7 @@ bool snapStart(char* why)
     e.st.htab = htab;
     memset((void*)htab, 0, HTAB_SIZE);
     DC_FLUSH((void*)htab, HTAB_SIZE);
-    u8* fill = (u8*)e.work;  // per group, slots used (work is free until the first capture)
+    u8* fill = (u8*)e.work;  // per group, entries used (work is free until the first capture; HTAB_GROUPS bytes)
     memset(fill, 0, HTAB_GROUPS);
     for (u32 p = 0; p < NPAGES; ++p) {
         const u32 ea = pageEa(p), vsid = p < N1 ? VSID8 : VSID9, g = ((ea >> 12) & 0xFFF) ^ (vsid & 0xFFF);
@@ -916,42 +831,11 @@ bool snapStart(char* why)
         pte[0] = 0x80000000 | (vsid << 7) | ((ea >> 22) & 0x3F);
     }
     asm volatile("sync" ::: "memory");
-    e.recHead = e.recUsed = 0;
-    e.capFirst = e.nCaps = 0;
 
-    // The copies by DMA when Brawl has the locked cache on and mapped; timed once each way against the CPU's.
+    // Copies go through the locked cache: Brawl has it on and mapped, or there is no engine.
     asm volatile("mfspr %0,920" : "=r"(e.st.hid2));
-    e.st.dma = (e.st.hid2 & 0x10000000) && (e.st.bats[6] & 0xFFFE0002) == (LC | 2);
-    {
-        u32 src[32], m2[32], m1[32], n = 0, a = 0, b = 0;
-        for (u32 k = 0; k < e.nTracked && n < 32; ++k)
-            if (pageEa(e.tracked[k]) < MEM2_LO && !(e.flags[e.tracked[k]] & F_PART))
-                src[n++] = pageEa(e.tracked[k]);
-        for (u32 k = 0; k < e.nFree; ++k) {
-            const u32 x = e.slotAddr[e.freeSlot[k]];
-            if (x >= MEM2_LO && a < 32)
-                m2[a++] = x;
-            else if (x < MEM2_LO && b < 32)
-                m1[b++] = x;
-        }
-        const u32 msr = irqOff();
-        for (u32 way = 0; n == 32 && a == 32 && b == 32 && way < 4; ++way) {
-            const u32 *from = way < 2 ? src : m2, *to = way < 2 ? m2 : m1;
-            if ((way & 1) && !e.st.dma)
-                continue;
-            const u32 t = tick();
-            for (u32 k = 0; k < 32; ++k)
-                if (way & 1)
-                    dmaPage(to[k], from[k]);
-                else
-                    copyPage(to[k], from[k]);
-            dmaDone();
-            e.st.bench[way] = tick() - t;
-            for (u32 k = 0; (way & 1) && k < 32; ++k)
-                e.st.benchBad += !samePage(to[k], from[k]);
-        }
-        irqRestore(msr);
-    }
+    if (!(e.st.hid2 & 0x10000000) || (e.st.bats[6] & 0xFFFE0002) != (LC | 2))
+        return fail(why, "the locked cache is not on and mapped");
 
     // The stub, then the vector, then the table and the BATs, with interrupts off from the vector on.
     const u32 tramp = (u32)snapTrampoline;
@@ -1008,16 +892,14 @@ void snapStop()
     IC_INVALIDATE((void*)VECTOR_DSI, 4);
     e.on = false;
     irqRestore(msr);
-    e.st.slotsFree = e.nFree;
+    e.st.copies = e.nCopies;
     freeAll();
 }
 
-// No first-write faults came: the tracked pages all writable, and from now on every tracked page's
-// C bit is read (SNAP_CBITS).
+// No first-write faults came: the tracked pages all writable, and from now on the C bits of those with
+// no copy are read too (SNAP_CBITS).
 static void fallBack()
 {
-    while (e.nCaps)
-        dropOldest();
     e.st.mode = SNAP_CBITS;
     for (u32 k = 0; k < e.nTracked; ++k) {
         const u32 p = e.tracked[k];
@@ -1029,201 +911,242 @@ static void fallBack()
     syncAll();
 }
 
-// The pages written since the last capture or restore into work[]; in SNAP_CBITS also those with no
-// copy yet. Nothing changes: the caller clears C bits once it has copied.
-static u32 written()
+inline u32 pteAt(u32 copy) { return e.pteOf[e.pageAt[copy]] * 8 + 4; }
+
+// The copies whose page was written since its C bit was last cleared, into work[], with the PTEs.
+// With `stale`, those behind their page too. Nothing changes.
+static u32 written(bool stale)
 {
+    for (u32 s = 0; s < e.nCopies; ++s)
+        dcbf(e.htabC + pteAt(s));
+    asm volatile("sync" ::: "memory");
     u32 n = 0;
-    if (e.st.mode == SNAP_FAULTS) {
-        for (u32 k = 0; k < e.nMirrored; ++k)
-            if (pteRead(e.mirrored[k]) & PTE_C)
-                e.work[n++] = e.mirrored[k];
-    } else {
-        for (u32 k = 0; k < e.nTracked; ++k)
-            if (pteRead(e.tracked[k]) & PTE_C)
-                e.work[n++] = e.tracked[k];
+    for (u32 s = 0; s < e.nCopies; ++s) {
+        const u32 w = *(volatile u32*)(e.htabUc + pteAt(s));
+        if ((w & PTE_C) || (stale && (e.cflags[s] & C_STALE))) {
+            e.work[n] = (u16)s;
+            e.workPte[n++] = w;
+        }
     }
     return n;
 }
 
-// Page p copied or written back: unwritten again.
-static void clearC(u32 p) { pteWrite(p, pteRead(p) & ~PTE_C); }
+// The first n of work[]: their pages unwritten again. The table's lines leave the cache before and after
+// (a table walk may have cached one: written back, it only makes a page look written once more), then
+// the whole TLB goes (64 sets).
+static void clearC(u32 n)
+{
+    for (u32 pass = 0; pass < 2; ++pass) {
+        for (u32 k = 0; k < n; ++k)
+            dcbf(e.htabC + pteAt(e.work[k]));
+        asm volatile("sync" ::: "memory");
+        for (u32 k = 0; !pass && k < n; ++k)
+            *(volatile u32*)(e.htabUc + pteAt(e.work[k])) = e.workPte[k] & ~PTE_C;
+        asm volatile("sync" ::: "memory");
+    }
+    for (u32 i = 0; i < 64; ++i)
+        tlbie(i << 12);
+    syncAll();
+}
+
+// The set's bytes of page p in [off, off + n) from `from` (that part of the page's copy).
+static void putParts(u32 p, u32 off, u32 n, u32 from)
+{
+    for (u32 k = firstPart(p); k < e.nParts && e.parts[k].page == p; ++k) {
+        const u32 a = e.parts[k].off, z = a + e.parts[k].len, lo = a > off ? a : off, hi = z < off + n ? z : off + n;
+        if (lo < hi)
+            memcpy((void*)(pageEa(p) + lo), (const void*)(from + lo - off), hi - lo);
+    }
+}
+
+// work[]'s pages into their copies (a capture) or back from them (a restore): the blocks that differ.
+// A page is in one of the locked cache's four 4 KB buffers from its load until its last transfer; two
+// pages are being loaded while the one before them is hashed.
+static void move(bool restore, SnapOp& op)
+{
+    lcSwap(STORE);
+    u32 last[4], used = 0, kb = 0;
+    for (u32 k = 0; k < e.nWork + 2; ++k) {
+        u32 t = tick();
+        if (k < e.nWork) {
+            const u32 b = k & 3, ea = pageEa(e.pageAt[e.work[k]]);
+            for (u32 a = ea; a < ea + 0x1000; a += 128)  // its lines out to memory (they stay cached)
+                asm volatile("dcbst 0,%0; dcbst %1,%0; dcbst %2,%0; dcbst %3,%0" ::"r"(a), "b"(32), "b"(64), "b"(96)
+                             : "memory");
+            asm volatile("sync" ::: "memory");
+            const u32 t1 = tick();
+            op.clean += t1 - t;
+            if (used > b)
+                dmaWait(last[b]);
+            else
+                used = b + 1;
+            last[b] = dma(LC + b * 0x1000, phys(ea), 128, LOAD);
+            t = tick();
+            op.wait += t - t1;
+        }
+        if (k < 2)
+            continue;
+        const u32 b = (k - 2) & 3, lc = LC + b * 0x1000, s = e.work[k - 2], p = e.pageAt[s], ea = pageEa(p), to = e.slotAddr[s];
+        dmaWait(last[b]);
+        const u32 t2 = tick();
+        op.wait += t2 - t;
+        u32 differ = 0;
+        for (u32 i = 0; i < BLOCKS; ++i) {
+            const Hash h = hashBlock((const u32*)(lc + i * BLOCK));
+            Hash& was = e.hashes[s * BLOCKS + i];
+            if (h.a != was.a || h.b != was.b || (e.cflags[s] & C_NOHASH)) {
+                differ |= 1u << i;
+                if (!restore)
+                    was = h;
+            }
+        }
+        if (!restore)
+            e.cflags[s] &= ~C_NOHASH;
+        op.hash += tick() - t2;
+        for (u32 i = 0; i < BLOCKS; ++i) {
+            if (!(differ >> i & 1))
+                continue;
+            u32 j = i + 1;
+            while (j < BLOCKS && (differ >> j & 1))
+                ++j;
+            const u32 off = i * BLOCK, n = (j - i) * BLOCK;
+            kb += n / BLOCK;
+            if (!restore) {
+                last[b] = dma(lc + off, phys(to) + off, n / 32, STORE);
+            } else {
+                last[b] = dma(lc + off, phys(to) + off, n / 32, LOAD);
+                if (e.flags[p] & F_PART) {
+                    dmaWait(last[b]);
+                    putParts(p, off, n, lc + off);
+                    for (u32 a = ea + off; a < ea + off + n; a += 32)  // the GPU reads memory
+                        asm volatile("dcbst 0,%0" ::"r"(a) : "memory");
+                } else {
+                    for (u32 a = ea + off; a < ea + off + n; a += 32)
+                        asm volatile("dcbi 0,%0" ::"r"(a) : "memory");
+                    last[b] = dma(lc + off, phys(ea) + off, n / 32, STORE);
+                }
+            }
+            i = j;
+        }
+    }
+    dmaWait(e.sent - 1);
+    lcSwap(LOAD);
+    op.blocks += kb;
+}
+
+static void timed(SnapOp& op, u32 t0, u32 t1)
+{
+    for (u32 k = 0; k < e.nWork; ++k)
+        e.cflags[e.work[k]] &= ~(C_STALE | C_LOGIC);
+    clearC(e.nWork);
+    const u32 t = tick() - t0;
+    ++op.n;
+    op.ticks += t;
+    if (t > op.ticksMax)
+        op.ticksMax = t;
+    op.pages += e.nWork;
+    if (e.nWork > op.pagesMax)
+        op.pagesMax = e.nWork;
+    op.scan += t1 - t0;
+}
 
 bool snapCapture(u32 tag)
 {
-    if (!e.on)
+    if (!e.on || e.broken)
         return false;
     const u32 msr = irqOff(), t0 = tick();
-    // A few captures in: no fault means this machine raises none, no page found written means it sets
-    // no C bits (then nothing can be restored).
+    // A few captures in and no fault: this machine raises none (Dolphin).
     if (e.st.mode == SNAP_FAULTS && e.st.captures == 8 && !e.st.faults)
         fallBack();
-    else if (e.st.captures == 16 && !e.st.capPages)
-        e.broken = true;
-    if (e.nCaps == RING)
-        dropOldest();
-    const u32 n = written(), t1 = tick();
-    Cap& c = e.caps[(e.capFirst + e.nCaps) % RING];
-    c.tag = tag;
-    c.first = e.recHead;
-    c.n = 0;
-    c.late = 0;
-    for (u32 k = 0; k < n; ++k) {
-        const u32 p = e.work[k], old = e.slotOf[p];
-        if (old == NONE) {  // written with no copy from before: kept from now on
-            const u32 s = e.nFree > RESERVE ? takeSlot() : NONE;
-            if (s == NONE) {
-                ++e.st.full;
-                continue;
+    if (e.st.mode == SNAP_CBITS)
+        for (u32 k = 0; k < e.nTracked; ++k)
+            if (e.slotOf[e.tracked[k]] == NONE && (pteRead(e.tracked[k]) & PTE_C)) {
+                ++e.st.late;
+                e.broken |= !giveCopy(e.tracked[k]);
             }
-            e.slotOf[p] = (u16)s;
-            e.mirrored[e.nMirrored++] = (u16)p;
-            ++c.late;
-            ++e.st.late;
-        } else if (!e.st.dma && samePage(e.slotAddr[old], pageEa(p))) {
-            // written, but as it was: nothing to keep (with CPU copies only: a DMA copy costs less than
-            // the CPU's comparison)
-            clearC(p);
-            continue;
-        } else {
-            while ((e.nFree <= RESERVE || e.recUsed == MAXREC) && e.nCaps) {
-                dropOldest();
-                ++e.st.dropped;
-            }
-            if (e.nFree > RESERVE && e.recUsed < MAXREC) {
-                Rec& r = e.recs[e.recHead];
-                r.page = (u16)p;
-                r.slot = (u16)old;
-                e.recHead = (e.recHead + 1) % MAXREC;
-                ++e.recUsed;
-                ++c.n;
-                e.slotOf[p] = (u16)takeSlot();
-            } else {
-                ++c.late;  // no room for the older copy: this capture cannot be undone
-                ++e.st.full;
-            }
-        }
-        copy(e.slotAddr[e.slotOf[p]], pageEa(p));
-        clearC(p);
-    }
-    dmaDone();
-    syncAll();
-    ++e.nCaps;
-    const u32 t = tick() - t0;
+    e.nWork = written(!e.logicOnly);
+    const u32 t1 = tick();
+    SnapOp& op = e.st.op[0][e.logicOnly];
+    move(false, op);
+    timed(op, t0, t1);
     ++e.st.captures;
-    e.st.capPages += n;
-    if (n > e.st.capPagesMax)
-        e.st.capPagesMax = n;
-    e.st.capTicks += t;
-    if (t > e.st.capTicksMax)
-        e.st.capTicksMax = t;
-    e.st.scanTicks += t1 - t0;
-    if (e.nFree < e.st.slotsLow)
-        e.st.slotsLow = e.nFree;
+    e.tag = tag;
     irqRestore(msr);
     return true;
 }
 
-int snapRestore(u32 tag)
+int snapRestore()
 {
-    if (!e.on)
-        return -1;
-    if (e.broken)
-        return -3;
-    u32 j = e.nCaps;
-    for (u32 k = e.nCaps; k > 0; --k)
-        if (e.caps[(e.capFirst + k - 1) % RING].tag == tag) {
-            j = k - 1;
-            break;
-        }
-    if (j == e.nCaps)
+    if (!e.on || e.broken || e.tag == ~0u)
         return -1;
     const u32 msr = irqOff(), t0 = tick();
-    // A page written with no copy from before it cannot go back: then nothing is changed.
-    const u32 x0 = written();
-    u32 late = 0;
-    for (u32 k = 0; k < x0; ++k)
-        late += e.slotOf[e.work[k]] == NONE;
-    for (u32 k = j + 1; k < e.nCaps; ++k)
-        late += e.caps[(e.capFirst + k) % RING].late;
-    if (late) {
-        irqRestore(msr);
-        return -2;
-    }
-    // Written since the newest capture: from its copy.
-    u32 x = x0;
-    for (u32 k = 0; k < x; ++k)
-        e.flags[e.work[k]] |= F_MARK;
-    // Each later capture undone, newest first: the page's older copy becomes its copy again.
-    while (e.nCaps > j + 1) {
-        const Cap& c = e.caps[(e.capFirst + e.nCaps - 1) % RING];
-        for (u32 k = c.n; k > 0; --k) {
-            const Rec& r = e.recs[(c.first + k - 1) % MAXREC];
-            giveSlot(e.slotOf[r.page]);
-            e.slotOf[r.page] = r.slot;
-            if (!(e.flags[r.page] & F_MARK)) {
-                e.flags[r.page] |= F_MARK;
-                e.work[x++] = r.page;
+    if (e.st.mode == SNAP_CBITS)
+        for (u32 k = 0; k < e.nTracked; ++k)  // a page written with no copy from before it cannot go back
+            if (e.slotOf[e.tracked[k]] == NONE && (pteRead(e.tracked[k]) & PTE_C)) {
+                irqRestore(msr);
+                return -2;
             }
-        }
-        e.recHead = c.first;
-        e.recUsed -= c.n;
-        --e.nCaps;
-    }
-    for (u32 k = 0; k < x; ++k)
-        writeBack(e.work[k]);
-    dmaDone();
-    for (u32 k = 0; k < x; ++k) {
-        const u32 p = e.work[k];
-        e.flags[p] &= ~F_MARK;
-        clearC(p);
-    }
-    syncAll();
-    const u32 t = tick() - t0;
-    ++e.st.restores;
-    e.st.resPages += x;
-    if (x > e.st.resPagesMax)
-        e.st.resPagesMax = x;
-    e.st.resTicks += t;
-    if (t > e.st.resTicksMax)
-        e.st.resTicksMax = t;
+    e.nWork = written(!e.logicOnly);
+    const u32 t1 = tick();
+    SnapOp& op = e.st.op[1][e.logicOnly];
+    move(true, op);
+    timed(op, t0, t1);
     irqRestore(msr);
-    return (int)x;
+    return (int)e.nWork;
 }
 
-u32 snapMark()
+void snapLogicOnly(bool on) { e.logicOnly = on; }
+
+void snapDraw(bool end)
 {
-    if (!e.on)
-        return 0;
-    for (u32 k = 0; k < e.nMirrored; ++k) {
-        const u32 p = e.mirrored[k];
-        e.hashOf[p] = hashPage(p);
-        e.flags[p] |= F_SEEN;
+    if (!e.on || !e.logicOnly)
+        return;
+    const u32 msr = irqOff(), t0 = tick();
+    const u32 n = written(false);
+    u32 m = 0;
+    for (u32 k = 0; k < n; ++k) {
+        u8& f = e.cflags[e.work[k]];
+        if (!end) {
+            f |= C_LOGIC;
+        } else if (!(f & C_LOGIC)) {  // only the draw wrote it: left behind its page
+            f |= C_STALE;
+            e.work[m] = e.work[k];
+            e.workPte[m++] = e.workPte[k];
+        }
     }
-    return e.nMirrored;
+    if (m)
+        clearC(m);
+    e.nWork = 0;
+    ++e.st.draws;
+    e.st.drawPages += m;
+    e.st.drawTicks += tick() - t0;
+    irqRestore(msr);
 }
 
-u32 snapCheck(u32* bad, u32 cap, u32* extra)
+u32 snapVerify()
 {
-    u32 nb = 0, ne = 0;
-    if (!e.on) {
-        *extra = 0;
-        return 0;
-    }
-    for (u32 k = 0; k < e.nMirrored; ++k) {
-        const u32 p = e.mirrored[k];
-        if (!(e.flags[p] & F_SEEN)) {
-            ++ne;
-            continue;
+    u32 bad = 0;
+    for (u32 k = 0; k < e.nWork; ++k) {
+        const u32 s = e.work[k], p = e.pageAt[s], live = pageEa(p), copy = e.slotAddr[s];
+        for (u32 a = copy; a < copy + 0x1000; a += 32)
+            dcbf(a);
+        asm volatile("sync" ::: "memory");
+        bool same = true;
+        if (e.flags[p] & F_PART) {
+            for (u32 i = firstPart(p); i < e.nParts && e.parts[i].page == p; ++i)
+                same &= !memcmp((const void*)(live + e.parts[i].off), (const void*)(copy + e.parts[i].off), e.parts[i].len);
+        } else {
+            for (u32 a = 0; a < 0x1000; a += 4)
+                same &= *(const u32*)(live + a) == *(const u32*)(copy + a);
         }
-        e.flags[p] &= ~F_SEEN;
-        if (hashPage(p) != e.hashOf[p]) {
-            if (nb < cap)
-                bad[nb] = pageEa(p);
-            ++nb;
+        for (u32 a = copy; a < copy + 0x1000; a += 32)
+            dcbf(a);
+        if (!same) {
+            ++bad;
+            e.st.badAt = live;
         }
     }
-    *extra = ne;
-    e.st.slotsLocked = e.nSlots - e.nFree;
-    return nb;
+    asm volatile("sync" ::: "memory");
+    e.st.verified += e.nWork;
+    return bad;
 }

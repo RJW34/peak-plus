@@ -87,6 +87,9 @@ struct Config {
 #ifdef PPS3_DEBUG
     bool timing;  // "timing" (default false): the timing probe's extra measurements in offline matches
     bool rollbackTest;  // "rollbackTest" (default false): the rollback self-test in offline matches
+    u32 autoPlay;       // "autoPlay" (default 0; rollback test builds): offline matches the game plays by itself
+    u32 autoSecs;       // "autoPlaySeconds" (default 0, no limit): each of them is quit after this long
+    u32 autoSeed;       // "autoPlaySeed": other fighters and other random input
 #endif
 } cfg;
 const PpwHost* plugHost;
@@ -236,6 +239,15 @@ bool readConfig()
         if (json_get(obj, "rollbackTest", &v) == 0)
             json_bool(v, &on);
         cfg.rollbackTest = on != 0;
+#ifdef PPS3_SELFTEST
+        cfg.autoPlay = cfg.autoSecs = cfg.autoSeed = 0;
+        if (json_get(obj, "autoPlay", &v) == 0)
+            json_u32(v, &cfg.autoPlay);
+        if (json_get(obj, "autoPlaySeconds", &v) == 0)
+            json_u32(v, &cfg.autoSecs);
+        if (json_get(obj, "autoPlaySeed", &v) == 0)
+            json_u32(v, &cfg.autoSeed);
+#endif
     }
 #endif
     str(obj, "name", cfg.sc.name, sizeof(cfg.sc.name));
@@ -1275,15 +1287,20 @@ Pass* prFind(u32 id)
 }
 
 #ifdef PPS3_SELFTEST
+namespace autoplay {
+void onPad();
+void top();
+}
 namespace rbt {
 void onPad();
-void onRender();
-void onDone();
+bool onRender(unsigned* r);  // true: a pass without a draw, which the probe leaves out
+bool onDone();
 }
 #endif
 void prOnPad(unsigned*)
 {
 #ifdef PPS3_SELFTEST
+    autoplay::onPad();
     rbt::onPad();
 #endif
     const u32 t = OSGetTick();
@@ -1299,11 +1316,17 @@ void prOnPad(unsigned*)
 void cenRender();
 #endif
 
-void prOnRender(unsigned*)
+void prOnRender(unsigned* regs)
 {
     if (!prArmed)
         return;
-    const u32 t = OSGetTick();
+    u32 t = OSGetTick();
+#ifdef PPS3_SELFTEST
+    if (rbt::onRender(regs))
+        return;
+    prRun += OSGetTick() - t;  // the test's own time here is not the frame's
+    t = OSGetTick();
+#endif
     Pass* r = prFind(prPass);
     if (r) {
         r->rend = t;
@@ -1326,8 +1349,6 @@ void prOnRender(unsigned*)
     }
 #ifdef PPS3_CENSUS
     cenRender();
-#elif defined(PPS3_SELFTEST)
-    rbt::onRender();
 #endif
     if (prRenders && prFfe0 < prRenders)
         ++prLateGpu;  // the previous frame's draws not done yet: the render start waits for them
@@ -1338,12 +1359,13 @@ void prOnRender(unsigned*)
 // Where the two render paths meet again: the render is done on the CPU's side.
 void prOnRenderDone(unsigned*)
 {
-#ifdef PPS3_SELFTEST
-    rbt::onDone();
-#endif
     if (!prArmed)
         return;
     const u32 t = OSGetTick();
+#ifdef PPS3_SELFTEST
+    if (rbt::onDone())
+        return;
+#endif
     Pass* r = prFind(prPass);
     if (!r || !r->rend || r->fin)
         return;
@@ -1942,65 +1964,172 @@ void cenRender() { cen::render(); }
 // ---- The rollback self-test (debug builds). With "rollbackTest": true in ppw_net.json, offline matches
 // only (with "timing": true as well, every second match: the first, third, ... are the timing probe's),
 // the snapshot engine (snapshot.h) runs the whole match from game frame 150: a capture at every loop
-// top, as rolling back each frame would. From frame 300, every 30 frames a window checks a rollback:
-//   - run 1: K frames played as usual (K = 1, 2, 3, 4 in turn), each pass making one logic step, the
-//     pads each frame plays held and kept;
-//   - at the loop top after them, a hash of every page the match has written and Brawl Online's frame
-//     checksum, then a restore to the window's first frame;
-//   - run 2: the same K frames again with the same pads, in one loop pass that makes all K logic steps
-//     and draws once (as a rollback re-runs frames: logic only, the last frame's picture); at the loop
-//     top after it, the hashes and the checksum again. Brawl frees an ended effect only after a draw
-//     has seen it, so between the re-run's steps efStep does what that draw does to game state.
-//   Rounds of 1-4 frame windows take three kinds of run 2 in turn: that one pass with efStep; the same
-//   without efStep (the control); and K passes of one step each through Brawl's own pass without a
-//   draw (gfApplication+0xED bit 0x10, read at 0x80017404), efStep before each step after the first.
-//   If the third stays the same where the first does not, what differs is work the main loop does once
-//   a pass rather than once a step.
-// A rollback is right when both are the same. Between windows, captures are taken every 1, 2, 4 or 8
-// frames in turn, as a session that captures only before a frame played on a guess would. Captures,
-// restores, first writes, the logic steps and the re-runs are timed, and everything goes to
-// /Project+/ppw_rollback_<n>.txt after the match (n as the timing probe's).
+// top, as playing each frame on a guess would. From frame 300, every 30 frames a window checks a rollback:
+//   - run 1: K frames played as usual (K = 1, 2, 3, 4 in turn) from a capture, each pass making one logic
+//     step, the pads each frame plays held and kept;
+//   - at the loop top after them, Brawl Online's frame checksum, then a restore to the window's start;
+//   - run 2: the same K frames again with the same pads, one step a pass, without a draw (Brawl's own
+//     pass without one: gfApplication+0xED bit 0x10, as read at 0x80017404) and without the draw's start
+//     and end, so with no wait for a frame buffer: the passes follow each other at once. Then the
+//     checksum again. A rollback is right when both are the same.
+// Rounds of 1-4 frame windows take two kinds in turn:
+//   0: every page written is saved and put back;
+//   1: only pages the logic wrote (snapLogicOnly).
+// The windows of 4 frames also compare every page captured and put back with its copy (their times are
+// not a rollback's then). Everything is timed and goes to /Project+/ppw_rollback_<n>.txt after the match
+// (n as the timing probe's).
 const uint8_t* prRead(void*, uint32_t a, uint32_t n);
+
+// ---- Matches that play themselves (rollback test builds). With "autoPlay": n in ppw_net.json, the game's
+// first two GameCube pads are ours from the first menu on, no controller needed: the menus' presses below,
+// by scene and by loop passes since the scene began, then random input in the match, until n matches were
+// played. "autoPlaySeconds" quits each match after that long (pause, then L+R+A+START); "autoPlaySeed" picks other
+// fighters and input.
+namespace autoplay {
+const u32 SLOTS = 0x805BAD00, SLOT = 0x40;  // the pad thread's pads
+enum { A = 0x100, B = 0x200, START = 0x1000, Z = 0x10, R = 0x20, L = 0x40 };
+enum { MENU, CSS, SSS, MATCH, OTHER };
+const char* const SCENES[OTHER] = {"muMenuMain", "scSelctCharacter", "scSelStage", "scMelee"};
+struct Act {
+    unsigned char scene, port;
+    unsigned short at, len, buttons;
+    signed char x, y;
+};
+const Act ACTS[] = {
+    {MENU, 0, 240, 9, B, 0, 0},      // off the Online menu P+ starts on
+    {MENU, 0, 420, 12, 0, 0, 100},   // up to Group, and in
+    {MENU, 0, 456, 9, A, 0, 0},
+    {MENU, 0, 640, 9, A, 0, 0},      // Brawl
+    {CSS, 0, 210, 42, 0, 0, 100},    // both hands to the top row, then down onto a fighter
+    {CSS, 0, 264, 11, 0, 15, -100},
+    {CSS, 1, 288, 42, 0, 30, 100},
+    {CSS, 1, 342, 15, 0, 55, -100},
+    {CSS, 0, 372, 9, A, 0, 0},
+    {CSS, 1, 402, 9, A, 0, 0},
+    {SSS, 0, 210, 13, 0, 0, 100},
+    {SSS, 0, 246, 9, A, 0, 0},
+};
+const u32 PERIOD[OTHER + 1] = {1500, 1500, 500, 0, 0};
+unsigned char pads[2][SLOT] __attribute__((aligned(32)));
+u32 scene = OTHER + 1, t, played, prev[2], rng[2], hold[2], held[2];
+signed char stick[2][2];
+bool on, done;
+
+void onPad()  // the pad thread, right after it filled the slots
+{
+    if (on)
+        memcpy((void*)SLOTS, pads, sizeof(pads));
+}
+
+u32 random(u32& x)
+{
+    x ^= x << 13;
+    x ^= x >> 17;
+    return x ^= x << 5;
+}
+
+// Every loop top.
+void top()
+{
+    on = cfg.autoPlay && !done && prAt[0] && !sessionMode();
+    if (!on)
+        return;
+    const u32 mgr = *(volatile u32*)0x805A0060, o = okAddr(mgr) ? *(volatile u32*)(mgr + 4) : 0;
+    const char* name = okAddr(o) ? *(const char* const*)o : 0;
+    u32 now = 0;
+    while (now < OTHER && !(okAddr((u32)name) && !strcmp(name, SCENES[now])))
+        ++now;
+    if (now != scene) {
+        if (scene == MATCH)
+            ++played;
+        if (now == CSS && played >= cfg.autoPlay) {
+            done = true;
+            on = false;
+            logLine("autoplay: done");
+            return;
+        }
+        scene = now;
+        t = 0;
+        for (u32 p = 0; p < 2; ++p) {
+            rng[p] = 0x9E3779B9 * (cfg.autoSeed * 64 + played * 2 + p + 1);
+            hold[p] = 0;
+        }
+    }
+    const u32 at = PERIOD[scene] ? t % PERIOD[scene] : t;
+    ++t;
+    const u32 end = cfg.autoSecs * 60;
+    const int level = PR_IRQ_OFF();
+    memset(pads, 0, sizeof(pads));
+    for (u32 p = 0; p < 2; ++p) {
+        u32 b = 0;
+        signed char x = 0, y = 0;
+        if (scene == MATCH && end && at >= end) {  // pause, then quit
+            if (!p)
+                b = (at - end) % 240 < 9 ? START : (at - end) % 240 >= 90 && (at - end) % 240 < 126 ? L | R | A | START : 0;
+        } else if (scene == MATCH && at >= 60) {
+            if (!hold[p]) {
+                const u32 r = random(rng[p]), q = random(rng[p]);
+                hold[p] = 2 + r % 22;
+                stick[p][0] = (signed char)((r >> 8 & 3) ? (int)(r >> 16 & 0xFF) * 200 / 255 - 100 : 0);
+                stick[p][1] = (signed char)((r >> 10 & 3) ? 0 : (int)(r >> 24) * 200 / 255 - 100);
+                static const unsigned short PRESS[16] = {A, A, A, B, B, 0x400, 0x400, 0x800, Z, L, R, 0, 0, 0, 0, 0};
+                held[p] = PRESS[q >> 8 & 15];
+            }
+            --hold[p];
+            b = held[p];
+            x = stick[p][0];
+            y = stick[p][1];
+        } else if (scene == OTHER) {  // titles, results
+            b = at > 120 && at % 60 < 9 ? A : 0;  // (each player's results panel waits for its own)
+        } else {
+            if (scene == CSS && !p && at > 460 && at % 60 < 9)
+                b = START;
+            for (u32 i = 0; i < sizeof(ACTS) / sizeof(ACTS[0]); ++i) {
+                const Act& a = ACTS[i];
+                // the fighters stay chosen after a match: only START then, and all of it if that does nothing
+                if (a.scene == scene && a.port == p && at >= a.at && at < a.at + a.len && !(scene == CSS && played && t < 1500)) {
+                    b |= a.buttons;
+                    x = a.x;
+                    y = a.y;
+                    if (scene == CSS && a.len == 42)  // along the top row, by the seed
+                        x += (signed char)((cfg.autoSeed * (p ? 37 : 23)) % 60 * (p ? -1 : 1));
+                }
+            }
+        }
+        const u32 w[6] = {b, b, b, b & ~prev[p], prev[p] & ~b, b & ~prev[p]};  // held x3, pressed, let go, pressed
+        memcpy(pads[p], w, sizeof(w));
+        prev[p] = b;
+        pads[p][0x30] = (unsigned char)x;
+        pads[p][0x31] = (unsigned char)y;
+        pads[p][0x34] = b & L ? 0x96 : 0;
+        pads[p][0x35] = b & R ? 0x96 : 0;
+    }
+    memcpy((void*)SLOTS, pads, sizeof(pads));
+    PR_IRQ_RESTORE(level);
+    const u32 sys = *(volatile u32*)0x805A0040;  // gfPadSystem: the pads from the slots, not the thread's queue
+    if (okAddr(sys))
+        *(volatile unsigned char*)(sys + 0x34) &= ~0x08;
+}
+}  // namespace autoplay
+
 namespace rbt {
 const u32 GAME_FRAME = 0x901812A4;  // g_GameFrame.frameCounter
 const u32 PAD_SLOTS = 0x805BAD00, PAD_SLOTS_SIZE = 0x200;
 const u32 PAD_SYSTEM = 0x805A0040, PAD_FROM_QUEUE = 0x08;  // gfPadSystem*; +0x34 bit 0x08: pads from the queue
-const u32 START = 150, FIRST = 300, EVERY = 30, DEPTHS = 4, DIFFS = 6, GAPS = 4;
-// gfApplication's main loop at each logic step's gameProc call: r19 the step, r24 the pass's steps. A pass
-// of more than one step clears the pad system's per-pass state after its first step (the call at
-// AT_CLEAR), as its steps share one pad sample; a re-run's steps each have their own frame's pads, as
-// passes of one step do, so a re-run pass leaves that call out.
-const u32 AT_STEP = 0x80017350, AT_STEP_WORD = 0x7EE3BB78, AT_CLEAR = 0x80017374, AT_CLEAR_WORD = 0x480142B9;
-// Brawl frees an effect slot one logic step after a draw has seen it end. ecMgr (g_ecMgr) has slots of
-// 0x84 bytes (array +0x60, in use from +0x70 to +0x74 inclusive, +0x6C slots in use; a slot's +0x7C is
-// set while in use, +0x24 its state). Logic moves a slot whose effects have all ended from state 1 to 2
-// (0x80061944, at 0x80062120). Only the draw moves 2 to 3: ecMgr's render 0x8005F668 calls 0x8006271C
-// on each slot in use, from the effect draw of scene layer 4 (0x8000E214 -> 0x8005B838 with layer 1, if
-// the layer's flags have 0x20). The next logic step frees a slot in state 3 (0x80061944 -> 0x80062734:
-// its efParticles are deleted, its model destroyed, its blocks freed), and the step after that nw4r::ef's
-// garbage collection (0x8005C2B0, from 0x80017754) frees the effects themselves. A re-run of K steps
-// that draws once frees them up to K-1 steps late, so later effects get other memory and the effect
-// lists another order: the divergence Brawl Online's Phase 28 put down to nw4r::ef. Between a re-run's
-// steps, efStep does to game state what that draw would have done: each in-use slot in state 2 goes to
-// 3, and the effect draw manager's particle count (+0x138) is reset when its layer 1 list is empty
-// (0x8005B838 at 0x8005BB18). Everything else the effect draw writes is put back before it returns
-// (efParticle's interpolated draw 0x8005CE70, the sword trails 0x800662D4) or is read only by the draw.
-const u32 EC_MGR = 0x805A0148, EF_DRAW = 0x805A0110, SCENE_ROOT = 0x8059FF80;  // g_ecMgr, efDrawMgr*, g_gfSceneRoot
-const u32 LAYER4_FLAGS = 0x399 + 4 * 0x18;                                       // bit 0x20: layer 4's effects are drawn
+const u32 START = 150, FIRST = 300, EVERY = 30, DEPTHS = 4, KINDS = 2, DIFFS = 6;
+// The main loop's words a run 2 changes: the call that starts a draw (it waits for a frame buffer) and the
+// one that ends it.
+struct Patch {
+    u32 at, was, to;
+};
+const Patch PATCHES[2] = {{0x80017420, 0x4800C6C5, 0x60000000}, {0x800174F0, 0x4800C781, 0x60000000}};
 enum { IDLE, RUN1, RUN2 };
 bool on, tried, padsHeld, reset;
 char why[112];
-u32 startFrame, phase, S, K, done, nextAt, depth, sum1, aborted, hooked;
-u32 multi;            // the next pass's logic steps: a window's re-run (0: as the game counts them)
-u32 stepAt, steps;    // the pass's first step's tick, its steps
-bool rerun;           // this pass is a re-run
-u32 mode;             // this window's run 2: 0 one pass with efStep, 1 one pass without, 2 one step a pass, no draws
-u32 app;              // gfApplication (r23 at the step hook)
-bool noDraw;          // this pass goes through Brawl's pass without a draw
-int drawBit = -1;     // gfApplication+0xED's bit 0x10 before the test set it (-1: not set by the test)
-u32 pathAt;           // a pass without a draw: its path's start (the render call), timed to where the paths meet
-const u32 HEAP_PAGE = 0x80494000;  // g_HeapInfos's page: run 1's copy, to show where a difference is
-u32 heapPage[1024];
+u32 startFrame, phase, S, K, kind, done, nextAt, depth, sum1, aborted;
+bool noDraw;       // this pass is a run 2's
+u32 drawn;         // run 2 passes that drew all the same (r0 not where it should be)
+u32 passAt, pathAt, restoreAt, restored;  // ticks: a run 2 pass's start, its path without a draw; the restore's ends
 unsigned char pads[DEPTHS][PAD_SLOTS_SIZE] __attribute__((aligned(32)));
 unsigned char held[PAD_SLOTS_SIZE] __attribute__((aligned(32))), fresh[PAD_SLOTS_SIZE] __attribute__((aligned(32)));
 volatile u32 holding;
@@ -2008,13 +2137,13 @@ struct Timed {
     u32 n, sum, max;  // ticks
 };
 struct Depth {
-    u32 tried, same, sumDiff, pageDiff, skipped;
-    Timed restore, resim;
-    u32 pages, marked;  // marked: effect slots efStep moved to state 3
+    u32 tried, differ, skipped;
+    Timed restore, whole;  // whole: the restore and run 2, to the loop top after it
 };
-Depth by[3][DEPTHS];  // [mode][K - 1]
-Timed capDrawn, logic, noDrawPath;  // captures; one logic step of a pass that makes one; Brawl's path without a draw
-char diffs[DIFFS][400];
+Depth by[KINDS][DEPTHS];  // [kind][K - 1]
+Timed logic[KINDS], path[KINDS];  // a run 2 pass: loop top to render call; its path without a draw
+u32 badCaptures, badRestores;
+char diffs[DIFFS][100];
 u32 nDiffs;
 
 void timed(Timed& x, u32 t)
@@ -2043,135 +2172,83 @@ void onPad()
     }
 }
 
-// What the draw between two logic steps does to game state (see EC_MGR). Returns the slots moved: a
-// report of 0 everywhere means the code was not the one read (the two words checked) or never needed.
-u32 efStep()
+// The render call. The main loop has just read the byte with the bit into r0 (the hook runs the
+// instruction it replaced first), so the bit is set there: r0 is kept right below r3-r31. true: a
+// pass without a draw.
+bool onRender(unsigned* r)
 {
-    if (*(volatile u32*)0x8005F6BC != 0x48003061 || *(volatile u32*)0x80062728 != 0x38000003)
-        return 0;  // ecMgr's render calling 0x8006271C, and its "li r0, 3"
-    const u32 root = *(volatile u32*)SCENE_ROOT;
-    if (!okAddr(root) || !(*(volatile unsigned char*)(root + LAYER4_FLAGS) & 0x20))
-        return 0;  // the draw would not reach ecMgr's render either
-    const u32 dm = *(volatile u32*)EF_DRAW;
-    if (okAddr(dm) && !*(volatile u32*)(dm + 0x108 + 0xC))
-        *(volatile u32*)(dm + 0x138) = 0;
-    const u32 ec = *(volatile u32*)EC_MGR;
-    if (!okAddr(ec) || !*(volatile u32*)(ec + 0x6C) || !okAddr(*(volatile u32*)(ec + 0x60)))
-        return 0;
-    u32 n = 0, i = *(volatile u32*)(ec + 0x70);
-    const u32 end = *(volatile u32*)(ec + 0x74);
-    for (u32 s = *(volatile u32*)(ec + 0x60) + i * 0x84; i <= end; ++i, s += 0x84)
-        if (*(volatile u32*)(s + 0x7C) && *(volatile u32*)(s + 0x24) == 2) {
-            *(volatile u32*)(s + 0x24) = 3;
-            ++n;
+    if (noDraw) {
+        timed(logic[kind], OSGetTick() - passAt);
+        if (r && okAddr(r[23 - 3]) && r[-1] == *(const unsigned char*)(r[23 - 3] + 0xED))
+            r[-1] |= 0x10;
+        else {
+            noDraw = false;
+            ++drawn;
         }
-    return n;
+    }
+    if (snapOn())
+        snapDraw(false);
+    pathAt = OSGetTick();
+    return noDraw;
 }
 
-// Each logic step: a re-run pass makes K steps (the count is read again after each step), each with its
-// frame's pads, and before each step after the first, efStep stands in for the draw the first run made
-// there. From the first step to the render call is timed.
-void onStep(unsigned* r)
+// Where the main loop's two render paths meet (0x80017470).
+bool onDone()
 {
-    if (!r)
-        return;
-    const u32 i = r[19 - 3];
-    if (!i) {
-        stepAt = OSGetTick();
-        app = r[23 - 3];
-        rerun = multi != 0;
-        if (multi) {
-            r[24 - 3] = multi;
-            plugHost->writeCode(AT_CLEAR, 0x60000000);
-        }
-        multi = 0;
-        steps = r[24 - 3];
-    } else if (rerun && mode == 0) {
-        by[0][K - 1].marked += efStep();
-    }
-    if (rerun && padsHeld && i < DEPTHS) {
-        const int level = PR_IRQ_OFF();
-        memcpy(held, pads[i], PAD_SLOTS_SIZE);
-        memcpy((void*)PAD_SLOTS, held, PAD_SLOTS_SIZE);
-        PR_IRQ_RESTORE(level);
-        const u32 sys = *(volatile u32*)PAD_SYSTEM;
-        if (okAddr(sys))
-            *(volatile unsigned char*)(sys + 0x34) &= ~PAD_FROM_QUEUE;
-    }
+    if (noDraw)
+        timed(path[kind], OSGetTick() - pathAt);
+    if (snapOn())
+        snapDraw(true);
+    return noDraw;
 }
-void onRender()
+
+void patch(bool in)
 {
-    if (!snapOn() || !stepAt)
-        return;
-    const u32 t = OSGetTick() - stepAt;
-    if (noDraw && okAddr(app)) {  // just before the main loop reads the bit
-        volatile unsigned char* b = (volatile unsigned char*)(app + 0xED);
-        drawBit = *b & 0x10;
-        *b |= 0x10;
-        pathAt = OSGetTick();
-        timed(by[2][K - 1].resim, t);
-    } else if (rerun) {
-        timed(by[mode][K - 1].resim, t);
-        plugHost->writeCode(AT_CLEAR, AT_CLEAR_WORD);
-    }
-    else if (steps == 1)
-        timed(logic, t);
-    rerun = false;
-    stepAt = 0;
+    for (u32 i = 0; i < 2; ++i)
+        plugHost->writeCode(PATCHES[i].at, in ? PATCHES[i].to : PATCHES[i].was);
 }
 
 void begin()
 {
     on = cfg.rollbackTest && !sessionMode() && (!cfg.timing || !(prMatch & 1));
-    tried = reset = false;
+    tried = reset = noDraw = false;
     phase = IDLE;
     holding = 0;
     nextAt = FIRST;
-    depth = aborted = nDiffs = startFrame = 0;
+    depth = aborted = drawn = nDiffs = startFrame = badCaptures = badRestores = kind = 0;
+    K = 1;
     why[0] = 0;
     padsHeld = !cfg.record && prAt[0];  // record mode: PPS1 drives the pads from the frame number
     memset(by, 0, sizeof(by));
-    memset(&capDrawn, 0, sizeof(capDrawn));
-    memset(&logic, 0, sizeof(logic));
-    memset(&noDrawPath, 0, sizeof(noDrawPath));
-    pathAt = 0;
-    multi = 0;
-    rerun = false;
-    if (on && !hooked && plugHost && plugHost->version >= 7)
-        hooked = 2 | (*(volatile u32*)AT_STEP == AT_STEP_WORD && *(volatile u32*)AT_CLEAR == AT_CLEAR_WORD &&
-                      hookSafe(AT_STEP, onStep));
-    if (on && !(hooked & 1)) {
+    memset(logic, 0, sizeof(logic));
+    memset(path, 0, sizeof(path));
+    bool ok = plugHost && plugHost->version >= 7 && prAt[1] && prAt[4];
+    for (u32 i = 0; i < 2; ++i)
+        ok = ok && *(volatile u32*)PATCHES[i].at == PATCHES[i].was;
+    if (on && !ok) {
         on = false;
         logLine("rollback self-test: off (the main loop is not the one expected, or no hooks)");
     }
 }
 
-// Where the main loop's two render paths meet (0x80017470): a pass without a draw, its path's time.
-void onDone()
+// The window is over: the next one's kind from here on, so that its captures have settled by then.
+void idle(u32 f)
 {
-    if (pathAt)
-        timed(noDrawPath, OSGetTick() - pathAt);
-    pathAt = 0;
-}
-
-// The draw bit back as it was (at the loop top after a pass without a draw).
-void drawBack()
-{
-    if (drawBit >= 0 && okAddr(app)) {
-        volatile unsigned char* b = (volatile unsigned char*)(app + 0xED);
-        *b = (unsigned char)((*b & ~0x10) | drawBit);
-    }
-    drawBit = -1;
-    noDraw = false;
+    if (phase == RUN2)
+        patch(false);
+    phase = IDLE;
+    holding = 0;
+    nextAt = f + EVERY;
+    kind = depth / DEPTHS % KINDS;
+    snapLogicOnly(kind != 0);
 }
 
 void stop()
 {
-    drawBack();
-    holding = 0;
+    noDraw = false;
     if (phase != IDLE)
         ++aborted;
-    phase = IDLE;
+    idle(0);
     snapStop();
 }
 
@@ -2180,7 +2257,8 @@ void top()
 {
     if (!on)
         return;
-    drawBack();
+    const u32 now = OSGetTick();
+    noDraw = false;
     BoMem m;
     memset(&m, 0, sizeof(m));
     m.r.ptr = prRead;
@@ -2199,91 +2277,58 @@ void top()
         stop();
         return;
     }
-    if (phase == RUN1 && f == S + K) {  // run 1 done: the state as it is, then back to the start
+    Depth& d = by[kind][K - 1];
+    if (phase == RUN1 && f == S + K) {  // run 1 done: back to the start
         sum1 = checksum();
-        snapMark();
-        memcpy(heapPage, (const void*)HEAP_PAGE, sizeof(heapPage));
-        const u32 t = OSGetTick();
-        const int r = snapRestore(S);
-        Depth& d = by[mode][K - 1];
+        restoreAt = OSGetTick();
+        const int level = PR_IRQ_OFF();
+        const int r = snapRestore();
+        restored = OSGetTick() - restoreAt;
+        if (r >= 0 && K == DEPTHS)
+            badRestores += snapVerify();
+        PR_IRQ_RESTORE(level);
         if (r < 0) {
             ++d.skipped;
-            phase = IDLE;
-            nextAt = f + EVERY;
+            idle(f);
         } else {
-            timed(d.restore, OSGetTick() - t);
-            d.pages += (u32)r;
+            timed(d.restore, restored);
             phase = RUN2;
+            patch(true);
             done = 0;
             f = *(volatile u32*)GAME_FRAME;
-            multi = mode == 2 ? 0 : K;
+            restoreAt = OSGetTick();
         }
-    } else if (phase == RUN2 && f == S + K) {  // run 2 done: the same state again?
-        u32 bad[8], extra = 0;
-        const u32 sum2 = checksum(), nb = snapCheck(bad, 8, &extra);
-        Depth& d = by[mode][K - 1];
-        if (sum2 == sum1 && !nb && !extra) {
-            ++d.same;
-        } else {
-            d.sumDiff += sum2 != sum1;
-            d.pageDiff += nb || extra;
-            if (sum2 != sum1 && nDiffs < DIFFS) {  // only checksum differences: the page-only ones are known
-                char* o = diffs[nDiffs++];
-                o += sprintf(o, "frame %u, %u back, kind %u: checksum %08x then %08x; pages different %u (written only in "
-                                "the re-run %u):",
-                             S, K, mode, sum1, sum2, nb, extra);
-                for (u32 k = 0; k < nb && k < 8; ++k)
-                    o += sprintf(o, " %08x %s", bad[k], snapGroup(bad[k]));
-                o += sprintf(o, "; %08x differs at", HEAP_PAGE);
-                for (u32 k = 0, n = 0; k < 1024 && n < 8; ++k)
-                    if (heapPage[k] != ((const u32*)HEAP_PAGE)[k]) {
-                        o += sprintf(o, " +%03x", k * 4);
-                        ++n;
-                    }
-            }
+    } else if (phase == RUN2 && f == S + K) {  // run 2 done: the same again?
+        timed(d.whole, restored + now - restoreAt);
+        const u32 sum2 = checksum();
+        if (sum2 != sum1) {
+            ++d.differ;
+            if (nDiffs < DIFFS)
+                sprintf(diffs[nDiffs++], "frame %u, %u back, kind %u: checksum %08x then %08x", S, K, kind, sum1, sum2);
         }
-        phase = IDLE;
-        nextAt = f + EVERY;
+        idle(f);
     }
     if (phase != IDLE && f != S + done) {  // paused or a second logic step: the window is dropped
         ++aborted;
-        phase = IDLE;
-        nextAt = f + EVERY;
-    }
-    // The loop top's capture: every frame of a window, between windows every 1, 2, 4 or 8 frames (by the
-    // window).
-    const u32 g = depth / DEPTHS % GAPS, last = snapNewest();
-    if (phase != RUN2 && last != f && (phase == RUN1 || f >= nextAt || (f - last) >> g)) {
-        const u32 t = OSGetTick();
-        if (snapCapture(f))
-            timed(capDrawn, OSGetTick() - t);
-    }
-    if (phase == IDLE && f >= nextAt && snapNewest() == f) {
-        phase = RUN1;
-        S = f;
-        K = depth % DEPTHS + 1;
-        mode = depth / DEPTHS % 3;  // rounds of 1-4 frame windows, each kind of run 2 in turn
-        ++depth;
-        done = 0;
-        ++by[mode][K - 1].tried;
+        idle(f);
     }
     if (phase == IDLE) {
-        holding = 0;
-        return;
+        const bool check = f >= nextAt && depth % DEPTHS + 1 == DEPTHS;
+        const int level = PR_IRQ_OFF();
+        const bool ok = snapCapture(f);
+        if (ok && check)
+            badCaptures += snapVerify();
+        PR_IRQ_RESTORE(level);
+        if (!ok || f < nextAt)
+            return;
+        phase = RUN1;
+        S = f;
+        K = depth++ % DEPTHS + 1;
+        done = 0;
+        ++by[kind][K - 1].tried;
     }
-    // A window's pass: in run 1 its pads kept and one logic step; run 2 is one pass of K steps, each
-    // given its pads by the step hook.
-    if (phase == RUN2 && mode != 2) {
-        done = K;
-        if (plugHost->paceOnce)
-            plugHost->paceOnce();
-        return;
-    }
-    if (phase == RUN2) {  // one step a pass, no draws: each step its frame's pads, efStep for the draw left out
-        noDraw = true;
-        if (done)
-            by[2][K - 1].marked += efStep();
-    }
+    // A window's pass: one logic step with its frame's pads, in run 1 kept.
+    noDraw = phase == RUN2;
     if (padsHeld) {
         const int level = PR_IRQ_OFF();
         if (phase == RUN2)
@@ -2302,95 +2347,79 @@ void top()
     if (plugHost->paceOnce)
         plugHost->paceOnce();
     ++done;
+    passAt = OSGetTick();
 }
 
-u32 us(u32 ticks) { return ticks / 243 * 4; }
-// "avg / max ms" of a Timed, into o
-char* putTimed(char* o, const Timed& x)
+// Ticks as "12.34" ms, over n
+struct Ms {
+    char t[12];
+};
+Ms ms(u32 ticks, u32 n)
 {
-    const u32 a = x.n ? us(x.sum / x.n) : 0, m = us(x.max);
-    return o + sprintf(o, "%u, avg %u.%02u ms, max %u.%02u ms", x.n, a / 1000, a % 1000 / 10, m / 1000, m % 1000 / 10);
+    const u32 us = n ? ticks / n / 243 * 4 + ticks / n % 243 * 4 / 243 : 0;
+    Ms x;
+    sprintf(x.t, "%u.%02u", us / 1000, us % 1000 / 10);
+    return x;
 }
 
 void report()
 {
     if (!on)
         return;
-    stop();
-    char path[64], line[400];
-    sprintf(path, "%sppw_rollback_%u.txt", MOD_PATCH_DIR, prMatch);
-    void* f = FAFopen(path, "w");
-    sprintf(line, "Peak+ rollback self-test, match %u since boot.", prMatch);
+    if (snapOn())
+        stop();
+    char path_[64], line[400];
+    sprintf(path_, "%sppw_rollback_%u.txt", MOD_PATCH_DIR, prMatch);
+    void* f = FAFopen(path_, "w");
+    sprintf(line, "Peak+ rollback self-test 2, match %u since boot. Times in ms, avg / max.", prMatch);
     prLine(f, line);
     const SnapStats& s = snapStats();
     if (!startFrame) {
         sprintf(line, "engine: not started: %s", why[0] ? why : "the match ended before game frame 150");
         prLine(f, line);
     } else {
-        static const char* const MODES[3] = {
-            "off", "first-write faults and C bits",
-            "C bits only (no protection fault came: first writes are found late, so windows that need one are skipped)"};
-        sprintf(line, "engine: started at game frame %u; written pages found by %s; pads %s; copies by %s (HID2 %08x)",
-                startFrame, MODES[s.mode % 3], padsHeld ? "held by the test" : cfg.record ? "from record mode" : "not held (no pad hook)",
-                s.dma ? "the locked cache's DMA" : "the CPU (the locked cache is off)", s.hid2);
+        sprintf(line, "engine: from game frame %u; mode %u (1 first-write faults, 2 C bits only); pads %s; HID2 %08x",
+                startFrame, s.mode, padsHeld ? "held" : "not held", s.hid2);
         prLine(f, line);
-        u32 b[4];
-        for (u32 i = 0; i < 4; ++i)
-            b[i] = us(s.bench[i] * 10) / 32;  // tenths of a us a page
-        sprintf(line, "copy speed at the start, us per 4 KB page (32 pages; DMA counts putting Brawl's locked cache aside "
-                      "and back): MEM1 to MEM2, CPU %u.%u, DMA %u.%u; MEM2 to MEM1, CPU %u.%u, DMA %u.%u; DMA copies not "
-                      "exact %u",
-                b[0] / 10, b[0] % 10, b[1] / 10, b[1] % 10, b[2] / 10, b[2] % 10, b[3] / 10, b[3] % 10, s.benchBad);
+        sprintf(line, "memory: page table %08x; stack %08x, main loop frame %08x; DBAT0 %08x, during %08x", s.htab, s.r1,
+                s.stackFrom, s.bats[0], s.batsSet[0]);
         prLine(f, line);
-        char* o = line + sprintf(line, "memory: data BATs before");
-        for (u32 i = 0; i < 16; i += 2)
-            o += sprintf(o, " %08x/%08x", s.bats[i], s.bats[i + 1]);
-        o += sprintf(o, "; during");
-        for (u32 i = 0; i < 16; i += 2)
-            if (s.batsSet[i] != s.bats[i])
-                o += sprintf(o, " DBAT%u %08x", i / 2, s.batsSet[i]);
-        sprintf(o, "; page table %08x (SDR1 %08x); stack %08x, main loop frame %08x", s.htab, s.sdr1, s.r1, s.stackFrom);
+        sprintf(line, "set: %u pages, %u shared with other data, %u ranges; copies: %u of %u", s.pages, s.part, s.runs,
+                s.copies, s.slots);
         prLine(f, line);
-        sprintf(line, "set: %u pages tracked (%u KB), %u of them shared with other data, from %u ranges; left out: %u pages "
-                      "in the borrowed heaps, %u below 4 MB",
-                s.pages, s.pages * 4, s.part, s.runs, s.borrowed, s.low);
+        sprintf(line, "first writes: %u, %s / %s; spurious %u, lost %u, late %u", s.faults, ms(s.faultTicks, s.faults).t,
+                ms(s.faultMax, 1).t, s.spurious, s.lost, s.late);
         prLine(f, line);
-        sprintf(line, "storage: %u copies of 4 KB (%u KB), the fewest free %u; captures dropped for room %u; pages not "
-                      "copied for room %u",
-                s.slots, s.slots * 4, s.slotsLow, s.dropped, s.full);
+        for (u32 i = 0; i < 4; ++i) {
+            const SnapOp& o = s.op[i >> 1][i & 1];
+            const u32 n = o.n ? o.n : 1;
+            sprintf(line, "%s, %s: %u, %s / %s; pages %u / %u, KB moved %u; of it finding %s, cache %s, waiting %s, hashing %s",
+                    i >> 1 ? "restores" : "captures", i & 1 ? "logic's pages" : "all pages", o.n, ms(o.ticks, n).t,
+                    ms(o.ticksMax, 1).t, o.pages / n, o.pagesMax, o.blocks / n / 4, ms(o.scan, n).t, ms(o.clean, n).t,
+                    ms(o.wait, n).t, ms(o.hash, n).t);
+            prLine(f, line);
+        }
+        sprintf(line, "telling draws' pages apart: %u, %s each; pages only a draw wrote, two of these: %u", s.draws,
+                ms(s.drawTicks, s.draws).t, s.draws ? s.drawPages * 2 / s.draws : 0);
         prLine(f, line);
-        const u32 fa = s.faults ? us(s.faultTicks / s.faults) : 0;
-        sprintf(line, "first writes: %u faults, avg %u us, max %u us; spurious %u; lost (no room for the copy) %u; found "
-                      "late %u",
-                s.faults, fa, us(s.faultMax), s.spurious, s.lost, s.late);
+        sprintf(line, "compared with their copies: %u pages; wrong after a capture %u, after a restore %u (%08x)", s.verified,
+                badCaptures, badRestores, s.badAt);
         prLine(f, line);
-        const u32 cp = s.captures ? s.capPages * 10 / s.captures : 0, sc = s.captures ? us(s.scanTicks / s.captures) : 0;
-        o = line + sprintf(line, "captures: pages avg %u.%u max %u, finding them avg %u.%02u ms; at drawn passes ", cp / 10,
-                           cp % 10, s.capPagesMax, sc / 1000, sc % 1000 / 10);
-        putTimed(o, capDrawn);
-        prLine(f, line);
-        putTimed(line + sprintf(line, "logic of a pass that makes one step (its first step to the render call): "), logic);
-        prLine(f, line);
-        putTimed(line + sprintf(line, "Brawl's path without a draw (render call to where the paths meet), kind 2 passes: "),
-                 noDrawPath);
-        prLine(f, line);
-        prLine(f, "windows by frames rolled back: tried, the same, checksum different, pages different, skipped (no "
-                  "capture that old, or a page with no earlier copy); restores, pages written back avg");
-        static const char* const KIND[3] = {"one pass, effect step", "one pass, no effect step (control)",
-                                            "one step a pass, no draws, effect step"};
-        for (u32 m = 0; m < 3; ++m)
-            for (u32 k = 0; k < DEPTHS; ++k) {
-                const Depth& d = by[m][k];
-                o = line + sprintf(line, "  %u back, kind %u (%s): %u, %u, %u, %u, %u; restores ", k + 1, m, KIND[m],
-                                   d.tried, d.same, d.sumDiff, d.pageDiff, d.skipped);
-                o = putTimed(o, d.restore);
-                o += sprintf(o, ", pages %u; re-run (to the render call%s) ", d.restore.n ? d.pages / d.restore.n : 0,
-                             m == 2 ? ", each pass" : "");
-                o = putTimed(o, d.resim);
-                sprintf(o, "; effect slots moved to state 3 between steps %u", d.marked);
+        for (u32 k = 0; k < KINDS; ++k) {
+            static const char* const KIND[KINDS] = {"all pages", "logic's pages"};
+            sprintf(line, "kind %u (%s): a re-run pass's logic %s / %s, its path without a draw %s / %s", k, KIND[k],
+                    ms(logic[k].sum, logic[k].n).t, ms(logic[k].max, 1).t, ms(path[k].sum, path[k].n).t, ms(path[k].max, 1).t);
+            prLine(f, line);
+            for (u32 i = 0; i < DEPTHS; ++i) {
+                const Depth& d = by[k][i];
+                sprintf(line, "  %u back: %u windows, checksum different %u, skipped %u; restore %s / %s; restore and re-run %s / %s",
+                        i + 1, d.tried, d.differ, d.skipped, ms(d.restore.sum, d.restore.n).t, ms(d.restore.max, 1).t,
+                        ms(d.whole.sum, d.whole.n).t, ms(d.whole.max, 1).t);
                 prLine(f, line);
             }
-        sprintf(line, "windows dropped (paused, or two logic steps in one pass): %u", aborted);
+        }
+        sprintf(line, "windows dropped (paused, or not one logic step in a pass): %u; re-run passes that drew: %u", aborted,
+                drawn);
         prLine(f, line);
         for (u32 i = 0; i < nDiffs; ++i)
             prLine(f, diffs[i]);
@@ -2654,6 +2683,7 @@ void mainStep()
 #ifdef PPS3_DEBUG
     prTop();
 #ifdef PPS3_SELFTEST
+    autoplay::top();
     rbt::top();
 #endif
     step();

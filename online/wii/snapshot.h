@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 RJW34
 //
-// snapshot.h: saving and restoring the game's state on the Wii's own CPU, frame by frame, the way
-// rolling back a frame needs. Nothing here knows about the network: a caller captures at each loop
-// top and restores to an earlier capture when it wants a frame again.
+// snapshot.h: saving and restoring the game's state on the Wii's own CPU, the way rolling back a frame
+// needs. Nothing here knows about the network: a caller captures at a loop top, before a frame it is
+// not sure of, and restores to that capture when it wants the frame again.
 //
 // The state is Brawl Online's rollback set (its heaps by name, its fixed ranges in the game's data,
 // the data and bss of every loaded module but ours), less the heaps a 1v1 leaves empty, which hold
@@ -11,10 +11,10 @@
 //   - during a match the game's memory above the first 4 MB is reached through a page table
 //     instead of the BATs, so the CPU marks each page it writes (the PTE's C bit);
 //   - every page of the state starts write-protected: its first write faults once, and that fault
-//     copies the page as it was (the base), so only pages the match ever writes take room;
-//   - a capture copies the pages written since the last one, keeping the older copy as that
-//     capture's undo record; a restore writes the newest copies back and then the undo records of
-//     every later capture, each page once.
+//     copies the page as it was, so only pages the match ever writes take room;
+//   - there is one copy of each of those pages, the state at the last capture. A capture or a restore
+//     looks only at the pages written since then, and moves only the 256-byte blocks of them that
+//     differ (each block's hash is kept with its copy).
 // The storage is borrowed for the match from the fighter 3 and 4 heaps (resources, second
 // resources and instances), which must be empty when the engine starts; it is all given back when
 // it stops. No game memory is ever written except by a restore.
@@ -29,21 +29,25 @@ typedef unsigned int u32;
 // a restore can still be checked).
 enum { SNAP_OFF = 0, SNAP_FAULTS = 1, SNAP_CBITS = 2 };
 
+// Captures or restores, added up; times in ticks.
+struct SnapOp {
+    u32 n, ticks, ticksMax, pages, pagesMax, blocks;  // blocks: of 256 bytes, that differed and were moved
+    // Of the time: finding the written pages, writing their lines out of the data cache, waiting for the
+    // DMA, hashing.
+    u32 scan, clean, wait, hash;
+};
 struct SnapStats {
     u32 mode;
     u32 pages, part, runs, low, borrowed;  // state pages tracked; of them shared with other data; ranges; left out
-    u32 slots, slotsFree, slotsLow, slotsLocked;  // 4 KB copies: in all, free now, the fewest free, held by copies
+    u32 slots, copies;                     // 4 KB copies there is room for, and in use at the end
     u32 htab, sdr1, sr8, sr9, r1, stackFrom;      // the page table's address, SDR1, the segments' VSIDs, our stack, the main loop's frame
     u32 bats[16], batsSet[16];                    // DBAT0-7 (upper, lower) before and during
     u32 faults, faultTicks, faultMax, lost, spurious;
-    u32 captures, capPages, capPagesMax, capTicks, capTicksMax, scanTicks;
-    u32 restores, resPages, resPagesMax, resTicks, resTicksMax;
-    u32 late, dropped, full;  // pages found written with no earlier copy; captures dropped for room; captures refused
-    u32 dma, hid2;            // copies by the locked cache's DMA (1) or by the CPU (0); HID2 at the start
-    // At the start, 32 pages each (free copies written, the game's pages only read), in ticks: from MEM1 to
-    // MEM2 by the CPU and by DMA, from MEM2 to MEM1 by the CPU and by DMA (DMA with Brawl's locked cache
-    // kept aside and put back); and the DMA's copies that were not exact.
-    u32 bench[4], benchBad;
+    u32 late;                 // pages found written with no copy from before
+    u32 hid2, captures;
+    SnapOp op[2][2];          // [captures, restores][every written page, those the logic wrote (snapLogicOnly)]
+    u32 draws, drawPages, drawTicks;  // snapDraw's calls, the pages only draws wrote, its time
+    u32 verified, badAt;      // pages snapVerify compared; the last one that differed
 };
 
 // Starts the engine for this match. false, with the reason in `why` (at least 96 bytes), when it
@@ -52,24 +56,21 @@ bool snapStart(char* why);
 void snapStop();
 bool snapOn();
 const SnapStats& snapStats();
-// Captures the state now, as `tag` (the caller's frame). false: no room even after dropping the
-// oldest captures.
+// Captures the state now, as `tag` (the caller's frame), in place of the last capture. false: the engine
+// lost a page (no room for a copy) and is off for the match.
 bool snapCapture(u32 tag);
-// The newest capture's tag (~0u: none) and how many are held.
-u32 snapNewest();
-u32 snapHeld();
-// Back to the capture `tag`; the later captures are dropped. Returns the pages written back, or -1
-// when there is no such capture, -2 when it was restored but a page written since then had no copy
-// from before (only without first-write faults), -3 when the engine lost a page (no room for a
-// first copy) and restores are off for the match.
-int snapRestore(u32 tag);
+u32 snapTag();  // the capture's tag (~0u: none)
+// Back to the capture. Returns the pages looked at, or -1 when there is no capture, -2 when a page
+// written since then had no copy from before (only without first-write faults).
+int snapRestore();
+// Leaves out the pages only a draw has written: no logic reads what a draw writes, and the next draw
+// writes it again. The caller says when each draw starts and ends (snapDraw).
+void snapLogicOnly(bool on);
+void snapDraw(bool end);
 
-// For checking a restore: a hash of every page that has a copy (the pages the match has written),
-// over the bytes of the state only. snapMark keeps them; snapCheck hashes again and compares. It
-// returns the pages that differ, puts the first `cap` of their addresses in `bad`, and the pages
-// with a copy now that had none at the mark in `*extra`.
-u32 snapMark();
-u32 snapCheck(u32* bad, u32 cap, u32* extra);
+// For checking: the pages of the last capture or restore that differ from their copy, over the state's
+// bytes (right after it, before the game runs on).
+u32 snapVerify();
 // The name of the part of the state an address is in ("Effect", "DOL ranges", ...).
 const char* snapGroup(u32 addr);
 
