@@ -1023,6 +1023,33 @@ void poll()
 // again every frame, so the hook goes on P+'s code's first instruction instead (`lhz r0,0x1A(r3)`,
 // checked). With PPS1's hooks (PpwHost version 7); tried each step until P+'s branch is there.
 const u32 STAGE_FILE_LOAD = 0x80949C20;
+// PpwHost::hookAt with the hook written out of the data cache, interrupts off until it is: sy_core writes
+// the patched word and its stub through the data cache and flushes neither, so code running hot (a hook
+// put in mid-match) can jump to a stub whose instructions are not in memory yet. A Wii then runs
+// whatever was there before; Dolphin keeps its caches coherent and never shows it.
+int hookSafe(u32 at, void (*fn)(unsigned*))
+{
+    typedef int (*IrqOff)();
+    typedef void (*IrqOn)(int);
+    typedef void (*Cache)(void*, u32);
+    const Cache dcFlush = (Cache)0x801D76E8, icInvalidate = (Cache)0x801D77CC;  // DCFlushRange, ICInvalidateRange
+    const int level = ((IrqOff)0x801DCF10)();                                     // OSDisableInterrupts
+    const int ok = plugHost->hookAt(at, fn);
+    if (ok) {
+        const u32 b = *(volatile u32*)at;
+        if ((b & 0xFC000003) == 0x48000000) {  // to sy_core's stub: the original instruction and 12 more
+            int off = (int)(b & 0x03FFFFFC);
+            if (off & 0x02000000)
+                off -= 0x04000000;
+            dcFlush((void*)(at + (u32)off), 13 * 4);
+            icInvalidate((void*)(at + (u32)off), 13 * 4);
+        }
+        dcFlush((void*)at, 4);
+        icInvalidate((void*)at, 4);
+    }
+    ((IrqOn)0x801DCF38)(level);  // OSRestoreInterrupts
+    return ok;
+}
 const u32 PP_STAGE_FILE_FIRST = 0xA003001A;
 void onStageFileLoad(unsigned*)
 {
@@ -1044,7 +1071,7 @@ void hookStageFileLoad()
     const u32 at = STAGE_FILE_LOAD + (u32)off;
     stageFileTries = 3601;  // one look at P+'s code: hooked or left alone for this boot
     const bool ok = at >= 0x80000000 && at < 0x81800000 && *(volatile u32*)at == PP_STAGE_FILE_FIRST &&
-                    plugHost->hookAt(at, onStageFileLoad);
+                    hookSafe(at, onStageFileLoad);
     OSReport("[PPWNET] stage file load: %s P+'s code at %08x\n", ok ? "hooked" : "did not hook", at);
 }
 #ifdef PPS3_DEBUG
