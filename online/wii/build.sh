@@ -46,6 +46,9 @@ FLAGS="-target powerpc-gekko-ibm-kuribo-eabi -nostdlib -nodefaultlibs -ffreestan
 # PPS3_RBT=1 with PPS3_DEBUG=1: the rollback test build, without the session's log, journal and test latency
 # (online-only debugging), which leaves room for the self-test.
 [ "${PPS3_DEBUG:-0}" = 1 ] && [ "${PPS3_RBT:-0}" = 1 ] && FLAGS="$FLAGS -DPPS3_RBT"
+# PPS3_TESTLINK=1: a release build with the test latency ("testLatencyMs" and the like; session.h)
+# and the snapshot engine's fallback for a Dolphin, which raises no write faults.
+[ "${PPS3_TESTLINK:-0}" = 1 ] && [ "${PPS3_DEBUG:-0}" != 1 ] && FLAGS="$FLAGS -DPPS3_TESTLINK"
 # PPW_MEMTEST=1 sh build.sh: the memory test build (session.cpp), padded by PPW_MEMTEST_PAD bytes.
 [ "${PPW_MEMTEST:-0}" = 1 ] && FLAGS="$FLAGS -DPPW_MEMTEST -DPPW_MEMTEST_PAD=${PPW_MEMTEST_PAD:-160000}"
 # The modules run from the Network heap in MEM2, more than 32 MB from the game's code in MEM1: a call

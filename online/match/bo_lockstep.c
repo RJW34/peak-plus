@@ -169,6 +169,7 @@ void bo_ls_on_msg(BoLockstep *ls, const BoGekkoMsg *m, uint32_t now_ms)
 			if (m->u.ack.frame_advantage > ls->adv_max)
 				ls->adv_max = m->u.ack.frame_advantage;
 			ls->adv_sum += m->u.ack.frame_advantage;
+			ls->adv_last = m->u.ack.frame_advantage;
 			++ls->adv_n;
 		}
 		break;

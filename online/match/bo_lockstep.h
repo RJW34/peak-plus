@@ -92,6 +92,7 @@ typedef struct {
 	int32_t adv_min, adv_max;   /* the remote's reported frame advantage (a signed byte) */
 	int32_t adv_sum;            /* its sum over adv_n acks, for the mean */
 	uint32_t adv_n;
+	int32_t adv_last;           /* the last one */
 	int32_t rtt_ms;             /* last NetworkHealth round trip (-1 unknown) */
 } BoLockstep;
 

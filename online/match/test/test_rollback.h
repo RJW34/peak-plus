@@ -74,7 +74,35 @@ struct RbSide
   std::vector<Ran> ran;
   std::map<int32_t, uint64_t> read_at;
   uint32_t slow_us = 0;  // a drawn frame's extra
-  int stall_at = 0, slow_clock = 0;
+  int stall_at = 0, slow_clock = 0, slow_pc = 0;
+  // Brawl Online's Dolphin (GameplaySession.cpp's HardTimeSync, UpdateTimeSync; GekkoNet's AdvantageHistory):
+  // it guesses at once, up to 7 frames, and keeps the pace by the gap that the two sides' frame advantages tell
+  bool pc = false, sees_pc = false;
+  int local_adv[26] = {}, remote_adv[26] = {}, catch_up = 0;
+  double speed = 0;
+  void PcPace(BoSession& s, int32_t f)
+  {
+    s.hold_left = 0;  // (ours, not a Dolphin's)
+    local_adv[f % 26] = s.run.head - s.run.remote_have + s.run.delay;
+    remote_adv[f % 26] = s.run.adv_last;
+    double ahead = 0;
+    for (int i = 0; i < 26; ++i)
+      ahead += (local_adv[i] - remote_adv[i]) / 52.0;
+    if (f % 30 == 0 && f)
+    {
+      const double us = ahead * FRAME_US;
+      speed = us > -250 && us < 8000 ? 0 : us < 0 ? std::min(-us / (3 * FRAME_US), 1.0) * 0.01 : -std::min(us / (3 * FRAME_US), 1.0) * 0.005;
+      if (f <= 120 && us > 10000)
+        s.due += std::min((int)((us - 10000) / FRAME_US) + 1, 5) * FRAME_US;
+      if (f > 120 && us < -(FRAME_US + 10000.0))
+        catch_up = std::min((int)((-us - 10000) / FRAME_US) + 1, 3);
+    }
+    if (slow_pc)  // it has no time left to catch up with
+      speed = std::min(speed, 0.0), catch_up = 0;
+    if (catch_up && f % 5 == 0)
+      --catch_up, s.due -= FRAME_US;
+    s.due = (uint64_t)((int64_t)s.due - (int64_t)(speed * FRAME_US));
+  }
   int first_set_frame = 0, false_sets = 0;
   uint64_t started = 0, ended = 0;
   // the TV and its two picture buffers (lowlat.cpp): one is on the TV, so a picture gets the other at the
@@ -177,6 +205,10 @@ struct RbSide
     };
     side.before = [this](Side& s) {
       uint8_t pad[BO_PAD_SIZE];
+      if (pc)
+        s.s->run.adv_bias = 0;
+      if (sees_pc)
+        s.s->peer.wii = 0;
       if (s.s->phase != BO_PH_RUNNING && s.s->phase != BO_PH_START_BARRIER)
         return;
       Read(s.now, pad);
@@ -224,7 +256,14 @@ struct RbSide
       us += 300000;
     if (slow_clock && f % slow_clock == 0 && !s.s->rerun)
       ++s.s->due;
+    if (pc && !s.s->rerun)
+    {
+      PcPace(*s.s, f);
+      s.s->due += slow_pc;
+    }
     us += LOGIC_US + r.below(LOGIC_MORE_US);
+    if (pc)  // (what a Wii takes 10 ms for is next to nothing there)
+      us /= 10;
     if (s.s->rerun)
     {
       s.pass_us = us;
@@ -235,7 +274,8 @@ struct RbSide
       s.pass_us = FRAME_US;
       return;
     }
-    const uint32_t draw = DRAW_US + r.below(DRAW_MORE_US) + slow_us, gpu = GPU_US + r.below(GPU_MORE_US) + slow_us;
+    const uint32_t draw = pc ? 500 : DRAW_US + r.below(DRAW_MORE_US) + slow_us,
+                   gpu = pc ? 1000 : GPU_US + r.below(GPU_MORE_US) + slow_us;
     const uint64_t start = std::max(s.now + us, gpu_free);
     if (start + draw > s.s->due + 8000)
     {
@@ -261,6 +301,8 @@ struct RbTrouble
   int gone_at = 0;                         // switched off
   int slow_clock = 0;                      // a frame in this many takes 1 us more than the host's
   bool disc = false;                       // both games load something every second or so
+  bool pc = false;                         // the joiner is Brawl Online's Dolphin
+  int slow_pc = 0;                         // ... and its frames take so many us too long
 };
 
 int g_false_sets = 0;
@@ -274,6 +316,12 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
   p.hc.input_delay = p.jc.input_delay = -1;
   p.hc.rollback = p.jc.rollback = 4;
   p.hc.patience_us = p.jc.patience_us = PATIENCE_US;
+  if (w.pc)
+  {
+    p.jc.input_delay = 2;
+    p.jc.rollback = 7;
+    p.jc.patience_us = 0;
+  }
   p.net.r = Rng(seed * 77 + 5);
   p.net.delay_us = c.delay_us;
   p.net.jitter_us = c.jitter_us;
@@ -294,6 +342,8 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
   x[1].fail_load_at = w.fail_load_at;
   x[1].stall_at = w.stall_at;
   x[1].slow_clock = w.slow_clock;
+  x[1].slow_pc = w.slow_pc;
+  x[1].pc = x[0].sees_pc = w.pc;
   p.net.loss_pct = c.loss;
   p.Run(T0 + 60 * S + (uint64_t)c.frames * 40000, [&] {
     if (w.gone_at && p.j.s->phase == BO_PH_RUNNING && p.j.s->run.head >= w.gone_at)
@@ -333,7 +383,7 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
            "%s seed %u: %s ended '%s', game set at %d", c.name, seed, p.sides[i]->who, s.end_reason, s.game_set_frame);
     CHECKF(s.redo_differ == 0 && s.run.health_in > 0, "%s: %u frames run again differ, %u checksums came", c.name,
            s.redo_differ, s.run.health_in);
-    CHECKF(s.deepest <= 4, "%s: went back %u frames", c.name, s.deepest);
+    CHECKF(s.deepest <= (x[i].pc ? 7u : 4u), "%s: went back %u frames", c.name, s.deepest);
     const double secs = (x[i].ended - x[i].started) / 1e6, fps = s.run_frames / secs,
                  shown = 100.0 * x[i].pictures / (secs * 1e6 / (RETRACE_US3 / 3.0)),
                  latency = x[i].latency_sum / std::max<int>(1, s.run_frames - x[i].skipped) / 1000;
@@ -345,7 +395,19 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     CHECKF((s.run.guesses == 0) == (w.fail_save_at && i == 1), "%s: %s guesses %d", c.name, p.sides[i]->who, s.run.guesses);
     CHECKF(!w.disc || (x[i].reads > 20 && x[i].reads == x[1 - i].reads), "%s: %u files read, the other %u", c.name, x[i].reads,
            x[1 - i].reads);
-    if (!w.fail_save_at && !w.stall_at && !w.disc)
+    if (w.pc)
+    {
+      // no word of the pace goes to it, and what it does as well as a Dolphin is not our business
+      CHECKF(p.j.s->peer_pace.window < 0 && !p.h.s->paced && p.h.s->run.adv_bias >= 2, "%s: a pace message went, or no lead (%d)",
+             c.name, p.h.s->run.adv_bias);
+      if (print && !i)
+        std::printf("   %-34s lead %d, held back %u ms, waited %u times\n", "", s.run.adv_bias, s.held_us / 1000, s.run_waits);
+      if (i)
+        continue;
+    }
+    if (w.slow_pc)  // the match at its speed
+      CHECKF(std::fabs(fps - 1e6 / (1e6 / 59.94 + w.slow_pc)) < 0.3, "%s: %.2f frames a second", c.name, fps);
+    if (!w.fail_save_at && !w.stall_at && !w.disc && !w.slow_pc)
     {
       CHECKF(fps > (c.loss < 5 ? 59.7 : 58.0) && fps < 60.1, "%s seed %u: %.2f frames a second", c.name, seed, fps);
       CHECKF(s.run.delay <= c.max_delay, "%s seed %u: input delay %d", c.name, seed, s.run.delay);
@@ -396,6 +458,23 @@ void test_rollback()
   w.disc = false;
   w.fail_load_at = 3;
   RollbackCase({"the joiner's 3rd load fails", 2000, 4000, 3, 0, 3600, 9, 100, 0.0}, 1, true, w);
+  // Brawl Online's Dolphin on the other side: guesses as well, but no messages to keep the pace together. (Near
+  // ones: played by our session, it saves only when no guess is open, and on a far link one always is.)
+  w = {};
+  w.pc = true;
+  static const RbCase pcs[] = {
+      {"a PC: 1 ms, jitter 1.5, 1% loss", 1000, 1500, 1, 0, 3600, 0, 5, 97.0},
+      {"a PC: 5 ms, jitter 10, 3% loss", 5000, 10000, 3, 0, 3600, 0, 10, 90.0},
+      {"a PC: 25 ms, jitter 8, 2% loss", 25000, 8000, 2, 0, 3600, 0, 20, 90.0},
+  };
+  for (const auto& c : pcs)
+    for (uint32_t seed = 1; seed <= 6; ++seed)
+      RollbackCase(c, seed, seed == 1, w);
+  w.disc = true;
+  RollbackCase({"a PC: both load files, 10 ms", 10000, 4000, 1, 0, 3600, 9, 100, 0.0}, 1, true, w);
+  w.disc = false;
+  w.slow_pc = 600;
+  RollbackCase({"a PC at 57.9 frames a second", 1000, 1500, 1, 0, 3600, 0, 100, 0.0}, 1, true, w);
   w = {};
   w.gone_at = 700;
   RollbackCase({"the joiner is gone", 2000, 4000, 1, 0, 3600, 9, 100, 0.0}, 1, true, w);

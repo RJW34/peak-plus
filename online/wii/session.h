@@ -29,11 +29,14 @@ struct SessionConfig {
     int testLocalDelay;      // "testLocalDelay" (PPS3_DEBUG builds only): -1 off
     int testLead;            // "testLead" (+ "testLeadNeg"), -128 when not given
     unsigned testStage;      // "testStage" (PPS3_DEBUG builds only): the host's random stage, when in the pool
-    unsigned rollback;       // "rollback": how many frames a match with another Wii that has it too may
-                             // run ahead of the peer's input, 0-7 (0, the default: every frame waits)
-    unsigned testLatencyMs;  // "testLatencyMs" (PPS3_DEBUG builds only): each datagram held this long
+    unsigned rollback;       // "rollback": how many frames a match may run ahead of the peer's input, 0-7
+                             // (0, the default: every frame waits), with a PC or a Wii that has it too
+    unsigned testLatencyMs;  // "testLatencyMs" (PPS3_TESTLINK builds only): each datagram held this long
                              // each way, as a distant opponent's would be
     unsigned testJitterMs, testLossPct;  // and up to so much longer; so many of our datagrams lost
+    unsigned testSpikeMs, testSpikeEveryMs;  // in a match, every so often, none gets through for so long
+    unsigned testLinkGames;  // "testLinkGames": only in these games of the session (bit n: game n), default all
+    unsigned testRollbackGames;  // "testRollbackGames" (the same builds): rollback only in these, default all
     unsigned testFighter;    // the character number our player locks in, whoever was picked (0: as picked)
     unsigned testQuitFrame;  // "autoPlaySeconds" (PPS3_DEBUG builds only): our player quits the match then
     // The lobby glue (lobby.cpp): the match set up from P+'s Versus CSS and the session's lobby

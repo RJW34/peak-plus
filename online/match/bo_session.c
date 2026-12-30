@@ -1644,7 +1644,8 @@ static int barrier(BoSession *s, uint64_t now)
 			int delay = s->cfg.input_delay, lead = 0;
 			Line l = {{0}, 0};
 			/* a Peak+ Wii on the other side waits for inputs as we do: neither rolls back, so the
-			 * whole ping is input delay on both, the same on both (no lead: it could not run ahead) */
+			 * whole ping is input delay on both, the same on both (no lead: it could not run ahead).
+			 * Brawl Online's Dolphin always rolls back: it keeps its lead, and we guess what is late */
 			const int both = s->peer.wii >= 2 && s->armed;
 			if (delay < 0 && both)
 				delay = bo_rollback_delay(clamp_rtt(p));
@@ -1659,7 +1660,8 @@ static int barrier(BoSession *s, uint64_t now)
 			}
 			bo_ls_init(&s->run, s->cfg.gekko_magic, delay, (uint32_t)s->silence_us / 1000u);
 			s->run.adv_bias = lead;
-			s->run.guesses = (uint8_t)both;
+			s->run.guesses = (uint8_t)(both || (s->armed && !s->peer.wii));
+			s->paced = (uint8_t)both;
 			ls(&l, "bo_session: input delay ");
 			lu(&l, (uint32_t)delay);
 			if (lead) {
@@ -2065,13 +2067,25 @@ static void match_quality(BoSession *s, int32_t frame, uint64_t now)
  * one-way trip for the other's input in every frame, which is what a LAN leaves room for. Where it does
  * not fit into patience_us, the host raises the input delay by what is missing, and where it would fit
  * with a frame less, lowers it (the round trip known at the barrier counts the loops' own waits); the joiner
- * takes over the host's. In the first windows both take the larger one. A delay from the settings stays. */
+ * takes over the host's. In the first windows both take the larger one. A delay from the settings stays.
+ *
+ * Brawl Online's Dolphin keeps the pace by itself, to the lead it was given (UpdateTimeSync): we only run by our
+ * clock, so an input of its that comes late holds nobody up. When a third of a window's are missed, the link
+ * takes longer than it did at the barrier: a lead of a frame more, given time to be reached. At the largest one
+ * it is the PC that cannot keep full speed: when half are missed, we hold back by as much as they are late. */
 
 #define PACE_DEAD_US 800        /* closer than this is together, or than the window's own scatter tells */
 #define PACE_STEP_US 1000u      /* held back a frame, unless it takes more to be done in a window */
 #define PACE_TOGETHER_US 3000   /* only then the missed inputs are the network's */
 #define PACE_MISSED 10          /* of both windows' 32 frames */
 #define PACE_FIRST 4            /* windows */
+#define PACE_LEAD_FRAMES 60     /* half a frame, which a lead of one more comes to, at 1 % more speed */
+
+static void hold_back(BoSession *s, uint32_t us)
+{
+	s->hold_left = us;
+	s->hold_step = us / BO_PACE_WINDOW > PACE_STEP_US ? us / BO_PACE_WINDOW : PACE_STEP_US;
+}
 
 static void pace_act(BoSession *s)
 {
@@ -2083,10 +2097,8 @@ static void pace_act(BoSession *s)
 	if (p->window < 0 || p->window != q->window || p->window == s->pace_done)
 		return;
 	s->pace_done = p->window;
-	if (first > s->hold_frame && ahead > PACE_DEAD_US && ahead > s->pace_scatter) {
-		s->hold_left = (uint32_t)ahead;
-		s->hold_step = (uint32_t)ahead / BO_PACE_WINDOW > PACE_STEP_US ? (uint32_t)ahead / BO_PACE_WINDOW : PACE_STEP_US;
-	}
+	if (first > s->hold_frame && ahead > PACE_DEAD_US && ahead > s->pace_scatter)
+		hold_back(s, (uint32_t)ahead);
 	if (first <= s->delay_frame || s->cfg.input_delay >= 0)
 		return;
 	if (q->delay > want ? !is_host(s) || p->window < PACE_FIRST : !is_host(s) && p->window >= PACE_FIRST) {
@@ -2149,6 +2161,29 @@ static void pace_window(BoSession *s)
 	s->pace.missed = (uint8_t)missed;
 	s->pace.tight = (uint8_t)tight;
 	s->pace.delay = (uint8_t)s->run.delay;
+	if (!s->paced) {
+		const int32_t over = s->pace.late_us - (int32_t)s->cfg.patience_us, first = w * BO_PACE_WINDOW;
+		if (w < PACE_FIRST || first <= s->hold_frame || first <= s->delay_frame)
+			return;
+		if (s->run.adv_bias < BO_LEAD_MAX && !s->cfg.no_lead) {
+			if (missed * 3 >= BO_PACE_WINDOW) {
+				Line l = {{0}, 0};
+				++s->run.adv_bias;
+				s->delay_frame = s->run.head + PACE_LEAD_FRAMES;
+				ls(&l, "bo_session: lead now +");
+				lu(&l, (uint32_t)s->run.adv_bias);
+				ls(&l, " at frame ");
+				lu(&l, (uint32_t)s->run.head);
+				ls(&l, " (inputs too late: ");
+				lu(&l, (uint32_t)missed);
+				ls(&l, " of 16)");
+				emit(s, &l);
+			}
+		} else if (over > 0) {
+			hold_back(s, (uint32_t)over);
+		}
+		return;
+	}
 	d[0] = BO_DG_PACE;
 	d[1] = (uint8_t)s->match_index;
 	for (i = 0; i < 4; ++i) {
@@ -2166,7 +2201,7 @@ static void on_pace(BoSession *s, const uint8_t *d)
 {
 	uint32_t w = 0, late = 0;
 	int i;
-	if (s->phase != BO_PH_RUNNING || !s->run.guesses || d[1] != (uint8_t)s->match_index)
+	if (s->phase != BO_PH_RUNNING || !s->paced || d[1] != (uint8_t)s->match_index)
 		return;
 	for (i = 0; i < 4; ++i) {
 		w = w << 8 | d[2 + i];

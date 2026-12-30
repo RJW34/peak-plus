@@ -232,16 +232,8 @@ bool readConfig()
     }
     if (json_get(obj, "testStage", &v) == 0)
         json_u32(v, &cfg.sc.testStage);
-    if (json_get(obj, "testLatencyMs", &v) == 0)
-        json_u32(v, &cfg.sc.testLatencyMs);
-    if (cfg.sc.testLatencyMs > 500)
-        cfg.sc.testLatencyMs = 500;
     if (json_get(obj, "testFighter", &v) == 0)
         json_u32(v, &cfg.sc.testFighter);
-    if (json_get(obj, "testJitterMs", &v) == 0)
-        json_u32(v, &cfg.sc.testJitterMs);
-    if (json_get(obj, "testLossPct", &v) == 0)
-        json_u32(v, &cfg.sc.testLossPct);
     {
         int on = 0;
         if (json_get(obj, "timing", &v) == 0)
@@ -262,6 +254,28 @@ bool readConfig()
         cfg.sc.testQuitFrame = cfg.autoPlay ? cfg.autoSecs * 60 : 0;
 #endif
     }
+#endif
+#if defined(PPS3_DEBUG) || defined(PPS3_TESTLINK)
+    if (json_get(obj, "testLatencyMs", &v) == 0)
+        json_u32(v, &cfg.sc.testLatencyMs);
+    if (cfg.sc.testLatencyMs > 500)
+        cfg.sc.testLatencyMs = 500;
+    if (json_get(obj, "testJitterMs", &v) == 0)
+        json_u32(v, &cfg.sc.testJitterMs);
+    if (json_get(obj, "testLossPct", &v) == 0)
+        json_u32(v, &cfg.sc.testLossPct);
+    cfg.sc.testSpikeEveryMs = 2000;
+    if (json_get(obj, "testSpikeEveryMs", &v) == 0)
+        json_u32(v, &cfg.sc.testSpikeEveryMs);
+    cfg.sc.testSpikeMs = 0;
+    if (json_get(obj, "testSpikeMs", &v) == 0)
+        json_u32(v, &cfg.sc.testSpikeMs);
+    cfg.sc.testLinkGames = 0xFFFFFFFF;
+    if (json_get(obj, "testLinkGames", &v) == 0)
+        json_u32(v, &cfg.sc.testLinkGames);
+    cfg.sc.testRollbackGames = 0xFFFFFFFF;
+    if (json_get(obj, "testRollbackGames", &v) == 0)
+        json_u32(v, &cfg.sc.testRollbackGames);
 #endif
     str(obj, "name", cfg.sc.name, sizeof(cfg.sc.name));
     if (!cfg.sc.name[0]) {
@@ -2074,6 +2088,8 @@ void top()
         if (now == CSS && played >= cfg.autoPlay) {
             done = true;
             on = false;
+            cfg.sc.testInput = false;  // from here on the player's own controller
+            cfg.sc.testQuitFrame = 0;
             logLine("autoplay: done");
             return;
         }

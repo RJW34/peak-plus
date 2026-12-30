@@ -60,9 +60,10 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "snapshot.h"
 
 // The session log, journal and test latency: debug builds, but not the rollback test build (PPS3_RBT),
-// whose matches are offline.
+// whose matches are offline. The test latency alone: PPS3_TESTLINK builds.
 #if defined(PPS3_DEBUG) && !defined(PPS3_RBT)
 #define PPS3_SESSION_DEBUG
+#define PPS3_TESTLINK
 #endif
 
 #ifdef PPS3_DEBUG
@@ -272,7 +273,7 @@ void flushJournal(const char* where)
 
 // ---- the session's environment
 
-#ifdef PPS3_SESSION_DEBUG
+#ifdef PPS3_TESTLINK
 // testLatencyMs: datagrams both ways wait in one queue until due (a full queue, or a datagram over
 // 320 bytes, goes at once). Kept small: on a Wii the session's block has ~40 KB to spare, and the
 // match's datagrams are short; only the menus' setup pieces are longer.
@@ -285,12 +286,13 @@ struct Held {
 const u32 HELD_MAX = 64;
 Held* held;
 u32 heldHead, heldCount, heldFull;
+u64 spikeFrom;  // when the last hiccup of the link began (testSpikeMs)
 
 void sendNow(uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n);
 
 bool hold(bool out, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 {
-    if (!held)
+    if (!held || !(conf->testLinkGames >> (S->match_index & 31) & 1))
         return false;
     if (out && ppw_random() % 100 < conf->testLossPct)
         return true;
@@ -299,7 +301,14 @@ bool hold(bool out, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
         return false;
     }
     Held& h = held[(heldHead + heldCount++) % HELD_MAX];
-    h.due = nowUs() + conf->testLatencyMs * 1000u + ppw_random() % (conf->testJitterMs * 1000u + 1);
+    const u64 now = nowUs();
+    h.due = now + conf->testLatencyMs * 1000u + ppw_random() % (conf->testJitterMs * 1000u + 1);
+    if (conf->testSpikeMs && S->phase == BO_PH_RUNNING) {
+        if (now - spikeFrom >= conf->testSpikeEveryMs * 1000u)
+            spikeFrom = now;
+        if (h.due < spikeFrom + conf->testSpikeMs * 1000u)
+            h.due = spikeFrom + conf->testSpikeMs * 1000u;
+    }
     h.ip = ip;
     h.port = port;
     h.n = (u16)n;
@@ -337,7 +346,7 @@ void sendNow(uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 
 void sendFn(void*, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 {
-#ifdef PPS3_SESSION_DEBUG
+#ifdef PPS3_TESTLINK
     if (hold(true, ip, port, d, n))
         return;
 #endif
@@ -405,14 +414,14 @@ void drain(u64 now)
     uint16_t p;
     int n;
     while ((n = ppw_fast_recv(&h, &p, buf, sizeof(buf))) > 0) {
-#ifdef PPS3_SESSION_DEBUG
+#ifdef PPS3_TESTLINK
         if (hold(false, h, p, buf, (u32)n))
             continue;
 #endif
         bo_session_recv(S, h, p, buf, (u32)n, now);
         ++received;
     }
-#ifdef PPS3_SESSION_DEBUG
+#ifdef PPS3_TESTLINK
     releaseHeld(nowUs());
 #endif
 }
@@ -552,6 +561,10 @@ bool rolls() { return S->phase == BO_PH_RUNNING && S->run.guesses; }
 
 int armFn(void*)
 {
+#ifdef PPS3_TESTLINK
+    if (!(conf->testRollbackGames >> (S->match_index & 31) & 1))
+        return 0;
+#endif
     char why[120], line[200];
     const bool ok = snapStart(why);
     guessFrom = 30;
@@ -799,8 +812,8 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
         sprintf(why, "could not open the socket on local port %u", c->localPort);
         return false;
     }
-#ifdef PPS3_SESSION_DEBUG
-    const u32 heldBytes = c->testLatencyMs || c->testJitterMs || c->testLossPct ? HELD_MAX * sizeof(Held) : 0;
+#ifdef PPS3_TESTLINK
+    const u32 heldBytes = c->testLatencyMs || c->testJitterMs || c->testLossPct || c->testSpikeMs ? HELD_MAX * sizeof(Held) : 0;
 #else
     const u32 heldBytes = 0;
 #endif
@@ -845,7 +858,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     scratch = (u32*)p;
     p += SCRATCH_WORDS * 4;
     journal = JOURNAL_MAX ? (JEntry*)p : 0;
-#ifdef PPS3_SESSION_DEBUG
+#ifdef PPS3_TESTLINK
     p += (JOURNAL_MAX * sizeof(JEntry) + 31) & ~31u;
     held = heldBytes ? (Held*)p : 0;
     heldHead = heldCount = heldFull = 0;
@@ -861,10 +874,10 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
             c->host ? "host" : "joiner", ppw_sock_port(), c->peer[0] ? c->peer : "(whoever sends first)", c->pad,
             delayText, c->testInput ? ", our player plays generated test input" : "");
     logLine(line);
-#ifdef PPS3_SESSION_DEBUG
+#ifdef PPS3_TESTLINK
     if (heldBytes) {
-        sprintf(line, "test latency: every datagram held %u ms each way, up to %u ms longer, %u%% of ours lost", c->testLatencyMs,
-                c->testJitterMs, c->testLossPct);
+        sprintf(line, "test latency: every datagram held %u ms each way, up to %u ms longer, %u%% of ours lost; none through for %u ms every %u ms",
+                c->testLatencyMs, c->testJitterMs, c->testLossPct, c->testSpikeMs, c->testSpikeEveryMs);
         logLine(line);
     }
 #endif
@@ -1064,7 +1077,7 @@ void sessionMatchEnded()
     }
     if (llMatchLine(line))
         crumb(line);
-#ifdef PPS3_SESSION_DEBUG
+#ifdef PPS3_TESTLINK
     if (held) {
         sprintf(line, "test latency: %u datagrams went at once (queue full or over 320 bytes)", heldFull);
         logLine(line);

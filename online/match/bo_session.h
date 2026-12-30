@@ -72,8 +72,8 @@
  * (bo_session_set_local_input); bo_session_loop_top returns BO_WAIT until the peer's input for the
  * frame is here, then BO_RUN with every port's pads for the frame in bo_session_pads().
  *
- * Rollback (cfg.rollback, with env.save and env.load, against another Peak+ Wii that has it too): the
- * session keeps the match's pace itself. A loop top that comes before the frame is due (s->due) gets
+ * Rollback (cfg.rollback, with env.save and env.load, against Brawl Online's Dolphin, or another Peak+ Wii
+ * that has it too): the session keeps the match's pace itself. A loop top that comes before the frame is due (s->due) gets
  * BO_WAIT; then the controller is read and sent, and the frame waits up to patience_us for the peer's
  * input. After that the game's state is saved, unless a guess is open already, and the frame runs on a
  * guess: the peer's last input again, as GekkoNet predicts. When the real one comes and the game would
@@ -381,6 +381,7 @@ typedef struct {
 	uint8_t guess[BO_LS_REWIND][BO_PAD_SIZE];
 	uint32_t guessed, rollbacks, reruns, deepest, redo_differ;
 	uint8_t pass_reran;    /* frames were run again in this pass */
+	uint8_t paced;         /* with another Wii that rolls back: both keep the pace (pace_act) */
 	/* The pace of two Wiis that roll back (bo_session.c): when the next new frame is due, and how late the
 	 * peer's inputs come after the frame that needs them was due. */
 	uint64_t due;

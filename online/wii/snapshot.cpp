@@ -625,7 +625,7 @@ static void keepWritable(u32 a, u32 n)
     }
 }
 
-#ifdef PPS3_DEBUG
+#if defined(PPS3_DEBUG) || defined(PPS3_TESTLINK)
 // Tests in Dolphin: a page first written after a capture has no copy to go back to, so the parts of the
 // set that matches write all over have theirs from the start.
 static void copyAhead()
@@ -922,7 +922,7 @@ bool snapStart(char* why)
         }
     if (e.st.faults)
         return true;
-#ifdef PPS3_DEBUG
+#if defined(PPS3_DEBUG) || defined(PPS3_TESTLINK)
     fallBack();
     copyAhead();
     return true;
@@ -991,7 +991,7 @@ void snapAnew()
     e.nWork = 0;
     e.tag = ~0u;
     e.broken = false;
-#ifdef PPS3_DEBUG
+#if defined(PPS3_DEBUG) || defined(PPS3_TESTLINK)
     if (e.st.mode == SNAP_CBITS)
         copyAhead();
 #endif
