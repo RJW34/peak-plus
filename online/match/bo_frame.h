@@ -30,6 +30,7 @@
 #define BO_DG_PONG 'Q'
 #define BO_DG_PATH 'K'
 #define BO_DG_SUGGEST 'S'
+#define BO_DG_PACE 'W'     /* ours, only between two Wiis that roll back (bo_session.c, the pace) */
 
 /* PeerData.h: control messages up to 16 KiB; datagrams of at most 1200 bytes, or 548 (576 less the
  * IP and UDP headers) to a peer whose state has "sp"; pieces carry 'F', id u32, index u8, count u8. */

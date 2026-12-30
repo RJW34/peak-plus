@@ -71,6 +71,15 @@
  * The running match: before each loop top the caller gives our player's input sampled now
  * (bo_session_set_local_input); bo_session_loop_top returns BO_WAIT until the peer's input for the
  * frame is here, then BO_RUN with every port's pads for the frame in bo_session_pads().
+ *
+ * Rollback (cfg.rollback, with env.save and env.load, against another Peak+ Wii that has it too): the
+ * session keeps the match's pace itself. A loop top that comes before the frame is due (s->due) gets
+ * BO_WAIT; then the controller is read and sent, and the frame waits up to patience_us for the peer's
+ * input. After that the game's state is saved, unless a guess is open already, and the frame runs on a
+ * guess: the peer's last input again, as GekkoNet predicts. When the real one comes and the game would
+ * have read it differently, the loop top goes back to the saved state and the next loop passes run those
+ * frames again (s->rerun: not for showing), then the new one. At most cfg.rollback frames run past the
+ * saved one; then the game waits. The peer is only told of frames that ran with its real inputs.
  */
 #ifndef BO_SESSION_H
 #define BO_SESSION_H
@@ -128,6 +137,11 @@ typedef struct {
 	uint32_t scratch_words;
 	BoDecideFn decide;    /* Ranked's stage decider (rs_decide), or 0 */
 	BoMirrorFn mirror;    /* the live mirror (online/mirror.h), or 0 */
+	/* Rollback (both or neither): save keeps the game's state as it is now, the start of GekkoNet frame
+	 * `frame`, in place of the last one kept (0: it cannot, and the match goes on without rollback); load
+	 * goes back to it (0: it cannot, and the game ends as a desync). */
+	int (*save)(void *ctx, int32_t frame);
+	int (*load)(void *ctx);
 } BoSessionEnv;
 
 typedef struct {
@@ -172,6 +186,8 @@ typedef struct {
 	 * (bits) that pick its first game's stage (the room's last loser). The room's host decides. */
 	uint8_t room_slot;
 	uint8_t initial_pickers;
+	uint8_t rollback;     /* frames the match may run ahead of the peer's input (0-7; 0: never) */
+	uint32_t patience_us; /* with rollback: how long a frame waits for it (what a drawn frame leaves free) */
 } BoSessionConfig;
 
 #define BO_REC_RING 256 /* frames of checksums and restore values kept (> BO_RECOVERY_WINDOW + 8) */
@@ -229,6 +245,16 @@ typedef struct {
 	uint32_t num_stages;
 } BoLobby;
 
+/* A window of BO_PACE_WINDOW frames: the middle one of how late the inputs came, and how many came after
+ * patience_us. */
+#define BO_PACE_WINDOW 16
+#define BO_PACE_RING 32
+typedef struct {
+	int32_t window; /* -1: none yet */
+	int32_t late_us;
+	uint8_t missed, delay;
+} BoPace;
+
 #define BO_LINK_SAMPLES 8 /* GameplaySession.h PING_CHECK_SAMPLES */
 typedef struct {
 	/* the pong filter (PeerData::PongFilter) and smoothed round trip, in us (-1 unknown) */
@@ -251,7 +277,8 @@ typedef struct {
 	uint8_t have_packet;
 	char left_reason[200];
 	uint8_t small_pieces, gekko_bundles;
-	uint8_t wii; /* the peer is a Peak+ Wii ("pw"): it waits for inputs, so no lead is asked of it */
+	uint8_t wii; /* the peer is a Peak+ Wii ("pw"), so no lead is asked of it: 1 it waits for inputs, 2 it
+	                rolls back */
 	char name[BO_NAME_MAX + 1];
 	uint8_t at_s, applied, at_start, go;
 	uint32_t match_index;
@@ -338,6 +365,27 @@ typedef struct {
 	uint8_t still[4 * BO_PAD_SIZE];
 	uint8_t waiting;
 	uint64_t wait_since;
+	/* Rollback. kept: the frame whose start is saved (at or before run.sure while a guess is open); guess:
+	 * the pad the peer's port got in each guessed frame. */
+	uint8_t rerun;         /* this pass runs a frame again: nothing of it is shown */
+	uint8_t loose;         /* past the game set, without the peer's input: nothing is checked any more */
+	int32_t kept, final_n; /* final_n: frames whose checksum went to GekkoNet */
+	int32_t kept_game_set, kept_sd_tie, kept_sd_clear;
+	uint8_t kept_sd_stage, kept_quit;
+	uint8_t guess[BO_LS_REWIND][BO_PAD_SIZE];
+	uint32_t guessed, rollbacks, reruns, deepest, redo_differ;
+	uint8_t pass_reran;    /* frames were run again in this pass */
+	/* The pace of two Wiis that roll back (bo_session.c): when the next new frame is due, and how late the
+	 * peer's inputs come after the frame that needs them was due. */
+	uint64_t due;
+	uint32_t top_us[BO_PACE_RING], seen_us[BO_PACE_RING]; /* by frame: when it was due, when its input came */
+	int32_t late_us[BO_PACE_RING];
+	BoPace pace, peer_pace;     /* the last window, ours and the peer's */
+	int32_t pace_done;          /* the last window acted on */
+	int32_t pace_scatter;       /* how well our window's middle is known */
+	int32_t hold_frame, delay_frame; /* the last frame held back; the frame the delay last changed at */
+	uint32_t hold_left, hold_step, held_us;
+	uint8_t short_windows;
 	int32_t counter_base;  /* game frame counter - GekkoNet frame at the start (119) */
 	/* counters for the caller's log */
 	uint32_t run_frames, run_waits, wait_ms_max, wait_ms_total, frames_unchecked, counter_moved;
@@ -413,6 +461,8 @@ void bo_session_stop(BoSession *s);
 void bo_session_give_up(BoSession *s, const char *why);
 /* The input delay a negative input_delay picks for a round trip (us; negative: none measured yet). */
 int bo_auto_delay(int32_t rtt_us);
+/* The same between two Wiis that both roll back. */
+int bo_rollback_delay(int32_t rtt_us);
 /* The automatic delay with a lead (the default): see bo_session.c. */
 #define BO_LEAD_MAX 6
 void bo_auto_lead(int32_t rtt_us, int *delay, int *lead);

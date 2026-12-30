@@ -11,6 +11,7 @@
 // All on a virtual clock (microseconds), so a 60 s timeout costs no real time.
 #include <cinttypes>
 #include <cstring>
+#include <map>
 
 #include "test_game.h"
 
@@ -1375,6 +1376,8 @@ void BadConfig()
   CHECK(p.h.Init(c, T0) == -1);
 }
 }  // namespace
+
+#include "test_rollback.h"
 
 void test_bo_session()
 {

@@ -78,6 +78,7 @@ void test_running();
 void test_bo_session();
 void test_upstream_peer();
 void test_lockstep();
+void test_rollback();
 void test_lobby();
 void test_lobby_peer();
 void test_update();

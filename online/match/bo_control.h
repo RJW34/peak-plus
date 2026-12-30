@@ -112,8 +112,8 @@ typedef struct {
 	uint8_t winner;
 	uint8_t behind;
 	uint8_t suggestions;  /* "sg": takes 'S' datagrams (the Wii does not) */
-	uint8_t wii;          /* "pw": a Peak+ Wii, which waits for inputs and does not roll back (Brawl
-				 Online ignores the key; another Peak+ Wii picks its delay by it) */
+	uint8_t wii;          /* "pw": a Peak+ Wii: 1 waits for inputs, 2 rolls back too (Brawl Online
+				 ignores the key; another Peak+ Wii picks its delay by it) */
 	uint8_t no_sp;        /* 1: leave "sp" out, so peers send 1200-byte pieces, not 548 (a Wii
 				 receives 548-byte pieces with loss: S3 step 4); 0: "sp":1 as upstream */
 	/* (opt, with at_s) the buttons held at the barrier; cdl: takes "cd" messages */

@@ -127,7 +127,7 @@ static void on_inputs(BoLockstep *ls, const BoGekkoMsg *m)
 		const int32_t f = m->u.input.start_frame + (int32_t)i;
 		if (f != ls->remote_have + 1)
 			continue;
-		if (f - ls->frame >= BO_LS_RING) /* no room: the frames before it are not run yet */
+		if (f - ls->frame >= BO_LS_RING - (ls->guesses ? BO_LS_REWIND : 0)) /* no room: the frames before it are not run yet */
 			break;
 		copy(ls->remote[f % BO_LS_RING], in + i * BO_LS_INPUT, BO_LS_INPUT);
 		ls->remote_have = f;
@@ -180,8 +180,9 @@ void bo_ls_on_msg(BoLockstep *ls, const BoGekkoMsg *m, uint32_t now_ms)
 		++ls->health_in;
 		if (ls->crc_frame[slot] == f) {
 			compare(ls, f, ls->crc[slot], m->u.health.checksum);
-		} else if (f >= ls->frame - 1 && f - ls->frame < BO_LS_RING - 1) {
-			/* a frame we have not run yet, or just ran (its checksum comes at the next loop top) */
+		} else if (f >= ls->sure - 1 && f - ls->frame < BO_LS_RING - 1) {
+			/* a frame we have not run yet (or only on a guess), or just ran (its checksum comes at
+			 * the next loop top) */
 			ls->peer_crc_frame[slot] = f;
 			ls->peer_crc[slot] = m->u.health.checksum;
 		} else {
@@ -271,7 +272,7 @@ int bo_ls_poll(BoLockstep *ls, uint32_t now_ms)
 	if (!ls->started || !ls->link.connected)
 		return ls->state;
 	if (ls->ack_due) {
-		int32_t adv = ls->frame - ls->remote_have + ls->delay + ls->adv_bias;
+		int32_t adv = ls->head - ls->remote_have + ls->delay + ls->adv_bias;
 		m = out_msg(ls, BO_G_INPUT_ACK);
 		if (m) {
 			m->u.ack.ack_frame = ls->remote_have;
@@ -285,12 +286,12 @@ int bo_ls_poll(BoLockstep *ls, uint32_t now_ms)
 		for (k = 0; k < HEALTH_PER_POLL + BO_LS_RING;) {
 			const int32_t f = ls->health_sent + 1;
 			const uint32_t slot = (uint32_t)f % BO_LS_RING;
-			if (f >= ls->frame)
+			if (f >= ls->sure)
 				break;
 			if (ls->crc_frame[slot] != f) {
 				/* the frame just run gets its checksum at the next loop top; an older one without
 				 * one never will (the caller skipped it): past it */
-				if (f >= ls->frame - 1)
+				if (f >= ls->sure - 1)
 					break;
 				ls->health_sent = f;
 				continue;
@@ -331,10 +332,11 @@ void bo_ls_add_local(BoLockstep *ls, const uint8_t input[BO_LS_INPUT])
 		ls->local_last = ls->delay - 1;
 	}
 	target = ls->frame + ls->delay;
-	if (target != ls->local_last + 1 || target - ls->acked > BO_LS_RING)
+	if (target - ls->acked > BO_LS_RING)
 		return;
-	copy(ls->local[target % BO_LS_RING], input, BO_LS_INPUT);
-	ls->local_last = target;
+	/* one frame; two or more where the delay was raised since the last */
+	while (ls->local_last < target)
+		copy(ls->local[++ls->local_last % BO_LS_RING], input, BO_LS_INPUT);
 }
 
 int bo_ls_ready(const BoLockstep *ls)
@@ -350,7 +352,20 @@ void bo_ls_inputs(const BoLockstep *ls, uint8_t local[BO_LS_INPUT], uint8_t remo
 
 void bo_ls_advance(BoLockstep *ls)
 {
-	++ls->frame;
+	if (++ls->frame > ls->head)
+		ls->head = ls->frame;
+	if (!ls->guesses)
+		ls->sure = ls->frame;
+}
+
+void bo_ls_rewind(BoLockstep *ls, int32_t frame)
+{
+	ls->frame = frame;
+}
+
+const uint8_t *bo_ls_remote(const BoLockstep *ls, int32_t frame)
+{
+	return ls->remote[frame % BO_LS_RING];
 }
 
 void bo_ls_last_remote(const BoLockstep *ls, uint8_t remote[BO_LS_INPUT])

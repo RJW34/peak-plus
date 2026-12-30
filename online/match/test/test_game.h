@@ -253,6 +253,7 @@ struct Side
   std::unique_ptr<BoSession> s = std::make_unique<BoSession>();  // about 110 KB
   std::vector<uint32_t> scratch = std::vector<uint32_t>(BO_START_SCRATCH_WII);
   Net* net = nullptr;
+  void* user = nullptr;     // a test's own
   int me = 0;               // its queue in net (what it receives)
   uint32_t ip = 0;
   uint16_t port = 0;        // its own port
@@ -274,7 +275,7 @@ struct Side
   int runs = 0, prev_phase = BO_PH_CONNECTING;
   uint64_t phase_at[8] = {};   // when each phase was first entered
   std::vector<uint8_t> countdown_pads;  // the pads of the first countdown frame
-  std::function<void(Side&)> on_running, on_frame;
+  std::function<void(Side&)> on_running, on_frame, before;  // before: ahead of every step
 
   static void SendCb(void* ctx, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
   {
@@ -355,6 +356,8 @@ struct Side
   {
     now = t;
     int r;
+    if (before)
+      before(*this);
     if (in_stage_wait)
     {
       r = bo_session_stage_create(s.get(), t);

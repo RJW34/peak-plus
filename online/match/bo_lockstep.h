@@ -3,9 +3,11 @@
  *
  * bo_lockstep.h: the Wii's side of GekkoNet in a running 1v1: it speaks the
  * messages of Brawl Online's GekkoLib (dolphin/Source/Core/Core/Brawlback/include/gekkonet,
- * backend.cpp and game_session.cpp, written BK and GSN below) to one remote, but never predicts and
- * never rolls back: a frame runs only once the remote's input for it is here, as GekkoNet runs
- * with an input prediction window of 0. To a Dolphin peer this looks like a peer that is a little
+ * backend.cpp and game_session.cpp, written BK and GSN below) to one remote. By itself it never
+ * predicts and never rolls back: a frame runs only once the remote's input for it is here, as GekkoNet
+ * runs with an input prediction window of 0. With `guesses` set the caller (bo_session.c) may run
+ * frames before that and go back to them (bo_ls_rewind); only frames that ran with the remote's real
+ * input (before `sure`) count as run for the remote. To a Dolphin peer this looks like a peer that is a little
  * behind; GekkoNet's frame advantage (each side's own delay counted in, GSN HandleReceivedInputs)
  * makes the Dolphin's time sync settle where a Wii with delay >= the one-way latency never waits.
  *
@@ -59,6 +61,10 @@ typedef struct {
 	int32_t remote_have;
 	uint8_t remote[BO_LS_RING][BO_LS_INPUT];
 	int32_t frame;           /* the next frame to run */
+	uint8_t guesses;         /* 1: the caller runs frames on guessed inputs, and keeps `sure` itself */
+	int32_t head;            /* the newest frame run, + 1: `frame`, but while frames are run again */
+	int32_t sure;            /* every frame before it ran with the remote's real input (without
+	                            guesses: `frame`) */
 	/* checksums: ours by frame, and the remote's we could not compare yet */
 	int32_t crc_frame[BO_LS_RING];
 	uint32_t crc[BO_LS_RING];
@@ -110,6 +116,11 @@ int bo_ls_ready(const BoLockstep *ls);
 void bo_ls_inputs(const BoLockstep *ls, uint8_t local[BO_LS_INPUT], uint8_t remote[BO_LS_INPUT]);
 /* ls->frame ran: the next one. */
 void bo_ls_advance(BoLockstep *ls);
+/* With guesses: back to frame `frame`, at most BO_LS_REWIND before the newest one. */
+#define BO_LS_REWIND 16
+void bo_ls_rewind(BoLockstep *ls, int32_t frame);
+/* The remote's input for `frame`, which has come (frame <= remote_have). */
+const uint8_t *bo_ls_remote(const BoLockstep *ls, int32_t frame);
 /* The remote's newest input (zero before any): a frame past the game set's needs none. */
 void bo_ls_last_remote(const BoLockstep *ls, uint8_t remote[BO_LS_INPUT]);
 /* Frame `frame` ended with checksum `crc` (FrameChecksum): sent at the next poll, and compared

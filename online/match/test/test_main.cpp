@@ -28,6 +28,7 @@ int main(int argc, char** argv)
       {"S3 session (bo_session): host and joiner over a pretend network", test_bo_session},
       {"S3 session (bo_session) against upstream's own session logic and real GekkoNet", test_upstream_peer},
       {"S4 lockstep peer (bo_lockstep) against real GekkoNet", test_lockstep},
+      {"rollback between two Wiis (bo_session) with a Wii's timing over a pretend network", test_rollback},
       {"S4 lobby: decisions and game winner against upstream", test_lobby},
       {"S4 lobby: our session against upstream's, both roles, Direct and Unranked", test_lobby_peer},
       {"auto-update: SHA-256, Ed25519, the signed manifest, HTTP, the SD slots", test_update},
