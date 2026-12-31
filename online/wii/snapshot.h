@@ -60,7 +60,7 @@ bool snapStart(char* why, u32 spare);
 void* snapSpare();
 void snapStop();
 bool snapOn();
-u32 snapStubs();  // room for a few short stubs in MEM1 while the engine is on (128 bytes, 32-byte aligned)
+u32 snapStubs();  // room for a few short stubs in MEM1 while the engine is on (160 bytes, 32-byte aligned)
 const SnapStats& snapStats();
 // Captures the state now, as `tag` (the caller's frame), in place of the last capture. false: there was no room
 // for a page's copy, and there is nothing to go back to until the next capture, which starts anew.

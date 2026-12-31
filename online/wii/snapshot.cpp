@@ -772,7 +772,7 @@ bool snapStart(char* why, u32 spare)
     e.raw = (Run*)take(MAXRAW * sizeof(Run));
     e.parts = (Part*)take(MAXPART * sizeof(Part));
     e.stub = (u32*)take(sizeof(STUB));
-    e.stubs = (u32)take(128);
+    e.stubs = (u32)take(160);
     e.pageAt = (u16*)take(MAXCOPY * 2);
     e.cflags = (u8*)take(MAXCOPY);
     e.slotAddr = (u32*)take(MAXCOPY * 4);

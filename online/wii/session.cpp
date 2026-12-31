@@ -170,7 +170,7 @@ bool validAddr(u32 a, u32 n)
 
 #ifdef PPS3_TESTLINK
 // Every match's summary lines, for /Project+/ppw_results.txt (ppw_net_log.txt keeps its newest few KB only).
-char results[16384];
+char results[32768];
 u32 resultsLen;
 
 void keepResult(const char* text)
@@ -776,6 +776,8 @@ void waitLoop(bool stage)
         const u32 tk = OSGetTick();
         // running: the peer's input is what we wait for (or our next frame's time), so poll every 0.5 ms
         const bool early = running && rolls() && nowUs() < S->due;
+        if (early && preBusy() && nowUs() + 1500 < S->due)  // (the card is read ahead by a thread below ours)
+            ((void (*)(long long))0x801E1A80)(TICKS_PER_MS / 2);  // OSSleepTicks
         do
             drain(nowUs());
         while (OSGetTick() - tk < (running ? TICKS_PER_MS / 2 : 2 * TICKS_PER_MS) && !(early && nowUs() >= S->due));
