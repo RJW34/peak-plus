@@ -47,7 +47,7 @@ const JoinFn JOIN_THREAD = (JoinFn)0x801E1224;
 int (*const ATOI)(const char*) = (int (*)(const char*))0x803FC704;
 void (*const SLEEP_TICKS)(long long) = (void (*)(long long))0x801E1A80;  // OSSleepTicks
 
-const u32 PIECE = 0x10000, THREAD = 0x320, STACK = 0x2000, FILES = 3;
+const u32 PIECE = 0x10000, THREAD = 0x320, STACK = 0x2000, FILES = 5;
 enum { ZELDA = 0x0E, SHEIK = 0x0F };
 const char* const NAMES[2] = {"FitZelda", "FitSheik"};
 
@@ -58,12 +58,10 @@ struct File {
     volatile bool whole;
 } files[FILES];  // the portrait, the motions, the costume
 u8 *mem, *thread;
-int next;          // the one to have ready: 0 Zelda, 1 Sheik
-char tail[16];     // its costume, "00.pac"
-char face[2][24];  // their portraits
+int cur[2], changed;  // each player's form (0 Zelda, 1 Sheik, -1 neither); player whose costume just came (-1 none)
+char tail[2][16], face[2][2][24];  // their costumes ("00.pac") and portraits [player][form]
 volatile bool on, planned, quit, busy;
 volatile u32 held;  // our open files and in-progress copies from `mem`
-bool changed;  // changed: the next portrait the game asks for is the new form's
 volatile u32 calm;  // loop tops since a change
 void* card;     // the file the game has open on the card, if it is one of theirs
 char asked[24];  // its name
@@ -134,12 +132,17 @@ void* readAhead(void*)
         }
         File& o = files[i];
         if (!f) {
+            const int p = i == 2 ? (cur[0] >= 0 ? 0 : 1) : (i == 1 || i == 4), w = cur[p] >= 0 ? !cur[p] : -1;
             o.have = 0;
-            o.at = i && files[i - 1].name[0] ? files[i - 1].at + ((files[i - 1].have + 31) & ~31u) : mem;
-            if (i)
-                sprintf(path, "A:/Project+/pf/fighter/%s/%s%s", next ? "sheik" : "zelda", NAMES[next], i == 1 ? "MotionEtc.pac" : tail);
+            o.at = i ? files[i - 1].at + ((files[i - 1].have + 31) & ~31u) : mem;
+            if (w < 0 || (p == 1 && cur[0] == cur[1] && !strcmp(tail[0], tail[1])) || (i == 2 && cur[0] >= 0 && cur[1] >= 0 && cur[0] != cur[1])) {
+                busy = ++i != FILES;
+                continue;
+            }
+            if (i >= 2)
+                sprintf(path, "A:/Project+/pf/fighter/%s/%s%s", w ? "sheik" : "zelda", NAMES[w], i == 2 ? "MotionEtc.pac" : tail[p]);
             else
-                sprintf(path, "A:/Project+/pf/info/portrite/%s", face[next]);
+                sprintf(path, "A:/Project+/pf/info/portrite/%s", face[p][w]);
             f = FAF_OPEN(path, "r");
             if (f)
                 strncpy(o.name, strrchr(path, '/') + 1, sizeof(o.name) - 1);
@@ -181,8 +184,9 @@ bool isOurs(void* f) { return f >= (void*)files && f < (void*)(files + FILES); }
 void* preOpen(const char* path, const char* mode)
 {
     const char* name = nameOf(path);
-    const bool portrait = memcmp(name, "InfFace", 7) == 0, theirs = portrait && changed;
-    changed = changed && !portrait;
+    const bool portrait = memcmp(name, "InfFace", 7) == 0;
+    const int theirs = portrait ? changed : -1;
+    changed = portrait ? -1 : changed;
     const u32 msr = irqOff();
     File* o = on ? wholeOne(path) : 0;
     if (o)
@@ -190,9 +194,9 @@ void* preOpen(const char* path, const char* mode)
     // Both players may be one of the two: then the game has the form's files already and only asks for its portrait
     // (50 numbers from 651 for Zelda, from 701 for Sheik).
     const int number = portrait ? ATOI(name + 7) : 0, who = number > 650 && number <= 750 ? number > 700 : -1;
-    if (on && who == next) {
-        next = !who;
-        planned = false;
+    if (on && who >= 0 && theirs < 0) {
+        const int p = cur[0] == !who && (cur[1] != !who || strcmp(face[0][who], name) == 0) ? 0 : cur[1] == !who ? 1 : -1;
+        if (p >= 0) { cur[p] = who; planned = false; }
     }
     irqRestore(msr);
     if (o)
@@ -201,8 +205,8 @@ void* preOpen(const char* path, const char* mode)
     if (on && f && (portrait || memcmp(name, NAMES[0], 8) == 0 || memcmp(name, NAMES[1], 8) == 0)) {
         card = f;
         strncpy(asked, name, sizeof(asked) - 1);
-        if (theirs)  // (their costume came before: the other one is next by now)
-            strncpy(face[!next], name, sizeof(face[0]) - 1);
+        if (theirs >= 0)
+            strncpy(face[theirs][cur[theirs]], name, sizeof(face[0][0]) - 1);
     }
     return f;
 }
@@ -232,10 +236,11 @@ void came(const char* name)
 {
     for (int k = 0; k < 2; ++k)
         if (memcmp(name, NAMES[k], 8) == 0 && ((name[8] >= '0' && name[8] <= '9') || name[8] == 'A')) {  // (P+'s AltR and AltZ)
-            next = !k;
-            strncpy(tail, name + 8, sizeof(tail) - 1);
+            const int p = cur[0] == !k && (cur[1] != !k || strcmp(tail[0], name + 8) == 0) ? 0 : cur[1] >= 0 ? 1 : 0;
+            cur[p] = k;
+            strncpy(tail[p], name + 8, sizeof(tail[0]) - 1);
             planned = false;
-            changed = true;
+            changed = p;
         }
 }
 
@@ -344,17 +349,19 @@ void preStart(unsigned stubs, void* room)
             return;
     if (*(volatile u32*)CLONE_AT != CLONE_WAS)
         return;
-    const u8* r = record(form(record(0)) >= 0 ? 0 : 1);
-    if (form(r) < 0)
+    for (u32 p = 0; p < 2; ++p)
+        if ((cur[p] = form(record(p))) >= 0) {
+            sprintf(tail[p], "%02d.pac", record(p)[5]);
+            for (u32 k = 0; k < 2; ++k)
+                sprintf(face[p][k], "InfFace%04d.brres", (k ? 701 : 651) + record(p)[5]);
+        }
+    if (cur[0] < 0 && cur[1] < 0)
         return;
-    next = !form(r);
-    sprintf(tail, "%02d.pac", r[5]);
-    for (u32 k = 0; k < 2; ++k)
-        sprintf(face[k], "InfFace%04d.brres", (k ? 701 : 651) + r[5]);  // (another one: known once the game has asked)
     memset(files, 0, sizeof(files));
     mem = (u8*)room;
     thread = mem + PRE_ROOM - THREAD - STACK;
-    planned = quit = changed = false;
+    planned = quit = false;
+    changed = -1;
     held = 0;
     busy = true;
     card = 0;

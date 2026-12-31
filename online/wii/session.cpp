@@ -133,6 +133,7 @@ const u32 TICKS_PER_MS = 60750;  // 243 MHz bus / 4
 typedef void (*VoidFn)();
 typedef void (*MotorFn)(int port, u32 command);
 const MotorFn PAD_MOTOR = (MotorFn)0x802162A4;   // PADControlMotor: 0 off, 1 on
+const MotorFn WPAD_MOTOR = (MotorFn)0x8021A558;  // WPADControlMotor: the same for a Wii Remote
 const VoidFn GX_DRAW_DONE = (VoidFn)0x801F0A30;  // GXDrawDone: waits until the GPU has drawn everything
 
 #ifdef PPS3_SESSION_DEBUG
@@ -229,7 +230,8 @@ void keepResult(const char* text)
 {
     static const char* const KEPT[] = {"bo_session: input delay", "bo_session: the running match", "bo_session: frames shown",
                                        "bo_session: rollback", "bo_session: lead now", "bo_session: session ended",
-                                       "bo_session: desync", "bo_session: late at", "rollback:", "low latency:", "test latency:", "latency:"};
+                                       "bo_session: desync", "bo_session: late at", "bo_session: the match was quit",
+                                       "bo_session: game ", "bo_session: the game's frame counter", "rollback:", "low latency:", "test latency:", "latency:"};
     const u32 n = (u32)strlen(text);
     for (u32 i = 0; i < sizeof(KEPT) / sizeof(KEPT[0]); ++i)
         if (!memcmp(text, KEPT[i], strlen(KEPT[i])) && resultsLen + n + 2 < sizeof(results)) {
@@ -704,11 +706,11 @@ void statsLine(const char* what)
     logLine(line);
 }
 
-// Our player's input for this loop pass (the running match, and after its game set our controller
-// plays on): the controller's latest, or PPS1's generated test input.
+// Our player's input for this loop pass (the running match, its first frame's from the countdown on, and after
+// its game set our controller plays on): the controller's latest, or PPS1's generated test input.
 void giveLocalInput()
 {
-    if (S->phase != BO_PH_RUNNING && !(S->after_end && S->phase == BO_PH_CONNECTED))
+    if (S->phase != BO_PH_RUNNING && S->phase != BO_PH_START_BARRIER && S->phase != BO_PH_COUNTDOWN && !(S->after_end && S->phase == BO_PH_CONNECTED))
         return;
     if (!host || host->version < 2 || !host->localPad)
         return;
@@ -722,14 +724,30 @@ void giveLocalInput()
         latTake((u32)S->run.head, (u32)S->run.delay);
 #endif
 #ifdef PPS3_TESTLINK
-        // pause, then L+R+A+START (counted in the session's frames: the game's own stop in the pause)
-        if (conf->testQuitFrame && S->phase == BO_PH_RUNNING && (u32)S->run.head >= conf->testQuitFrame) {
+        // pause for testPauseFrames (default 300 = 5 s), then unpause (counted in session frames)
+        if (conf->testPauseFrame && S->phase == BO_PH_RUNNING && (u32)S->run.head >= conf->testPauseFrame) {
+            const u32 at = (u32)S->run.head - conf->testPauseFrame;
+            const u32 dur = conf->testPauseFrames ? conf->testPauseFrames : 300;
+            if (at < 18 + dur) {
+                memset(pad, 0, sizeof(pad));
+                const u32 b = (at < 9 || at >= 9 + dur) ? 0x1000 : 0;
+                pad[2] = pad[6] = pad[10] = (u8)(b >> 8);
+                pad[3] = pad[7] = pad[11] = (u8)b;
+            }
+        }
+        // pause, then L+R+A+START (0x1160) or L+R+A+Y+START (0x1960, Salty Runback)
+        if (conf->testQuitFrame && (conf->testQuitGames >> (S->match_index & 31) & 1) &&
+            S->phase == BO_PH_RUNNING && (u32)S->run.head >= conf->testQuitFrame) {
             const u32 at = ((u32)S->run.head - conf->testQuitFrame) % 240;
             memset(pad, 0, sizeof(pad));
-            const u32 b = at < 9 ? 0x1000 : at >= 90 && at < 126 ? 0x1160 : 0;
+            const u32 quitBtn = conf->testRunback ? 0x1960 : 0x1160;
+            const u32 b = at < 9 ? 0x1000 : at >= 90 && at < 126 ? quitBtn : 0;
             pad[2] = pad[6] = pad[10] = (u8)(b >> 8);
             pad[3] = pad[7] = pad[11] = (u8)b;
         }
+        // the first match ends as if the two games differed
+        if (conf->testDesyncFrame && !S->match_index && S->phase == BO_PH_RUNNING && (u32)S->run.head >= conf->testDesyncFrame)
+            S->desync_end = 1;
         // off the stage: the stick to the right for 9 s and to the left for 7, a jump (X) every 0.5 s
         if (conf->testWalkFrame && S->phase == BO_PH_RUNNING && (u32)S->run.head >= conf->testWalkFrame) {
             const u32 at = (u32)S->run.head - conf->testWalkFrame;
@@ -812,9 +830,20 @@ int armFn(void*)
 
 int saveFn(void*, int32_t frame) { return snapCapture((u32)frame); }
 
+#ifdef PPS3_TESTLINK
+u32 drawWait, drawWaitMost;  // us, for the graphics chip before a step back
+#endif
 int loadFn(void*)
 {
+#ifdef PPS3_TESTLINK
+    const u32 t = OSGetTick();
+#endif
     GX_DRAW_DONE();  // what the last picture is drawn from changes now
+#ifdef PPS3_TESTLINK
+    const u32 us = (OSGetTick() - t) * 4 / 243;
+    drawWait += us;
+    drawWaitMost = us > drawWaitMost ? us : drawWaitMost;
+#endif
     const int r = snapRestore();
     if (r < 0) {
         const SnapStats& s = snapStats();
@@ -856,9 +885,14 @@ void rollbackEnd()
             r.n ? r.pages / r.n : 0, s.irqMax * 4 / 243, undrawn, loadWaits, s.anew);
     crumb(line);
     sprintf(line, "rollback: sounds started %u, kept through a re-run %u, over by then %u, faded out %u, stops left out %u, "
-                  "not noted %u",
-            sndCounts.starts, sndCounts.kept, sndCounts.ended, sndCounts.faded, sndCounts.stopsLeft, sndCounts.lost);
+                  "not noted %u, pauses taken back %u",
+            sndCounts.starts, sndCounts.kept, sndCounts.ended, sndCounts.faded, sndCounts.stopsLeft, sndCounts.lost, sndCounts.pauses);
     crumb(line);
+#ifdef PPS3_TESTLINK
+    sprintf(line, "rollback: waited for the graphics chip before %u steps back: %u us, longest %u", r.n, drawWait, drawWaitMost);
+    crumb(line);
+    drawWait = drawWaitMost = 0;
+#endif
     if (loadKinds[0] | loadKinds[1] | loadKinds[2] | loadKinds[3]) {
         sprintf(line, "rollback: loads in the match, frames %d to %d: waited %u retraces for files, %u for sounds, %u for songs; "
                       "a song was being prepared at %u loop tops",
@@ -877,16 +911,17 @@ void motorsAfterRerun()
     } else if (ranAgain) {
         ranAgain = false;
         const u32 pads = *(volatile u32*)0x805A0040;  // gfPadSystem
-        for (u32 p = 0; p < 4 && pads; ++p)
-            PAD_MOTOR(p, *(volatile unsigned short*)(pads + 0xB58 + 2 * p) ? 1 : 0);
+        for (u32 p = 0; p < 8 && pads; ++p)
+            (p < 4 ? PAD_MOTOR : WPAD_MOTOR)(p & 3, *(volatile unsigned short*)(pads + 0xB58 + 2 * p) ? 1 : 0);
     }
 }
 
 // A match that rolls back reads our controller when its next frame is due, not before.
-void localInputNow()
+// (`now` is the session's: with a later one here, a frame that came due between the two sent the last one's buttons again)
+void localInputNow(u64 now)
 {
     if (S->phase == BO_PH_RUNNING && S->run.guesses) {
-        if (nowUs() < S->due || padFor == S->due)
+        if (now < S->due || padFor == S->due)
             return;
         padFor = S->due;
     }
@@ -925,9 +960,9 @@ void waitLoop(bool stage)
         while (OSGetTick() - tk < (running ? TICKS_PER_MS / 2 : 2 * TICKS_PER_MS) && !(early && nowUs() >= S->due));
         if (longAgo)
             drainAll();
-        if (running && rolls())
-            localInputNow();
         const u64 now = nowUs();
+        if (S->phase == BO_PH_START_BARRIER || (running && rolls()))
+            localInputNow(now);
         gapNote(now);
         reading = false;
         const int r = stage ? bo_session_stage_create(S, now) : bo_session_loop_top(S, now);
@@ -1248,7 +1283,7 @@ void sessionLoopTop()
     now = nowUs();
     if (conf->lobby)
         lobbyStep();
-    localInputNow();
+    localInputNow(now);
     const int r = bo_session_loop_top(S, now);
 #ifdef PPS3_TESTLINK
     static int seenFrame;
@@ -1292,7 +1327,7 @@ void sessionLoopTop()
         if (gameFrame() % 4 == 0)
             snapCapture(0);
     }
-#ifdef PPS3_DEBUG
+#if defined(PPS3_DEBUG) || defined(PPS3_TESTLINK)
     // In Dolphin a page first written after a save has no copy, and a match's first frames write many, as do
     // those after the copies started anew: no guesses until they have theirs.
     if (rolls() && snapStats().mode != SNAP_FAULTS) {

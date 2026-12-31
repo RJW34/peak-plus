@@ -81,6 +81,9 @@ enum { MODE_RANKED = 0, MODE_UNRANKED = 1, MODE_DIRECT = 2, MODE_TEAMS = 3 };
 #define L_LOCK_TEAM 0x34
 #define L_LOCK_PAD 0x35
 #define L_SCREEN 0x36       /* Local.screen, the game's (ppom.h Screen) */
+#define L_DIRECT_JOIN 0x39  /* Local.directJoin / directPrefix[4] / directNumber (ppom.h:543-552) */
+#define L_DIRECT_PREFIX 0x3A
+#define L_DIRECT_NUMBER 0x3E
 #define L_OWN 0x40
 #define L_DESYNCED 0x7D
 #define L_LOCK_ASL_HIGH 0x1A0
@@ -202,6 +205,9 @@ static struct {
 	uint8_t rg_host, rg_pickers, rg_wins[PLAYERS], room_byte;
 	int rg_saw_session, rg_saw_match;
 	uint32_t rg_started, rg_result_seq, rg_match_index;
+#ifdef PPS3_TESTLINK
+	int direct_sent;
+#endif
 } g;
 
 /* ---- big-endian memory, text */
@@ -1410,6 +1416,40 @@ static void sync(void)
 		g.local_written = 1;
 		wr32(g.b.local, ++g.local_seq);
 	}
+#ifdef PPS3_TESTLINK
+	/* test Direct without the keypad: once on a jumpable menu page with online status answered and the network up,
+	 * fill LOCAL.directPrefix/directNumber and bump directJoin so PPOnline opens Direct with s.codePreset = true. */
+	if (!g.direct_sent && g.a.direct_target[0] && g.status_asked && g.net == 2 && screen_now() == 1 &&
+	    g.b.local_size >= L_OWN && g.b.version >= 5) {
+		const char *t = g.a.direct_target;
+		char pre[4] = {0, 0, 0, 0};
+		uint32_t n = 0, num = 0;
+		while (*t && *t != '#' && n < 4) {
+			char c = *t++;
+			if (c >= 'a' && c <= 'z')
+				c = (char)(c - 'a' + 'A');
+			if (c < 'A' || c > 'Z')
+				break;
+			pre[n++] = c;
+		}
+		if (*t == '#') {
+			++t;
+			while (*t >= '0' && *t <= '9' && num < 10000)
+				num = num * 10 + (uint32_t)(*t++ - '0');
+		}
+		if (n >= 2 && !*t && num >= 1 && num <= 9999) {
+			char line[120];
+			memcpy(g.b.local + L_DIRECT_PREFIX, pre, 4);
+			g.b.local[L_DIRECT_NUMBER] = (uint8_t)(num >> 8);
+			g.b.local[L_DIRECT_NUMBER + 1] = (uint8_t)num;
+			g.b.local[L_DIRECT_JOIN] = 1;
+			wr32(g.b.local, ++g.local_seq);
+			sprintf(line, "test direct: jumping to Direct CSS for %s", g.a.direct_target);
+			say(line);
+		}
+		g.direct_sent = 1;
+	}
+#endif
 	/* the desync byte, in the game's part (GB writes it every frame; 1: DESYNC DETECTED, 2: Game cancelled) */
 	const uint8_t desynced = !s || !s->desynced ? 0 : s->desync_cancelled ? 2 : 1;
 	if (g.b.local_size > L_DESYNCED && desynced != g.desynced_last) {

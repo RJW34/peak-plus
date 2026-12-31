@@ -58,6 +58,9 @@ typedef struct {
 	uint8_t ranked;          /* "ranked" (default on): Ranked may be searched */
 	char accounts[96];       /* "accounts": the accounts server for Ranked's reports, http://host[:port]
 				    or https://host[:port] (default https://brawlonline.net with BO's mm) */
+#ifdef PPS3_TESTLINK
+	char direct_target[16];  /* "target" (test builds): jump to Direct CSS with this code preset (no keypad) */
+#endif
 } PpoAccount;
 
 typedef struct {

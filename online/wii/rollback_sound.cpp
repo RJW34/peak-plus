@@ -20,10 +20,14 @@ typedef int (*IrqOffFn)();
 typedef int (*IrqRestoreFn)(int level);
 typedef void (*CacheFn)(void* at, u32 n);
 typedef void (*StopFn)(u32 sound, int fade);
+typedef int (*PauseFn)(u32 system, int musicToo);
 const IrqOffFn IRQ_OFF = (IrqOffFn)0x801DCF10;              // OSDisableInterrupts
 const IrqRestoreFn IRQ_RESTORE = (IrqRestoreFn)0x801DCF38;  // OSRestoreInterrupts
 const CacheFn DC_FLUSH = (CacheFn)0x801D76E8;               // DCFlushRange
 const CacheFn IC_INVALIDATE = (CacheFn)0x801D77CC;          // ICInvalidateRange
+// The sound system's own pause (its flag at +0x720): the music at half its volume, the other sounds held; and back.
+const PauseFn SND_PAUSE = (PauseFn)0x80076860, SND_RESUME = (PauseFn)0x80076A6C;
+const u32 SND_SYSTEM = 0x805A01D0;
 const u32 ATTACH = 0x801C9C70;
 const u32 ALLOCATORS = 0x801CB13C, ALLOCATORS_END = 0x801CBC60;
 const int FADE = 3;  // frames: a sound cut off at once clicks
@@ -36,6 +40,7 @@ struct Started {
 struct Frame {
     int frame;
     u32 n;
+    bool paused;  // the sound system, before this frame
     Started s[24];
 };
 struct Defer {
@@ -53,6 +58,7 @@ Frame earlier;     // the ones this frame's earlier run started, less those it h
 Frame* now;        // the frame that runs now
 bool again_;       // ... for a second time or more
 u32 player;        // the SoundArchivePlayer
+int newest;        // the last frame that ran
 bool on;
 
 u32& at(u32 a) { return *(u32*)a; }
@@ -369,7 +375,8 @@ bool sndStart(u32 stubs)
     df.n = 0;
     again_ = df.guessing = false;
     player = sndGiven = 0;
-    SndCounts none = {0, 0, 0, 0, 0, 0};
+    newest = -1;
+    SndCounts none = {0, 0, 0, 0, 0, 0, 0};
     sndCounts = none;
     // A branch does not reach from the game's code to ours: each goes by way of a stub near it.
     const u32 calls[3] = {(u32)sndAllocCall, (u32)sndAttachCall, (u32)sndStopCall};
@@ -434,6 +441,16 @@ void sndFrame(int frame, bool again, int sure)
     if (df.n)
         flushDefers(sure);
     now = &frames[frame & 7];
+    // Its pause is not in what a rollback restores: back before the frame that paused, the sounds go on again.
+    const u32 system = at(SND_SYSTEM);
+    const bool paused = system && *(u8*)(system + 0x720);
+    if (again && frame <= newest && now->frame == frame && paused != now->paused) {
+        (paused ? SND_RESUME : SND_PAUSE)(system, 1);
+        ++sndCounts.pauses;
+    } else {
+        now->paused = paused;
+    }
+    newest = frame;
     if (again && now->frame == frame)
         earlier = *now;
     now->frame = frame;
