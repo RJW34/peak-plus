@@ -387,6 +387,7 @@ typedef struct {
 	uint32_t guessed, rollbacks, reruns, deepest, redo_differ;
 	uint8_t pass_reran;    /* frames were run again in this pass */
 	uint8_t paced;         /* with another Wii that rolls back: both keep the pace (pace_act) */
+	uint8_t catch_up;      /* after a stall: the frames that may still run at once, and one */
 	/* The pace of two Wiis that roll back (bo_session.c): when the next new frame is due, and how late the
 	 * peer's inputs come after the frame that needs them was due. */
 	uint64_t due;
@@ -397,7 +398,8 @@ typedef struct {
 	int32_t pace_scatter;       /* how well our window's middle is known */
 	int32_t hold_frame, delay_frame; /* the last frame held back; the frame the delay last changed at */
 	uint32_t hold_left, hold_step, held_us;
-	uint8_t short_windows, loose_windows, loose_need; /* in a row, for more and for less input delay */
+	uint8_t short_windows, loose_windows, loose_need; /* in a row, for more and for less input delay (a PC: lead) */
+	int32_t lead_least; /* the lead over a PC that the match began with */
 	int32_t counter_base;  /* game frame counter - GekkoNet frame at the start (119) */
 	/* counters for the caller's log */
 	uint32_t run_frames, run_waits, wait_ms_max, wait_ms_total, frames_unchecked, counter_moved;

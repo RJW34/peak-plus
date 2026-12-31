@@ -73,12 +73,13 @@ struct Range {
     u32 a, n;
 };
 // Brawl Online's fixed ranges (gp-v29): the RNGs, the game's globals the rollback restores, the main
-// thread's stack top, P+'s own variables.
+// thread's stack top, P+'s own variables. Without what it takes out again: 0x804A3E90-0x804A4408 are the
+// effects' seven ways to draw, each made on its first use with a flag that is not in the set; put back to
+// before that they stay empty, and the next draw jumps to address 0.
 const Range ADDS[] = {
     {0x805A00B8, 0x8},   {0x805A0420, 0x8},   {0x8059FF58, 0x4},   {0x804977B4, 0xC},   {0x807824D4, 0x4},
     {0x80494F20, 0x40},  {0x80494FA0, 0x20},  {0x8049E020, 0x40},  {0x8049EDE0, 0x60},  {0x804A3DE0, 0x60},
-    {0x804A3E60, 0x20},  {0x804A3EC0, 0x40},  {0x804A3F20, 0x20},  {0x804A3F60, 0x20},  {0x804A3FE0, 0x20},
-    {0x804A4580, 0x40},  {0x804A4680, 0x20},  {0x804A56C0, 0x20},  {0x804A5700, 0x20},  {0x804A5740, 0x20},
+    {0x804A3E60, 0x20},  {0x804A4580, 0x40},  {0x804A4680, 0x20},  {0x804A56C0, 0x20},  {0x804A5700, 0x20},  {0x804A5740, 0x20},
     {0x804A7F40, 0x40},  {0x804A9A80, 0xB20}, {0x804AA640, 0x40},  {0x804AA6E0, 0x40},  {0x804AA740, 0x2E0},
     {0x804ADB20, 0x140}, {0x804ADC80, 0x100}, {0x804AFA80, 0x20},  {0x805BAF04, 0x700}, {0x805BB608, 0x238},
     {0x805BBFC0, 0x100}, {0x805A0000, 0x40},  {0x805A0100, 0x80},  {0x805A0280, 0x80},  {0x805A0340, 0x40},
@@ -168,8 +169,9 @@ const u32 VSID8 = 0xA000, VSID9 = 0xB000;  // low 12 bits clear: a page's group 
 const u32 PTE_R = 0x100, PTE_C = 0x80, PP_RW = 2, PP_RO = 3;
 const u16 NONE = 0xFFFF;
 const u32 MAXCOPY = 2560;                  // pages with a copy at most (a 1v1 writes about 700)
-// ... of them free at each capture: Zelda's or Sheik's change writes 1,100 of a fighter's pages in one frame
-const u32 ROOM = 1300;
+// (half of them are free at each capture; Zelda's or Sheik's change writes 1,100 pages in one frame, but the copies
+// start anew right before it)
+const u32 COSTUME_ROOM = 0x130000;  // the biggest packed costume there is has 1,096,170 bytes
 const u32 BLOCK = 256, BLOCKS = 0x1000 / BLOCK;  // what is compared and copied of a page
 enum { F_TRACKED = 1, F_PART = 2, F_PROT = 4 };  // a page
 // A copy: no hashes yet; behind its page (which only draws have written since, snapLogicOnly); its page
@@ -231,6 +233,7 @@ struct Engine {
     u32 stackFrom;  // the main loop's frame: where the set's stack range starts for us
     u8* arena[2];   // the MEM1 blocks while the tables are taken from them
     u32 arenaLeft[2];
+    void* spare;    // the caller's part of it (snapSpare)
     u32 lcSave, fence, sent;  // the locked cache's contents while the engine uses it; a DMA fence; transfers queued
 } e;
 
@@ -383,7 +386,7 @@ void firstWrite(u32 p)
         return;
     if (!(e.flags[p] & F_PROT)) {
         ++e.st.spurious;  // not ours to protect (an old TLB entry): writable again anyway
-    } else if (e.slotOf[p] == NONE && !giveCopy(p)) {
+    } else if (e.slotOf[p] == NONE && !e.broken && !giveCopy(p)) {  // (broken: nothing goes back before the next capture)
         ++e.st.lost;
         e.broken = true;
     }
@@ -551,6 +554,8 @@ bool fail(char* why, const char* text)
 
 }  // namespace
 
+u32 snapHole[2];
+
 void snapRanges(void (*add)(u32 a, u32 e, u32 g), char* mods, u32 modsCap)
 {
     u32 netLo = 0, netHi = 0;
@@ -577,7 +582,8 @@ void snapRanges(void (*add)(u32 a, u32 e, u32 g), char* mods, u32 modsCap)
     while (okAddr(m) && seen++ < 64) {
         const u32* h = (const u32*)m;
         const u32 id = h[0], next = h[1], ns = h[3], si = h[4];
-        const bool own = (id >= 21297 && id <= 21302) || (m >= netLo && m < netHi);
+        // PPOnline (20560) keeps the pause and the quit in its data, wherever it was loaded: that goes back too.
+        const bool ppo = id == 20560, own = (id >= 21297 && id <= 21302) || (m >= netLo && m < netHi && !ppo);
         u32 bytes = 0;
         if (ns <= 64 && okAddr(si))
             for (u32 s = 0; s < ns; ++s) {
@@ -585,8 +591,12 @@ void snapRanges(void (*add)(u32 a, u32 e, u32 g), char* mods, u32 modsCap)
                 if (!off || !size || (off & 1))
                     continue;
                 bytes += size;
-                if (!own)
+                if (ppo && snapHole[0] >= off && snapHole[1] <= off + size) {
+                    add(off, snapHole[0], SNAP_G_REL);
+                    add(snapHole[1], off + size, SNAP_G_REL);
+                } else if (!own) {
                     add(off, off + size, SNAP_G_REL);
+                }
             }
         if (o && o < mods + modsCap - 48)
             o += sprintf(o, " %u%s:%u", id, own ? " (ours, left out)" : "", bytes);
@@ -640,7 +650,7 @@ static void copyAhead()
 }
 #endif
 
-bool snapStart(char* why)
+bool snapStart(char* why, u32 spare)
 {
     if (e.on)
         return true;
@@ -712,12 +722,18 @@ bool snapStart(char* why)
     // Storage. MEM1 heaps: the stub and the tables, then copies; MEM2 heaps: the page table, copies.
     u32 segA[MAXBLOCKS + 2], segN[MAXBLOCKS + 2], nSeg = 0, htab = 0;
     for (u32 i = 0; i < 6; ++i) {
-        const u32 size = HEAP_FREE(BORROW[i]) - 0x100, base = (u32)alloc(BORROW[i], size);
+        // (what fighter 4's keeps is for a costume loaded in the match, pps1_scratchAlloc)
+        const u32 size = HEAP_FREE(BORROW[i]) - 0x100 - (BORROW[i] == 21 ? COSTUME_ROOM : 0);
+        const u32 base = (u32)alloc(BORROW[i], size);
         if (!base)
             return fail(why, "could not take the borrowed heaps");
         // Whole pages only: a page shared with the heap next to it may be in the set.
         u32 a = (base + 0xFFF) & ~0xFFFu;
-        const u32 end = (base + size) & ~0xFFFu;
+        u32 end = (base + size) & ~0xFFFu;
+        if (BORROW[i] == 20) {
+            end -= spare;
+            e.spare = spare ? (void*)end : 0;
+        }
         if (i < 2) {
             e.arena[i] = (u8*)a;
             e.arenaLeft[i] = end > a ? end - a : 0;
@@ -846,6 +862,11 @@ bool snapStart(char* why)
     keepWritable((u32)&e, sizeof(e));
     keepWritable((u32)snapSave, sizeof(snapSave));
     keepWritable(r1 - 0x2000, e.stackFrom - r1 + 0x2000);
+    // The threads' records: when another thread uses the FPU, the OS saves the last one's registers into its record
+    // with SRR1 already set for the way back (OSFPUExceptionHandler, 0x801D8534). A fault there would lose it, the
+    // thread would go on with interrupts off and the next exception would halt the console.
+    for (u32 t = *(volatile u32*)0x800000DC, k = 0; okAddr(t) && k < 40; t = *(volatile u32*)(t + 0x2FC), ++k)
+        keepWritable(t, 0x318);
     e.nOwn = e.nCopies;
     // The page table: every page in its primary group, the tracked ones read-only and unwritten.
     e.htabC = htab;
@@ -924,6 +945,10 @@ bool snapStart(char* why)
         return true;
 #if defined(PPS3_DEBUG) || defined(PPS3_TESTLINK)
     fallBack();
+    // (a Dolphin's IOS leaves its memory unused: room for as many copies as without a spare part)
+    for (u32 a = 0x93620000; e.nSlots < MAXCOPY; a += 0x1000)
+        e.slotAddr[e.nSlots++] = a;
+    e.st.slots = e.nSlots;
     copyAhead();
     return true;
 #else
@@ -971,11 +996,21 @@ static void fallBack()
     syncAll();
 }
 
+void snapOpen()
+{
+    if (e.on)
+        e.broken = true;
+}
+
 void snapAnew()
 {
     if (!e.on)
         return;
     const u32 msr = irqOff(), t0 = tick();
+#ifdef PPS3_TESTLINK
+    const u32 last = pageOf(*(volatile u32*)0x800000D8);  // the FPU's last user, one of the records kept writable?
+    e.st.fpu += last != NONE && e.slotOf[last] < e.nOwn;
+#endif
     for (u32 k = 0; k < e.nTracked; ++k) {  // (a page may be writable with no copy: there was no room for one)
         const u32 p = e.tracked[k], s = e.slotOf[p];
         if (s < e.nOwn || (e.flags[p] & F_PROT))
@@ -1162,7 +1197,9 @@ bool snapCapture(u32 tag)
     if (!e.on)
         return false;
     // room for what the frames until the next capture may write for the first time
-    if (e.broken || (e.st.mode == SNAP_FAULTS && e.nCopies + ROOM > e.nSlots))
+    if (e.nCopies > e.st.most)
+        e.st.most = e.nCopies;
+    if (e.broken || (e.st.mode == SNAP_FAULTS && e.nCopies * 2 > e.nSlots))
         snapAnew();
     SCHED_OFF();
     const u32 msr = irqOff(), t0 = irqAt = tick();
@@ -1213,6 +1250,7 @@ int snapRestore()
 }
 
 u32 snapStubs() { return e.stubs; }
+void* snapSpare() { return e.spare; }
 
 void snapLogicOnly(bool on) { e.logicOnly = on; }
 

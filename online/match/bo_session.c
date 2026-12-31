@@ -1659,7 +1659,7 @@ static int barrier(BoSession *s, uint64_t now)
 				delay = s->cfg.test_local_delay - 1;
 			}
 			bo_ls_init(&s->run, s->cfg.gekko_magic, delay, (uint32_t)s->silence_us / 1000u);
-			s->run.adv_bias = lead;
+			s->run.adv_bias = s->lead_least = lead;
 			s->run.guesses = (uint8_t)(both || (s->armed && !s->peer.wii));
 			s->paced = (uint8_t)both;
 			ls(&l, "bo_session: input delay ");
@@ -2089,6 +2089,8 @@ static void match_quality(BoSession *s, int32_t frame, uint64_t now)
 #define REFRESH_US 12500u
 #define REFRESH_NEAR_US 1500u
 
+#define CATCH_UP_MAX 12 /* frames after a stall: the 7 that Brawl Online's Dolphin runs ahead, and those it makes meanwhile */
+
 static void hold_back(BoSession *s, uint32_t us)
 {
 	s->hold_left = us;
@@ -2173,23 +2175,33 @@ static void pace_window(BoSession *s)
 		const int32_t over = s->pace.late_us - (int32_t)s->cfg.patience_us, first = w * BO_PACE_WINDOW;
 		if (w < PACE_FIRST || first <= s->hold_frame || first <= s->delay_frame)
 			return;
-		if (s->run.adv_bias < BO_LEAD_MAX && !s->cfg.no_lead) {
-			if (missed * 3 >= BO_PACE_WINDOW) {
-				Line l = {{0}, 0};
-				++s->run.adv_bias;
-				s->delay_frame = s->run.head + PACE_LEAD_FRAMES;
-				ls(&l, "bo_session: lead now +");
-				lu(&l, (uint32_t)s->run.adv_bias);
-				ls(&l, " at frame ");
-				lu(&l, (uint32_t)s->run.head);
-				ls(&l, " (inputs too late: ");
-				lu(&l, (uint32_t)missed);
-				ls(&l, " of 16)");
-				emit(s, &l);
-			}
-		} else if (over > 0) {
+		const int more = s->run.adv_bias < BO_LEAD_MAX && !s->cfg.no_lead && missed * 3 >= BO_PACE_WINDOW;
+		/* a bad moment is not kept for the whole match: the further ahead the PC runs, the deeper it corrects itself */
+		s->loose_windows = tight > 1 || more ? 0 : s->loose_windows + 1;
+		if (more || (s->run.adv_bias > s->lead_least && s->loose_windows >= s->loose_need)) {
+			Line l = {{0}, 0};
+			s->run.adv_bias += more ? 1 : -1;
+			/* 4 s of calm for the first frame less, and twice as long for each after it */
+			if (!more)
+				s->loose_need = s->loose_need < 128 ? 2 * s->loose_need : 255;
+			else if (s->loose_need < PACE_LOOSE * 4)
+				s->loose_need = PACE_LOOSE * 4;
+			s->loose_windows = 0;
+			s->delay_frame = s->run.head + PACE_LEAD_FRAMES;
+			ls(&l, "bo_session: lead now ");
+			ls(&l, s->run.adv_bias < 0 ? "" : "+");
+			ld(&l, s->run.adv_bias);
+			ls(&l, " at frame ");
+			lu(&l, (uint32_t)s->run.head);
+			ls(&l, " (inputs too late: ");
+			lu(&l, (uint32_t)missed);
+			ls(&l, " of 16)");
+			emit(s, &l);
+		} else if (over > 0 && (s->run.adv_bias >= BO_LEAD_MAX || s->cfg.no_lead)) {
 			hold_back(s, (uint32_t)over);
 		}
+		if (s->loose_windows == 255)
+			s->loose_windows = 254;
 		return;
 	}
 	d[0] = BO_DG_PACE;
@@ -2337,8 +2349,24 @@ static int running(BoSession *s, uint64_t now)
 		return BO_WAIT;
 	if (r->guesses && frame != s->pass_frame && frame == r->head) {
 		const uint32_t slot = (uint32_t)frame % BO_PACE_RING;
-		if (now - s->due > FRAME_US) /* a stall is not made up for */
-			s->due = now;
+		if (now - s->due > FRAME_US) {
+			/* A stall is not made up for: another Wii waits for us. A PC runs on for as long as it may guess, and
+			 * takes 20 s to fall back to its lead, correcting itself that deep all the while: the frames it has
+			 * sent by now run at once, undrawn. (Only after a real stall: not when every frame takes too long.) */
+			const int32_t here = r->remote_have - frame - 1;
+			if (!s->catch_up && !s->paced && now - s->due > 3 * FRAME_US)
+				s->catch_up = CATCH_UP_MAX + 1;
+			if (s->catch_up > 1 && here > 0) {
+				--s->catch_up;
+				if (now - s->due > (uint32_t)here * FRAME_US)
+					s->due = now - (uint32_t)here * FRAME_US;
+			} else {
+				s->catch_up = 0;
+				s->due = now;
+			}
+		} else {
+			s->catch_up = 0;
+		}
 		s->top_us[slot] = (uint32_t)s->due;
 		if (r->remote_have >= frame)
 			s->late_us[slot] = (int32_t)(s->seen_us[slot] - s->top_us[slot]);

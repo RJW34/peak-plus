@@ -43,7 +43,7 @@ struct RbSide
   {
     uint32_t rng[3], fc, pc, asked;
     uint8_t set;
-  } kept{};
+  } kept{}, tops[32]{};
   // the disc: a file the game has asked for (a frame that did not happen may ask for one too), and what has
   // been read, which going back does not undo
   bool disc = false;
@@ -92,6 +92,8 @@ struct RbSide
   std::map<int32_t, uint64_t> read_at;
   uint32_t slow_us = 0;  // a drawn frame's extra
   int stall_at = 0, slow_clock = 0, slow_pc = 0;
+  uint32_t stall_us = 300000;
+  std::vector<int> led_by;  // a Dolphin's frames ahead of the Wii, at each of its frames
   // Brawl Online's Dolphin (GameplaySession.cpp's HardTimeSync, UpdateTimeSync; GekkoNet's AdvantageHistory):
   // it guesses at once, up to 7 frames, and keeps the pace by the gap that the two sides' frame advantages tell
   bool pc = false, sees_pc = false;
@@ -179,6 +181,21 @@ struct RbSide
     pad[2] = (uint8_t)(buttons >> 8), pad[3] = (uint8_t)buttons;
     pad[0x30] = (uint8_t)stick;
   }
+  State Now()
+  {
+    TestImage& m = *sd->g.img;
+    return {{m.Rd32(RNG[0]), m.Rd32(RNG[1]), m.Rd32(RNG[2])}, sd->g.fc, sd->g.pc, asked, m.At(RB_RULE + 0x74)[0]};
+  }
+  // GekkoNet saves every frame: it goes back to the first one guessed wrong, and stays 7 ahead of a slow peer
+  void EachSaved(BoSession& s)
+  {
+    tops[s.run.frame % 32] = Now();
+    if (s.kept < s.run.sure && s.run.sure < s.run.frame && s.game_set_frame < 0)
+    {
+      s.kept = s.run.sure;
+      kept = tops[s.kept % 32];
+    }
+  }
   static int Save(void* ctx, int32_t)
   {
     RbSide& x = *static_cast<RbSide*>(static_cast<Side*>(ctx)->user);
@@ -186,8 +203,7 @@ struct RbSide
     if (++x.saves == x.fail_save_at)
       return 0;
     x.extra_us += SAVE_US;
-    TestImage& m = *x.sd->g.img;
-    x.kept = {{m.Rd32(RNG[0]), m.Rd32(RNG[1]), m.Rd32(RNG[2])}, x.sd->g.fc, x.sd->g.pc, x.asked, m.At(RB_RULE + 0x74)[0]};
+    x.kept = x.Now();
     return 1;
   }
   static int Load(void* ctx)
@@ -230,6 +246,8 @@ struct RbSide
         s.s->peer.wii = 0;
       if (s.s->phase != BO_PH_RUNNING && s.s->phase != BO_PH_START_BARRIER)
         return;
+      if (pc && s.s->phase == BO_PH_RUNNING)
+        EachSaved(*s.s);
       Read(s.now, pad);
       bo_session_set_local_input(s.s.get(), pad);
       if (s.s->phase == BO_PH_RUNNING && s.now >= s.s->due && !read_at.count(s.s->run.head))
@@ -274,12 +292,13 @@ struct RbSide
     uint32_t us = extra_us;
     extra_us = 0;
     if (stall_at && f == stall_at && !s.s->rerun)
-      us += 300000;
+      us += stall_us;
     if (slow_clock && f % slow_clock == 0 && !s.s->rerun)
       ++s.s->due;
     if (pc && !s.s->rerun)
     {
       PcPace(*s.s, f);
+      led_by.push_back(s.s->run.head - other->s->run.head);
       s.s->due += slow_pc;
     }
     us += LOGIC_US + r.below(LOGIC_MORE_US);
@@ -319,12 +338,14 @@ struct RbTrouble
   uint32_t slow_us = 0;                    // a drawn frame's extra
   int fail_save_at = 0, fail_load_at = 0;  // that save or load does not work
   int stall_at = 0;                        // 300 ms pass in this frame
+  int wii_stall_at = 0;                    // the host's frame that takes 560 ms (Zelda's files), against a Dolphin
   int gone_at = 0;                         // switched off
   int slow_clock = 0;                      // a frame in this many takes 1 us more than the host's
   bool disc = false;                       // both games load something every second or so
   bool pc = false;                         // the joiner is Brawl Online's Dolphin
   int slow_pc = 0;                         // ... and its frames take so many us too long
   int songs = 0;                           // the host's stage starts a song every so many frames
+  int bad_from = 0;                        // everything takes 45 ms longer for 200 frames from this one on
 };
 
 int g_false_sets = 0;
@@ -366,6 +387,8 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
   x[1].fail_save_at = w.fail_save_at;
   x[1].fail_load_at = w.fail_load_at;
   x[1].stall_at = w.stall_at;
+  x[0].stall_at = w.wii_stall_at;
+  x[0].stall_us = 560000;
   x[1].slow_clock = w.slow_clock;
   x[1].slow_pc = w.slow_pc;
   x[1].pc = x[0].sees_pc = w.pc;
@@ -373,9 +396,27 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
   p.Run(T0 + 60 * S + (uint64_t)c.frames * 40000, [&] {
     if (w.gone_at && p.j.s->phase == BO_PH_RUNNING && p.j.s->run.head >= w.gone_at)
       p.j.active = false;
+    if (w.bad_from)
+      p.net.delay_us = c.delay_us + (p.h.s->run.head >= w.bad_from && p.h.s->run.head < w.bad_from + 200 ? 45000 : 0);
     return x[0].ended && (x[1].ended || !p.j.active);
   });
   g_false_sets += x[0].false_sets + x[1].false_sets;
+  if (w.wii_stall_at && x[1].led_by.size() > w.wii_stall_at + 1300u)
+  {
+    // it runs on while we stand still, and is back at its lead soon after, not at its own half a percent
+    const auto mean = [&](int from) {
+      double sum = 0;
+      for (int i = 0; i < 60; ++i)
+        sum += x[1].led_by[from + i] / 60.0;
+      return sum;
+    };
+    const double led = mean(w.wii_stall_at - 60), after = mean(w.wii_stall_at + 30);
+    if (print)
+      std::printf("   %-34s the PC ahead by %.1f frames before, then a second each %.1f %.1f %.1f, after 10 s %.1f, 20 s %.1f; "
+                  "pictures left out %d\n", c.name, led, after, mean(w.wii_stall_at + 90), mean(w.wii_stall_at + 150),
+                  mean(w.wii_stall_at + 600), mean(w.wii_stall_at + 1200), x[0].skipped);
+    CHECKF(after < led + 2.5, "%s seed %u: the PC %.1f frames ahead after a stall, %.1f before", c.name, seed, after, led);
+  }
   if (w.gone_at || w.fail_load_at)
   {
     // the host plays no further than its guesses go, and ends as it does without rollback
@@ -386,6 +427,14 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     std::printf("   %-34s the host ended at frame %d with '%s' %s\n", c.name, s.run.head, s.end_reason, s.error);
     p.DumpOnFail(before);
     return;
+  }
+  if (w.bad_from)  // the lead over a PC went up for it, and has come back down
+  {
+    CHECKF(p.h.s->loose_need > 16 && p.h.s->run.adv_bias == p.h.s->lead_least, "%s seed %u: lead %d, at first %d, need %u",
+           c.name, seed, p.h.s->run.adv_bias, p.h.s->lead_least, p.h.s->loose_need);
+    if (print)
+      std::printf("   %-34s lead %d at the end, %d at first, %u windows of calm for the next\n", c.name, p.h.s->run.adv_bias,
+                  p.h.s->lead_least, p.h.s->loose_need);
   }
   const size_t n = std::min(x[0].ran.size(), x[1].ran.size());
   size_t bad_pads = 0, bad_state = 0, first_bad = 0;
@@ -435,7 +484,7 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     }
     if (w.slow_pc)  // the match at its speed
       CHECKF(std::fabs(fps - 1e6 / (1e6 / 59.94 + w.slow_pc)) < 0.3, "%s: %.2f frames a second", c.name, fps);
-    if (!w.fail_save_at && !w.stall_at && !w.disc && !w.slow_pc)
+    if (!w.fail_save_at && !w.stall_at && !w.wii_stall_at && !w.disc && !w.slow_pc)
     {
       CHECKF(fps > (c.loss < 5 ? 59.7 : 58.0) && fps < 60.1, "%s seed %u: %.2f frames a second", c.name, seed, fps);
       CHECKF(s.run.delay <= c.max_delay, "%s seed %u: input delay %d", c.name, seed, s.run.delay);
@@ -498,6 +547,20 @@ void test_rollback()
   for (const auto& c : pcs)
     for (uint32_t seed = 1; seed <= 6; ++seed)
       RollbackCase(c, seed, seed == 1, w);
+  w.wii_stall_at = 1500;
+  static const RbCase stalls[] = {
+      {"a PC: we load for 0.56 s, 1 ms", 1000, 1500, 1, 0, 3600, 0, 100, 0.0},
+      {"a PC: we load for 0.56 s, 15 ms", 15000, 4000, 1, 0, 3600, 0, 100, 0.0},
+      {"a PC: we load for 0.56 s, 25 ms", 25000, 8000, 2, 0, 3600, 0, 100, 0.0},
+  };
+  for (const auto& c : stalls)
+    for (uint32_t seed = 1; seed <= 6; ++seed)
+      RollbackCase(c, seed, seed == 1, w);
+  w.wii_stall_at = 0;
+  w.bad_from = 600;
+  for (uint32_t seed = 1; seed <= 6; ++seed)
+    RollbackCase({"a PC: 45 ms more for 3 s", 5000, 3000, 1, 0, 6000, 0, 100, 0.0}, seed, seed == 1, w);
+  w.bad_from = 0;
   w.songs = 200;
   for (uint32_t seed = 1; seed <= 6; ++seed)
     RollbackCase({"a PC: songs change, 5 ms, jitter 3", 5000, 3000, 1, 0, 3600, 0, 10, 97.0}, seed, seed == 1, w);

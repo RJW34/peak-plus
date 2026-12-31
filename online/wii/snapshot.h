@@ -45,6 +45,8 @@ struct SnapStats {
     u32 faults, faultTicks, faultMax, lost, spurious;
     u32 late;                 // pages found written with no copy from before
     u32 hid2, captures, anew;  // snapAnew's calls
+    u32 most;                  // the most copies there were at a capture
+    u32 fpu;                   // tests: snapAnew's calls with a thread's record on a page of the set due to be written by the OS
     u32 irqMax;               // the longest time interrupts waited for a capture or restore, in ticks
     SnapOp op[2][2];          // [captures, restores][every written page, those the logic wrote (snapLogicOnly)]
     u32 draws, drawPages, drawTicks;  // snapDraw's calls, the pages only draws wrote, its time
@@ -53,7 +55,9 @@ struct SnapStats {
 
 // Starts the engine for this match. false, with the reason in `why` (at least 96 bytes), when it
 // cannot: the heaps it borrows are in use, the memory layout is not the one expected, no room.
-bool snapStart(char* why);
+// `spare` bytes (0x1000s) of what it borrows are left to the caller, at snapSpare() until snapStop.
+bool snapStart(char* why, u32 spare);
+void* snapSpare();
 void snapStop();
 bool snapOn();
 u32 snapStubs();  // room for a few short stubs in MEM1 while the engine is on (128 bytes, 32-byte aligned)
@@ -68,6 +72,9 @@ int snapRestore();
 // Every copy let go of, the last capture with them, and a new start: after something wrote to the state that
 // is not the CPU (the disc), which marks no page as written.
 void snapAnew();
+// A load begins that nothing will ever go back over: until the next capture (which starts anew) what is written
+// for the first time needs no copy.
+void snapOpen();
 // Leaves out the pages only a draw has written: no logic reads what a draw writes, and the next draw
 // writes it again. The caller says when each draw starts and ends (snapDraw).
 void snapLogicOnly(bool on);
@@ -84,6 +91,8 @@ const char* snapGroup(u32 addr);
 // bss (g SNAP_G_REL; ours left out). `mods`, when not 0, gets "id:bytes" for each module.
 enum { SNAP_HEAPS = 41, SNAP_G_DOL = SNAP_HEAPS, SNAP_G_REL, SNAP_GROUPS };
 void snapRanges(void (*add)(u32 a, u32 e, u32 g), char* mods, u32 modsCap);
+// PPOnline's mailbox and LOCAL, which the network side writes (from, to): never put back.
+extern u32 snapHole[2];
 const char* snapGroupName(u32 g);
 
 #endif

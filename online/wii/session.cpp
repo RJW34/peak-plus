@@ -58,6 +58,7 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "lowlat.h"
 #include "rollback_sound.h"
 #include "snapshot.h"
+#include "preload.h"
 
 // The session log, journal and test latency: debug builds, but not the rollback test build (PPS3_RBT),
 // whose matches are offline. The test latency alone: PPS3_TESTLINK builds.
@@ -380,25 +381,53 @@ void sendFn(void*, uint32_t ip, uint16_t port, const uint8_t* d, uint32_t n)
 }
 
 // The game's file manager (0x8059FFF4) has a request in one of its two queues.
-int loadingFn(void*)
+bool readsFiles()
 {
     const u32 files = *(volatile u32*)0x8059FFF4;
     for (u32 off = 8; files && off <= 0xC; off += 4) {
         const u32 queue = *(volatile u32*)(files + off), entries = queue ? *(volatile u32*)(queue + 0x18) : 0;
         if (entries && *(volatile unsigned short*)(entries + 2))
-            return 1;
+            return true;
     }
-    return 0;
+    return false;
+}
+
+// Those, or the sound loader (g_sndSystem +0xB98) has a group queued or in work: a frame that is still a guess
+// must not get what it asked for.
+int loadingFn(void*)
+{
+    const u32 snd = *(volatile u32*)0x805A01D0, loader = snd ? *(volatile u32*)(snd + 0xB98) : 0;
+    const u32 queued = loader ? *(volatile u32*)(loader + 0xCC8) : 0, busy = loader ? *(volatile u32*)(loader + 0xCCC) : 0;
+    return readsFiles() || (queued <= 0x95 && busy <= 0x95 && queued + busy);
 }
 
 // After the disc has written to memory (which marks no page as written) the copies start anew.
+void crumb(const char* text);
 bool discReads;
+u64 discSince;
+void discBegins()
+{
+    if (discReads)
+        return;
+    discReads = true;
+    discSince = nowUs();
+    if (S->phase == BO_PH_RUNNING)
+        snapOpen();
+}
 void discDone()
 {
     if (!discReads)
         return;
     discReads = false;
     snapAnew();
+#ifdef PPS3_TESTLINK
+    char files[300], line[400];
+    preNote(files, sizeof(files));
+    if (S->phase == BO_PH_RUNNING) {
+        sprintf(line, "rollback: a load before frame %d took %u us (FPU %u):%s", S->run.head, (u32)(nowUs() - discSince), snapStats().fpu, files);
+        crumb(line);
+    }
+#endif
 }
 
 void noteLoad(int kind)
@@ -416,14 +445,23 @@ int ioWaitFn(void*)
 {
     static bool busy;
     static u32 at;  // one step a retrace
-    if (!host || !host->ioStep || (busy && llRetraces() == at))
+    if (!host || !host->ioStep)
         return reading = busy;
+    if (busy && llRetraces() == at) {
+        // (but a file that is there already goes on at once, and so does the match with the last one)
+        const bool files = readsFiles();
+        if (files)
+            ((void (*)(u32))0x80022F84)(*(volatile u32*)0x8059FFF4);  // gfFileIOManager::update
+        if (!files || loadingFn(0))
+            return reading = busy;
+    }
     at = llRetraces();
-    discReads = discReads || loadingFn(0);
+    if (readsFiles())
+        discBegins();
     busy = host->ioStep() != 0;
     loadWaits += busy;
     if (busy)
-        noteLoad(loadingFn(0) ? 0 : S->music ? 2 : 1);
+        noteLoad(readsFiles() ? 0 : S->music ? 2 : 1);
     if (!busy)
         discDone();
     return reading = busy;
@@ -601,6 +639,8 @@ void giveLocalInput()
     if (host->localPad(conf->testInput ? -1 : (int)S->cfg.local_pad, S->local_slot, pad)) {
 #ifdef PPS3_DEBUG
         probeTake();
+#endif
+#ifdef PPS3_TESTLINK
         // pause, then L+R+A+START (counted in the session's frames: the game's own stop in the pause)
         if (conf->testQuitFrame && S->phase == BO_PH_RUNNING && (u32)S->run.head >= conf->testQuitFrame) {
             const u32 at = ((u32)S->run.head - conf->testQuitFrame) % 240;
@@ -626,9 +666,11 @@ int armFn(void*)
         return 0;
 #endif
     char why[120], line[200];
-    const bool ok = snapStart(why);
+    const bool ok = snapStart(why, preWanted() ? PRE_ROOM : 0);
     guessFrom = 30;
     const bool snd = ok && sndStart(snapStubs());
+    if (ok)
+        preStart(snapStubs() + SND_STUBS, snapSpare());
     sprintf(line, "rollback: %s%s", !ok ? "not in this match: " : snd ? "ready" : "ready, but the sound code is not Brawl's",
             ok ? "" : why);
     crumb(line);
@@ -659,14 +701,15 @@ void rollbackEnd()
                             ((S->phase == BO_PH_COUNTDOWN || S->phase == BO_PH_START_BARRIER || S->phase == BO_PH_RUNNING) &&
                              S->run.guesses))))
         return;
+    preStop();
     sndStop();
     snapStop();
     const SnapStats& s = snapStats();
     const SnapOp &c = s.op[0][0], &r = s.op[1][0];
     char line[480];
-    sprintf(line, "rollback: engine off; copies %u of %u, first writes %u (longest %u us), lost %u, late %u; saves %u: %u us, "
+    sprintf(line, "rollback: engine off; copies %u of %u, at most %u, first writes %u (longest %u us), lost %u, late %u; saves %u: %u us, "
                   "longest %u, pages %u; loads %u: %u us, longest %u, pages %u; interrupts held up to %u us; new frames not drawn (late) %u, retraces waited for loads %u, started anew %u",
-            s.copies, s.slots, s.faults, s.faultMax * 4 / 243, s.lost, s.late, c.n, c.n ? c.ticks / c.n * 4 / 243 : 0,
+            s.copies, s.slots, s.most, s.faults, s.faultMax * 4 / 243, s.lost, s.late, c.n, c.n ? c.ticks / c.n * 4 / 243 : 0,
             c.ticksMax * 4 / 243, c.n ? c.pages / c.n : 0, r.n, r.n ? r.ticks / r.n * 4 / 243 : 0, r.ticksMax * 4 / 243,
             r.n ? r.pages / r.n : 0, s.irqMax * 4 / 243, undrawn, loadWaits, s.anew);
     crumb(line);
@@ -760,7 +803,9 @@ void waitLoop(bool stage)
         // a timed start (the start barrier, the joiner's countdown_at) and the running match's
         // inputs are polled by the tick; but not while the game loads a file: with the network asked
         // without a pause, a Wii does not get to read its card (Zelda's files were not there after 10 s)
-        if (reading || !(S->phase == BO_PH_START_BARRIER || S->phase == BO_PH_RUNNING ||
+        if (reading && running && nowUs() - t0 < 50000)  // (files read ahead are there after a few of these)
+            ((void (*)(long long))0x801E1A80)(TICKS_PER_MS);  // OSSleepTicks: the threads below ours read the card
+        else if (reading || !(S->phase == BO_PH_START_BARRIER || S->phase == BO_PH_RUNNING ||
               (S->phase == BO_PH_BARRIER && S->has_countdown_at)))
             VIWaitForRetrace();
     }
@@ -1078,6 +1123,8 @@ void sessionLoopTop()
         if (rolls())
             drawnFrom = nowUs();
     }
+    if (!readsFiles())
+        preStep();
     // the countdown's copies are never used: they make room for the pages a match writes, before it starts
     if (S->phase == BO_PH_COUNTDOWN && snapOn()) {
         if (loadingFn(0))

@@ -96,6 +96,12 @@ struct Config {
 #endif
 } cfg;
 const PpwHost* plugHost;
+#if defined(PPS3_AUTOPLAY) && defined(PPS3_NOPPO)
+// A Wii that plays by itself: the module in the chat's place takes it home (selfplay_wii.cpp), which the
+// menus' backend loads and calls in a build that has it.
+#define PPS3_PLAYER
+const PpwChat* player;
+#endif
 
 enum Phase { NO_CONFIG, NET_STARTING, SEARCHING, CONNECTING, CONNECTED, RELEASING, ECHOING, CAPACITY, SESSION, PPO, DONE, FAILED };
 Phase phase = NO_CONFIG;
@@ -276,6 +282,8 @@ bool readConfig()
         json_u32(v, &cfg.sc.testRollbackGames);
     if (json_get(obj, "testStage", &v) == 0)
         json_u32(v, &cfg.sc.testStage);
+    if (json_get(obj, "testQuitFrame", &v) == 0)
+        json_u32(v, &cfg.sc.testQuitFrame);
     if (json_get(obj, "testShiftMs", &v) == 0)
         json_u32(v, &cfg.sc.testShiftMs);
     if (json_get(obj, "testNoAlignGames", &v) == 0)
@@ -776,6 +784,10 @@ void begin()
         phase = PPO;
         return;
     }
+#endif
+#ifdef PPS3_PLAYER
+    if (cfg.autoPlay && cfg.chat)
+        player = chatLoad(cfg.uid, cfg.slot);
 #endif
     if (!configured) {
         // Record mode: nothing is logged through ppw_log (its first line takes 68 KB of the Network
@@ -2031,7 +2043,8 @@ const uint8_t* prRead(void*, uint32_t a, uint32_t n);
 // first two GameCube pads are ours from the first menu on, no controller needed: the menus' presses below,
 // by scene and by loop passes since the scene began, then random input in the match, until n matches were
 // played. "autoPlaySeconds" quits each match after that long (pause, then L+R+A+START); "autoPlaySeed" picks other
-// fighters and input. A session's match takes its input from the session ("testInput"), only the menus from here.
+// input and fighters: every match has the next two of FIGHTERS, 21 of them the whole roster; and another stage. A session's match takes
+// its input from the session ("testInput"), only the menus from here.
 namespace autoplay {
 const u32 SLOTS = 0x805BAD00, SLOT = 0x40;  // the pad thread's pads
 enum { A = 0x100, B = 0x200, START = 0x1000, Z = 0x10, R = 0x20, L = 0x40 };
@@ -2057,6 +2070,10 @@ const Act ACTS[] = {
     {SSS, 0, 246, 9, A, 0, 0},
 };
 const u32 PERIOD[OTHER + 1] = {1500, 1500, 500, 0, 0};
+// the game's numbers of P+'s fighters (Sheik, the Ice Climbers and the three Pokemon each their own)
+const unsigned char FIGHTERS[42] = {
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x11, 0x13, 0x14, 0x15, 0x16,
+    0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1E, 0x20, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x32, 0x33, 0x35};
 unsigned char pads[2][SLOT] __attribute__((aligned(32)));
 u32 scene = OTHER + 1, t, played, prev[2], rng[2], hold[2], held[2];
 signed char stick[2][2];
@@ -2075,9 +2092,28 @@ u32 random(u32& x)
     return x ^= x << 5;
 }
 
+// The match's two fighters into the character select's records (lobbyApply's), on the stage select.
+void fighters()
+{
+    const u32 gg = *(volatile u32*)0x805A00E0, sel = okAddr(gg) ? *(volatile u32*)(gg + 0x10) : 0;
+    if (!okAddr(sel))
+        return;
+    for (u32 p = 0; p < 2; ++p) {
+        volatile unsigned char* r = (volatile unsigned char*)(sel + 0xB8 + p * 0x5C);
+        // (from 1000 on: the same fighter twice)
+        r[0] = FIGHTERS[(cfg.autoSeed < 1000 ? (cfg.autoSeed + played) * 2 + p : cfg.autoSeed - 1000 + played) % sizeof(FIGHTERS)];
+        r[5] = 0;  // the first costume, no alternative one
+        *(volatile u32*)(0x901C4618 + p * 0x5C) = 0;
+    }
+}
+
 // Every loop top.
 void top()
 {
+#ifdef PPS3_PLAYER
+    if (player)
+        player->frame(0, inMatch(), 0);
+#endif
     on = cfg.autoPlay && !done && prAt[0];
     if (!on)
         return;
@@ -2108,6 +2144,8 @@ void top()
         on = false;
         return;
     }
+    if (scene == SSS)
+        fighters();
     const u32 at = PERIOD[scene] ? t % PERIOD[scene] : t;
     ++t;
     const u32 end = cfg.autoSecs * 60;
@@ -2146,6 +2184,11 @@ void top()
                     y = a.y;
                     if (scene == CSS && a.len == 42)  // along the top row, by the seed
                         x += (signed char)((cfg.autoSeed * (p ? 37 : 23)) % 60 * (p ? -1 : 1));
+                    if (scene == SSS && a.len == 13) {  // another way each match, and each try: another stage
+                        const u32 v = (cfg.autoSeed + played) * 7 + t / PERIOD[SSS];
+                        x = (signed char)((int)(v * 61 % 201) - 100);
+                        y = (signed char)((int)(v * 97 % 201) - 100);
+                    }
                 }
             }
         }
@@ -2174,6 +2217,7 @@ const u32 START = 150, FIRST = 300, EVERY = 30, DEPTHS = 4, KINDS = 2, DIFFS = 6
 enum { IDLE, RUN1, RUN2 };
 bool on, tried, padsHeld, reset;
 char why[112];
+char what[48];  // the match's stage and fighters
 u32 startFrame, phase, S, K, kind, done, nextAt, depth, sum1, aborted;
 bool noDraw;       // this pass is a run 2's
 u32 drawn;         // run 2 passes that drew all the same (llDraw refused)
@@ -2260,6 +2304,10 @@ void begin()
         on = false;
         logLine("rollback self-test: off (the main loop is not the one expected, or no hooks)");
     }
+    const u32 gg = *(volatile u32*)0x805A00E0, mm = okAddr(gg) ? *(volatile u32*)(gg + 8) : 0;  // the match's setup
+    if (okAddr(mm))
+        sprintf(what, "stage %02x, fighters %02x %02x", *(volatile unsigned short*)(mm + 0x1A), *(volatile unsigned char*)(mm + 0x98),
+                *(volatile unsigned char*)(mm + 0x98 + 0x5C));
 }
 
 // The window is over: the next one's kind from here on, so that its captures have settled by then.
@@ -2298,7 +2346,7 @@ void top()
         reset |= f < START;  // the match's frame count starts again from 1 once it is under way
         if (!tried && reset && f >= START && !ending) {
             tried = true;
-            if (snapStart(why)) {
+            if (snapStart(why, 0)) {
                 startFrame = f;
                 sndStart(snapStubs());
             }
@@ -2418,6 +2466,7 @@ void report()
     void* f = FAFopen(path_, "w");
     sprintf(line, "Peak+ rollback self-test 2, match %u since boot. Times in ms, avg / max.", prMatch);
     prLine(f, line);
+    prLine(f, what);
     const SnapStats& s = snapStats();
     if (!startFrame) {
         sprintf(line, "engine: not started: %s", why[0] ? why : "the match ended before game frame 150");

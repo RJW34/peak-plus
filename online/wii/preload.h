@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 RJW34
+//
+// preload.h: Zelda's and Sheik's files, read ahead of a change in a match with rollback.
+#ifndef PPW_PRELOAD_H
+#define PPW_PRELOAD_H
+
+const unsigned PRE_STUB = 16;         // bytes
+const unsigned PRE_ROOM = 0x4B0000;   // bytes, 32-byte aligned: Zelda's motion file, a costume and the thread
+// Is one of the two in this match (its records are set up)?
+bool preWanted();
+// Puts the call into the game's card reading, by way of `stub` (PRE_STUB bytes in MEM1), and starts reading into
+// `room`. The memory is ours until preStop has returned.
+void preStart(unsigned stub, void* room);
+void preStop();
+// Every loop top at which the game reads nothing itself: the next piece.
+void preStep();
+// The files the game asked for since the last call, for the log.
+void preNote(char* text, unsigned cap);
+
+#endif

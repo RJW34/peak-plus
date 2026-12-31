@@ -22,6 +22,7 @@ void OSReport(const char* fmt, ...);
 extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 }
 #include "ppo_backend.h"
+#include "snapshot.h"
 
 namespace {
 
@@ -131,6 +132,8 @@ bool ppoFind()
                     block.session = sSize ? (u8*)(a + sOff) : 0;
                     block.session_size = sSize;
                     block.version = version;
+                    snapHole[0] = a + mbOff;
+                    snapHole[1] = a + (lSize ? lOff + lSize : mbOff + MAILBOX_SIZE);
                     return true;
                 }
             }

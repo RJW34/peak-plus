@@ -40,7 +40,7 @@ struct SessionConfig {
     unsigned testShiftMs;    // "testShiftMs" (the same builds): the match's clock is moved so much at frame 120
     unsigned testNoAlignGames;  // "testNoAlignGames": in these the match's clock isn't brought in step with the TV
     unsigned testFighter;    // the character number our player locks in, whoever was picked (0: as picked)
-    unsigned testQuitFrame;  // "autoPlaySeconds" (PPS3_DEBUG builds only): our player quits the match then
+    unsigned testQuitFrame;  // "autoPlaySeconds" (PPS3_DEBUG builds), "testQuitFrame": our player quits the match then
     // The lobby glue (lobby.cpp): the match set up from P+'s Versus CSS and the session's lobby
     bool lobby;          // "lobby" (default true); false: both machines set up by hand, as before S4's glue
     bool direct;         // "mode": Direct (else Unranked: no stage picks, no pause)
