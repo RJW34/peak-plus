@@ -35,6 +35,10 @@ const u32 HEADER_SIZE = 0x24;
 const u32 H_VERSION = 4, H_SIZE = 6, H_MAILBOX_OFF = 8, H_MAILBOX_SIZE = 0xA, H_SESSION_OFF = 0xC,
           H_SESSION_SIZE = 0xE, H_LOCAL_OFF = 0x10, H_LOCAL_SIZE = 0x12;
 const u32 MAILBOX_SIZE = 0x410;
+const u32 L_ASPECT = 0xF4, L_STANDARD = 0x1A1;
+// 4:3 times the video mode's scale (gfCameraManager +0x73C: 686/704, PAL 682/704 or 0.96875), as a float's bits: the
+// cameras' 16:9 has the same scale in it, so the ratio is 3/4.
+const u32 ASPECT = 0x3FA64D93u, ASPECT_PAL = 0x3FA55555u, SCALE_PAL = 0x3F780000u;
 
 PpoBlock block;
 bool started;
@@ -168,3 +172,12 @@ void ppoStep()
 }
 
 unsigned ppoSessionBlock() { return started ? (unsigned)block.session : 0; }
+
+void ppoStandard(bool on)
+{
+    if (!started || block.version < 15 || block.local_size <= L_STANDARD)
+        return;
+    const u32 cameras = rd32(0x8059FFC0);  // gfCameraManager
+    *(volatile u32*)(block.local + L_ASPECT) = !on ? 0 : ram(cameras, 0x740) && rd32(cameras + 0x73C) == SCALE_PAL ? ASPECT_PAL : ASPECT;
+    block.local[L_STANDARD] = on;
+}

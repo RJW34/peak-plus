@@ -1533,7 +1533,9 @@ static int match_start(BoSession *s, uint64_t now)
 		}
 		pin_substage(s, seeds[0], 0);
 	}
-	if (s->cfg.pin_screen)
+	if (s->cfg.pin_screen) {
+		if (s->env.pin)
+			s->env.pin(s->env.ctx);
 		bo_pin_screen(m);
 	bo_write_seeds(m, seeds);
 	write_u32(s, BO_OBJECT_SERIAL_COUNTER, BO_SERIAL_COUNTER_START);

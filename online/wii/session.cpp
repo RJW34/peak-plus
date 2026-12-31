@@ -59,6 +59,9 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #include "rollback_sound.h"
 #include "snapshot.h"
 #include "preload.h"
+#ifndef PPS3_NOPPO
+#include "ppo_backend.h"
+#endif
 
 // The session log, journal and test latency: debug builds, but not the rollback test build (PPS3_RBT),
 // whose matches are offline. The test latency alone: PPS3_TESTLINK builds.
@@ -219,6 +222,24 @@ bool validAddr(u32 a, u32 n)
 {
     // MEM1, and MEM2 below 0x93600000 (above it is IOS's on a Wii), as PPS1's validAddr.
     return (a >= 0x80000000 && a + n <= 0x81800000 && a + n > a) || (a >= 0x90000000 && a + n <= 0x93600000 && a + n > a);
+}
+
+// A console set to 4:3: a match is played with everybody's 16:9 cameras, and PPOnline puts this console's own back after
+// it (its setupMatch, restoreStandardCamera). It draws the match for a 4:3 screen while it is told to.
+bool drawn43;
+void crumb(const char* text);
+
+void draw43(bool on)
+{
+#ifndef PPS3_NOPPO
+    if (on == drawn43)
+        return;
+    drawn43 = on;
+    ppoStandard(on);
+#ifdef PPS3_TESTLINK
+    crumb(on ? "screen: this match is drawn for 4:3" : "screen: as it was");
+#endif
+#endif
 }
 
 #ifdef PPS3_TESTLINK
@@ -551,6 +572,12 @@ uint32_t toRefreshFn(void*, uint64_t at)
 }
 
 void logFn(void*, const char* line) { logLine(line); }
+void pinFn(void*)
+{
+    const u32 gg = *(volatile u32*)0x805A00E0, record = validAddr(gg, 0x28) ? *(volatile u32*)(gg + 0x24) : 0;
+    if (validAddr(record, 0x839) && !(*(volatile u8*)(record + 0x838) & 0x80))  // gmGlobalRecord: Options > Screen; 0x80 wide
+        draw43(true);
+}
 
 void mirrorFn(void*, int event, int32_t frame, const void* data) { mirror_event(S, event, frame, data); }
 
@@ -1223,6 +1250,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     env.send = sendFn;
     env.io_wait = ioWaitFn;
     env.log = logFn;
+    env.pin = pinFn;
     env.ctx = 0;
     env.mem.r.ptr = rptr;
     env.mem.r.ctx = 0;
@@ -1284,6 +1312,8 @@ void sessionLoopTop()
     if (conf->lobby)
         lobbyStep();
     localInputNow(now);
+    if (drawn43 && !bo_scene_melee(&S->env.mem) && !bo_next_scene_melee(&S->env.mem))
+        draw43(false);
     const int r = bo_session_loop_top(S, now);
 #ifdef PPS3_TESTLINK
     static int seenFrame;
@@ -1387,6 +1417,8 @@ void sessionMatchEnded()
     sprintf(line, "the match scene ended at game frame %u (session phase %s)", gameFrame(), phaseName(S->phase));
     logLine(line);
     bo_session_end_match(S, "the match scene ended");
+    if (!bo_next_scene_melee(&S->env.mem))
+        draw43(false);
     rollbackEnd();
     flushJournal("match end");
     noteState();
@@ -1431,6 +1463,7 @@ void sessionStop()
     logDirty = true;
     lastLogWrite = 0;
     maybeWriteLog();
+    draw43(false);
     S = 0;
     rollbackEnd();
     ppw_fast_reset();

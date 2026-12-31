@@ -151,6 +151,8 @@ typedef struct {
 	int (*music)(void *ctx, int wait);
 	/* (may be 0) How many us after `at` the TV refreshes next (1 to a frame); 0: not known now. */
 	uint32_t (*to_refresh)(void *ctx, uint64_t at);
+	/* (may be 0) The player's screen setting is about to be set to 16:9 for the match. */
+	void (*pin)(void *ctx);
 } BoSessionEnv;
 
 typedef struct {

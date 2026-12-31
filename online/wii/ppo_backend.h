@@ -24,5 +24,7 @@ void ppoStart(const PpoAccount* account, const PpoEnv* sessionOps);
 void ppoStep();
 // The SESSION block's address (0 none), for the session's setup key (bo_setup_hash reads its restore).
 unsigned ppoSessionBlock();
+// Whether PPOnline draws the match for a 4:3 screen (its local_aspect.cpp; the cameras stay the 16:9 ones).
+void ppoStandard(bool on);
 
 #endif
