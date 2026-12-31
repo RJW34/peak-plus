@@ -2017,8 +2017,7 @@ __attribute__((naked)) void hookSnapshot()
 // 0x8084FE2C); our main module lives there too, so a costume bigger than its largest free block
 // (default Sheik 975 KB) hung the load. The one alloc of that block (0x80015CBC in fn_800158D8,
 // freed again in the same call) comes here: the Network heap when the block fits, as before, else
-// FighterTechqniq (Brawl's own choice before P+), else StageResoruce, else the heaps of fighters 4 and 3: in a
-// match (Zelda and Sheik change) the first two can be full on a big stage. Nothing simulated changes.
+// FighterTechqniq (Brawl's own choice before P+), else StageResoruce. Nothing simulated changes.
 const u32 SCRATCH_SITE = 0x80015CBC;
 const u32 SCRATCH_ORIG = 0x4800FF9D;  // bl 0x80025C58, gfMemoryPool::alloc(pool, size, align)
 u32 scratchMoved = 0, scratchStuck = 0;
@@ -2035,7 +2034,7 @@ extern "C" void* pps1_scratchAlloc(void* pool, u32 size, int align)
     if (pool && pool == getHeap(HEAP_NETWORK) && maxFree(pool) >= room)
         OSReport("[PPS1] costume scratch %u bytes: fits the Network heap (%u)\n", size, maxFree(pool));
     if (pool && pool == getHeap(HEAP_NETWORK) && maxFree(pool) < room) {
-        static const int ids[] = {0x1F /* FighterTechqniq */, 0x11 /* StageResoruce */, 0x15, 0x14 /* Fighter4, 3 */};
+        static const int ids[] = {0x1F /* FighterTechqniq */, 0x11 /* StageResoruce */};
         void* use = 0;
         for (u32 i = 0; i < sizeof(ids) / sizeof(ids[0]) && !use; ++i) {
             void* p = getHeap(ids[i]);
@@ -2043,9 +2042,7 @@ extern "C" void* pps1_scratchAlloc(void* pool, u32 size, int align)
                 use = p;
         }
         OSReport("[PPS1] costume scratch %u bytes: Network heap has %u, %s\n", size, maxFree(pool),
-                 use ? (use == getHeap(0x1F)   ? "taken from FighterTechqniq"
-                        : use == getHeap(0x11) ? "taken from StageResoruce"
-                                               : "taken from an empty fighter's")
+                 use ? (use == getHeap(0x1F) ? "taken from FighterTechqniq" : "taken from StageResoruce")
                      : "no heap has room (the load will hang)");
         if (use) {
             pool = use;

@@ -284,6 +284,8 @@ bool readConfig()
         json_u32(v, &cfg.sc.testStage);
     if (json_get(obj, "testQuitFrame", &v) == 0)
         json_u32(v, &cfg.sc.testQuitFrame);
+    if (json_get(obj, "testLateHeaps", &v) == 0)
+        json_u32(v, &cfg.sc.testLateHeaps);
     if (json_get(obj, "testShiftMs", &v) == 0)
         json_u32(v, &cfg.sc.testShiftMs);
     if (json_get(obj, "testNoAlignGames", &v) == 0)
@@ -1134,8 +1136,41 @@ void onStageFileLoad(unsigned*)
         sessionStageFileLoad();
 }
 u32 stageFileTries;
+// A costume's temporary memory. P+ unpacks each one through a block of the Network heap, where this module lives;
+// PPS1 (pps1_scratchAlloc) takes FighterTechqniq or StageResoruce for one that does not fit. In a match, when Zelda
+// and Sheik change, a big assist trophy and a big stage can have filled both, and the game crashed. Then it is the
+// heap of fighter 4 or 3, empty in a 1v1. Here and not in PPS1, so that an update brings it.
+// Right before the block's alloc in fn_800158D8: r3 the pool, r4 the size.
+const u32 COSTUME_ALLOC = 0x80015CB8;
+const u32 COSTUME_WAS = 0x38A00020;  // li r5,0x20
+bool costumeTried;
+void onCostumeAlloc(unsigned* regs)
+{
+    typedef void* (*GetHeap)(int heap);
+    typedef u32 (*MaxFree)(void* pool);
+    const GetHeap getHeap = (GetHeap)0x800249CC;
+    const MaxFree maxFree = (MaxFree)0x8002606C;  // gfMemoryPool::getMaxFreeBlockSize
+    static const int ids[] = {6, 0x1F /* FighterTechqniq */, 0x11 /* StageResoruce */, 0x15, 0x14 /* Fighter4, 3 */};
+    if (!regs || (void*)regs[0] != getHeap(ids[0]))
+        return;
+    for (u32 i = cfg.sc.testLateHeaps ? 3 : 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        void* pool = getHeap(ids[i]);
+        if (!pool || maxFree(pool) < regs[1] + 0x40)
+            continue;
+        if (i > 2) {  // (the ones before it: PPS1 finds them itself)
+            regs[0] = (u32)pool;
+            OSReport("[PPWNET] costume memory: %u bytes from an empty fighter's heap\n", regs[1]);
+        }
+        return;
+    }
+}
 void hookStageFileLoad()
 {
+    if (!costumeTried && plugHost && plugHost->version >= 7) {
+        costumeTried = true;
+        const bool ok = *(volatile u32*)COSTUME_ALLOC == COSTUME_WAS && hookSafe(COSTUME_ALLOC, onCostumeAlloc);
+        OSReport("[PPWNET] costume memory: %s\n", ok ? "hooked" : "did not hook");
+    }
     if (stageFileTries > 3600 || !plugHost || plugHost->version < 7)
         return;
     ++stageFileTries;

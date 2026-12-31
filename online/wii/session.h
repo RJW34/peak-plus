@@ -37,6 +37,7 @@ struct SessionConfig {
     unsigned testSpikeMs, testSpikeEveryMs;  // in a match, every so often, none gets through for so long
     unsigned testLinkGames;  // "testLinkGames": only in these games of the session (bit n: game n), default all
     unsigned testRollbackGames;  // "testRollbackGames" (the same builds): rollback only in these, default all
+    unsigned testLateHeaps;  // "testLateHeaps" (the same builds): a costume's memory always from fighter 4's heap
     unsigned testShiftMs;    // "testShiftMs" (the same builds): the match's clock is moved so much at frame 120
     unsigned testNoAlignGames;  // "testNoAlignGames": in these the match's clock isn't brought in step with the TV
     unsigned testFighter;    // the character number our player locks in, whoever was picked (0: as picked)
