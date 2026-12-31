@@ -165,9 +165,33 @@ bool validAddr(u32 a, u32 n)
     return (a >= 0x80000000 && a + n <= 0x81800000 && a + n > a) || (a >= 0x90000000 && a + n <= 0x93600000 && a + n > a);
 }
 
+#ifdef PPS3_TESTLINK
+// Every match's summary lines, for /Project+/ppw_results.txt (ppw_net_log.txt keeps its newest few KB only).
+char results[16384];
+u32 resultsLen;
+
+void keepResult(const char* text)
+{
+    static const char* const KEPT[] = {"bo_session: input delay", "bo_session: the running match", "bo_session: frames shown",
+                                       "bo_session: rollback", "bo_session: lead now", "bo_session: session ended",
+                                       "bo_session: desync", "rollback:", "low latency:", "test latency:"};
+    const u32 n = (u32)strlen(text);
+    for (u32 i = 0; i < sizeof(KEPT) / sizeof(KEPT[0]); ++i)
+        if (!memcmp(text, KEPT[i], strlen(KEPT[i])) && resultsLen + n + 2 < sizeof(results)) {
+            memcpy(results + resultsLen, text, n);
+            resultsLen += n;
+            results[resultsLen++] = '\n';
+            return;
+        }
+}
+#endif
+
 void logLine(const char* text)
 {
     OSReport("[PPS3] %s\n", text);
+#ifdef PPS3_TESTLINK
+    keepResult(text);
+#endif
 #ifdef PPW_MEMTEST
     if (!memcmp(text, "memory", 6) || !memcmp(text, "phase", 5))
         ppw_log(text);
@@ -461,6 +485,9 @@ void writeLogs()
     u32 len;
     const char* t = ppw_wii_log(&len);
     writeFile("ppw_net_log.txt", t, len);
+#ifdef PPS3_TESTLINK
+    writeFile("ppw_results.txt", results, resultsLen);
+#endif
     logDirty = false;
     lastLogWrite = ppw_time_ms();
 }

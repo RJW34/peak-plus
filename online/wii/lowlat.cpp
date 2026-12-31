@@ -55,12 +55,15 @@ const Patch P_B[3] = {
 };
 const Patch P_S = {0x80017918, 0x4800C1CD, 0x60000000};  // paced: the drawn pass without sync
 const Patch P_NOCLEAR = {0x80023FD0, 0x38800001, 0x38800000};  // the copy without its EFB clear
-// A pass without a picture: the main loop takes the path of Brawl's own undrawn pass (gfApplication+0xED
-// bit 0x10, read here), without the wait for a frame buffer at its start (only the one for the GPU, as what it
-// draws from may be freed next: GXDrawDone) and the draw-sync token at its end.
-const Patch P_U[3] = {
+// A pass without a picture: the main loop takes the path of the game's error screen (gfApplication+0xED bit
+// 0x10, read here), without the wait for a frame buffer at its start (only the one for the GPU, as what it draws
+// from may be freed next: GXDrawDone), without all it draws (gfErrorManager's almost white background over the
+// whole screen, its message and the fade: the EFB may hold a picture that is not copied yet) and without the
+// draw-sync token at its end.
+const Patch P_U[4] = {
     {0x80017404, 0x881700ED, 0x38000010},
     {0x80017420, 0x4800C6C5, 0x481D9611},
+    {0x8001742C, 0x806DBB90, 0x4800001C},  // on at 0x80017448
     {0x800174F0, 0x4800C781, 0x60000000},
 };
 volatile u32* const SI_POLL = (volatile u32*)0xCC006430;       // Wii Serial Interface poll register (X/Y/EN/VBCPY)
@@ -80,7 +83,7 @@ bool pending;          // the last picture is not copied yet
 volatile u32 drawnAt;  // ... and when the GPU was done with it (0: not yet)
 RetraceFn retraceWas;
 volatile u32 retraceAt;
-u32 surplus, replaced, undrawnPasses;
+u32 surplus, replaced, undrawnPasses, overWaiting;  // ... of them, begun while a picture waited in the EFB
 
 u32 sda()
 {
@@ -247,7 +250,7 @@ void setPaced()
         swap(P_S, false);
     paced = pacedWant;
     pending = false;
-    surplus = replaced = undrawnPasses = 0;
+    surplus = 0;
     if (paced) {
         retraceAt = OSGetTick();
         retraceWas = SET_RETRACE_CB(onRetrace);
@@ -342,15 +345,16 @@ bool llDraw(bool draw)
 {
     if (draw != undrawn)
         return true;
-    for (u32 i = 0; i < 3; ++i)
+    for (u32 i = 0; i < 4; ++i)
         if (*(volatile u32*)P_U[i].at != (draw ? P_U[i].patched : P_U[i].stock)) {
             ++refused;
             return false;
         }
-    for (u32 i = 0; i < 3; ++i)
+    for (u32 i = 0; i < 4; ++i)
         swap(P_U[i], !draw);
     undrawn = !draw;
     undrawnPasses += undrawn;
+    overWaiting += undrawn && pending;
     return true;
 }
 
@@ -378,6 +382,7 @@ void llLoopTop(bool running)
         aOff = bOff = cOff = false;
         lastRetrace = passes = copies = skips = skipRun = late = stepDown = padPasses = padNotRun = 0;
         siOrig = siNew = siReapply = 0;
+        replaced = undrawnPasses = overWaiting = 0;
         everOn = false;
     }
     running_ = running;
@@ -462,8 +467,8 @@ bool llMatchLine(char* out)
     const u8* fb = frameBuffer();
     sprintf(out,
             "low latency: asked %u, end %u; copies %u, skip %u, late %u%s%u; pad %u, miss %u; "
-            "SI %08x->%08x (re %u); passes %u; ref %u; buffers %u; replaced %u, undrawn %u",
+            "SI %08x->%08x (re %u); passes %u; ref %u; buffers %u; replaced %u, undrawn %u (%u over a waiting one)",
             want_, mode_, copies, skips, late, stepDown ? ", off@" : ", sd ", stepDown,
-            padPasses, padNotRun, siOrig, siNew, siReapply, passes, refused, fb ? fb[4] : 0, replaced, undrawnPasses);
+            padPasses, padNotRun, siOrig, siNew, siReapply, passes, refused, fb ? fb[4] : 0, replaced, undrawnPasses, overWaiting);
     return true;
 }
