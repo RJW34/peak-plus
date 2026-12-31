@@ -1309,6 +1309,22 @@ void bo_auto_lead(int32_t rtt_us, int *delay, int *lead)
 	*delay = cover - *lead > BO_LS_MAX_DELAY ? BO_LS_MAX_DELAY : cover - *lead;
 }
 
+/* The same when we can correct ourselves too: then the PC need not carry the distance alone. Ahead of us it gets every
+ * input of ours too late, even on a LAN. Measured on a Wii (corrections a game on the PC, those on the Wii):
+ *   LAN: delay 0 lead 2: 33 to 328, 0; delay 0 lead 0: 5, 0; delay 0 lead -1: 0 to 5, 2 to 10; delay 1 lead 0: 0, 0
+ *   about 60 ms, 2 % lost: delay 0 lead 2: 122 and 343, 8 and 4; delay 0 lead 0: 350, 8 and 13; delay 1 lead 0: 19 and 118, 8 and 6
+ * So our input waits a frame, 46 ms from the controller to the TV where offline takes 59, and there is no lead. Farther
+ * away than about 60 ms the lead takes what is left of the trip. The match raises it when the PC's inputs come too late
+ * after all (pace_act). */
+void bo_share_lead(int32_t rtt_us, int *delay, int *lead)
+{
+	int left;
+	bo_auto_lead(rtt_us, delay, lead);
+	left = *delay + *lead - 2;
+	*delay = left - BO_LEAD_MAX > 1 ? left - BO_LEAD_MAX : 1;
+	*lead = left > *delay ? left - *delay : 0;
+}
+
 int bo_auto_delay(int32_t rtt_us)
 {
 	int d;
@@ -1651,6 +1667,8 @@ static int barrier(BoSession *s, uint64_t now)
 				delay = bo_rollback_delay(clamp_rtt(p));
 			else if (delay < 0 && (s->cfg.no_lead || s->peer.wii))
 				delay = bo_auto_delay(clamp_rtt(p));
+			else if (delay < 0 && s->armed)
+				bo_share_lead(clamp_rtt(p), &delay, &lead);
 			else if (delay < 0)
 				bo_auto_lead(clamp_rtt(p), &delay, &lead);
 			if (s->cfg.test_local_delay > 0 && s->cfg.test_local_delay - 1 < delay) {
@@ -2189,7 +2207,6 @@ static void pace_window(BoSession *s)
 			s->loose_windows = 0;
 			s->delay_frame = s->run.head + PACE_LEAD_FRAMES;
 			ls(&l, "bo_session: lead now ");
-			ls(&l, s->run.adv_bias < 0 ? "" : "+");
 			ld(&l, s->run.adv_bias);
 			ls(&l, " at frame ");
 			lu(&l, (uint32_t)s->run.head);

@@ -480,6 +480,7 @@ int bo_rollback_delay(int32_t rtt_us);
 /* The automatic delay with a lead (the default): see bo_session.c. */
 #define BO_LEAD_MAX 6
 void bo_auto_lead(int32_t rtt_us, int *delay, int *lead);
+void bo_share_lead(int32_t rtt_us, int *delay, int *lead);
 
 /* SetLocalLock (GS:10283-10306): our lock-in (sent in every state message; its port values cut as
  * the peer cuts them), then the host's decision if both are locked in. `game` is the lobby's next

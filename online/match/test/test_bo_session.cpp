@@ -499,6 +499,17 @@ void AutoLead()
   at(130000, 1, 6);
   at(200000, 5, 6);
   at(5000000, 9, 6);
+  auto share = [](int32_t rtt, int want_delay, int want_lead) {
+    int d = -9, l = -9;
+    bo_share_lead(rtt, &d, &l);
+    CHECKF(d == want_delay && l == want_lead, "with rollback, rtt %d: delay %d lead %d", rtt, d, l);
+  };
+  share(-1, 1, 0);
+  share(20000, 1, 0);
+  share(65000, 1, 0);
+  share(79000, 1, 1);
+  share(116000, 1, 3);
+  share(200000, 3, 6);
   int d, l;
   bo_auto_lead(130000, &d, &l);
   std::printf("   auto lead: LAN -> delay 0 lead 2, 130 ms -> delay %d lead %d\n", d, l);

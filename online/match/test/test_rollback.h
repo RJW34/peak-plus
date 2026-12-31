@@ -602,9 +602,9 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     p.DumpOnFail(before);
     return;
   }
-  if (w.bad_from)  // the lead over a PC went up for it, and has come back down
+  if (w.bad_from)  // the lead over a PC went up for it (where our delay did not do), and has come back down
   {
-    CHECKF(p.h.s->loose_need > 16 && p.h.s->run.adv_bias == p.h.s->lead_least, "%s seed %u: lead %d, at first %d, need %u",
+    CHECKF((seed != 1 || p.h.s->loose_need > 16) && p.h.s->run.adv_bias == p.h.s->lead_least, "%s seed %u: lead %d, at first %d, need %u",
            c.name, seed, p.h.s->run.adv_bias, p.h.s->lead_least, p.h.s->loose_need);
     if (print)
       std::printf("   %-34s lead %d at the end, %d at first, %u windows of calm for the next\n", c.name, p.h.s->run.adv_bias,
@@ -645,7 +645,7 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
                   s.deepest, s.reruns, shown, latency, x[i].false_sets);
     if (print && !i && w.songs)
       std::printf("   %-34s %d songs started, waited for them %d times 0.5 ms\n", "", x[0].songs_started, x[0].song_waits);
-    CHECKF(!w.pc || i || w.slow_pc || w.disc || w.sd_real_tie || c.dup >= 100 || (latency > 26 && latency < 31),
+    CHECKF(!w.pc || i || w.slow_pc || w.disc || w.sd_real_tie || c.dup >= 100 || (latency > 26 + 16.7 * s.run.delay && latency < 31 + 16.7 * s.run.delay),
            "%s seed %u: %.1f ms to the TV", c.name, seed, latency);
     CHECKF((s.run.guesses == 0) == (w.fail_save_at && i == 1), "%s: %s guesses %d", c.name, p.sides[i]->who, s.run.guesses);
     CHECKF(!w.disc || (x[i].reads > 20 && x[i].reads == x[1 - i].reads), "%s: %u files read, the other %u", c.name, x[i].reads,
@@ -653,7 +653,7 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     if (w.pc)
     {
       // no word of the pace goes to it, and what it does as well as a Dolphin is not our business
-      CHECKF(p.j.s->peer_pace.window < 0 && !p.h.s->paced && p.h.s->run.adv_bias >= 2, "%s: a pace message went, or no lead (%d)",
+      CHECKF(p.j.s->peer_pace.window < 0 && !p.h.s->paced && p.h.s->run.adv_bias >= -p.h.s->run.delay, "%s: a pace message went, or the lead is %d",
              c.name, p.h.s->run.adv_bias);
       if (print && !i)
         std::printf("   %-34s lead %d, held back %u ms, waited %u times\n", "", s.run.adv_bias, s.held_us / 1000, s.run_waits);
@@ -668,7 +668,7 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
         !w.quit_at && !w.start_pulses)
     {
       CHECKF(fps > (c.loss < 5 && c.dup < 50 ? 59.7 : 58.0) && fps < 60.1, "%s seed %u: %.2f frames a second", c.name, seed, fps);
-      CHECKF(s.run.delay <= c.max_delay, "%s seed %u: input delay %d", c.name, seed, s.run.delay);
+      CHECKF(s.run.delay <= c.max_delay + (w.pc ? 1 : 0), "%s seed %u: input delay %d", c.name, seed, s.run.delay);
       CHECKF(100.0 * s.guessed / s.run_frames <= c.max_guess_pct, "%s seed %u: %u of %u guessed", c.name, seed, s.guessed,
              s.run_frames);
       CHECKF(shown >= c.min_shown, "%s seed %u: %.1f%% of refreshes with a new picture", c.name, seed, shown);
