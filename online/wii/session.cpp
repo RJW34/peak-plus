@@ -1071,6 +1071,7 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
         sprintf(why, "could not open the socket on local port %u", c->localPort);
         return false;
     }
+    ppw_fast_reset();
 #ifdef PPS3_TESTLINK
     const u32 heldBytes = c->testLatencyMs || c->testJitterMs || c->testLossPct || c->testSpikeMs ? HELD_MAX * sizeof(Held) : 0;
 #else
@@ -1392,6 +1393,7 @@ void sessionStop()
     maybeWriteLog();
     S = 0;
     rollbackEnd();
+    ppw_fast_reset();
 }
 
 int sessionPhase() { return S ? S->phase : PPW_PH_NONE; }

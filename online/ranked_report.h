@@ -42,9 +42,10 @@ int rr_url(const char *text, RrUrl *out);
 /* Turns the reporter on (once): the accounts server, this player's uid and playKey (copied). */
 void rr_start(const RrUrl *url, const char *uid, const char *play_key);
 
-/* Each frame: starts the worker, resolves the server's name when a request waits, and passes the
- * worker's log lines on (`log`, on this thread). */
-void rr_frame(void (*log)(void *ctx, const char *line), void *ctx);
+/* Each frame: starts the worker, resolves the server's name when a request waits (never while a
+ * match runs: resolving blocks the game thread), and passes the worker's log lines on (`log`, on
+ * this thread). */
+void rr_frame(int in_match, void (*log)(void *ctx, const char *line), void *ctx);
 /* The worker's step (ppw_worker_start). Also called from rr_frame if the thread could not start. */
 void rr_work(uint32_t now_ms);
 /* Nothing queued or being sent (the PC probe waits for it before it exits). */

@@ -616,7 +616,7 @@ int rr_idle(void)
 	return idle;
 }
 
-void rr_frame(void (*log)(void *ctx, const char *line), void *ctx)
+void rr_frame(int in_match, void (*log)(void *ctx, const char *line), void *ctx)
 {
 	char lines[RR_LOGS][RR_LINE];
 	uint32_t n, i, waiting;
@@ -636,8 +636,8 @@ void rr_frame(void (*log)(void *ctx, const char *line), void *ctx)
 	for (i = 0; i < n; ++i)
 		log(ctx, lines[i]);
 	/* the server's address, if rr_search could not get it (a name blocks this thread while IOS's
-	 * DNS answers) */
-	if (!r.ip && waiting && (!r.resolve_at || ppw_time_ms() - r.resolve_at >= RESOLVE_MS)) {
+	 * DNS answers, so never while a match runs) */
+	if (!in_match && !r.ip && waiting && (!r.resolve_at || ppw_time_ms() - r.resolve_at >= RESOLVE_MS)) {
 		uint32_t ip = 0;
 		r.resolve_at = ppw_time_ms() | 1;
 		if (ppw_resolve(r.url.host, &ip) == 0)
@@ -645,7 +645,7 @@ void rr_frame(void (*log)(void *ctx, const char *line), void *ctx)
 		else
 			log(ctx, "Ranked reports: the accounts server's name was not found (trying again in 5 s)");
 	}
-	if (r.worker < 0)
+	if (r.worker < 0 && !in_match)
 		rr_work(ppw_time_ms());
 }
 

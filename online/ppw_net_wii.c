@@ -983,4 +983,17 @@ int ppw_fast_recv(uint32_t *host, uint16_t *port, void *buf, uint32_t cap)
 	return 0;
 }
 
+void ppw_fast_reset(void)
+{
+	uint32_t t0 = OSGetTick();
+	int i;
+	for (i = FAST_SEND; i < FAST_SEND + FAST_RECV; ++i) {
+		while (fast_busy[i] && OSGetTick() - t0 < 50u * TICKS_PER_MS)
+			OSSleepTicks((int64_t)TICKS_PER_MS);
+		if (!fast_busy[i])
+			fast_res[i] = 0x7fffffff;
+	}
+	fast_next_recv = 0;
+}
+
 void ppw_fast_stats(PpwFastStats *out) { *out = fast; }

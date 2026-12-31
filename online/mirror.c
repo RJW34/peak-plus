@@ -15,8 +15,16 @@
 #include "wii/update_tcp.h"
 #ifdef _WIN32
 #include <stdio.h>
+#include <stdlib.h>
+static void *buf_alloc(uint32_t n) { return malloc(n); }
+static void buf_free(void *p) { free(p); }
 #else
 int sprintf(char *out, const char *fmt, ...); /* the game's (MSL) on the Wii */
+#define HEAP_ALLOC ((void *(*)(int, uint32_t))0x800249E4) /* gfHeapManager::alloc(HeapType, u32) */
+#define HEAP_FREE ((void (*)(void *))0x80024A4C)          /* gfHeapManager::free */
+#define HEAP_NETWORK 6
+static void *buf_alloc(uint32_t n) { return HEAP_ALLOC(HEAP_NETWORK, n); }
+static void buf_free(void *p) { HEAP_FREE(p); }
 #endif
 
 #define BUF_SIZE (40 * 1024)  /* the start (about 9 KB) and two seconds of frames */
@@ -40,7 +48,7 @@ static struct {
 	uint8_t game;            /* the match being sent (its start went into the buffer) */
 	uint8_t *buf;
 	uint32_t rd, wr;
-	uint32_t games, dropped;
+	uint32_t games, dropped, no_room;
 	int last_rc;
 	/* the worker's own */
 	uint32_t since;
@@ -48,7 +56,7 @@ static struct {
 	const uint8_t *session;
 	uint32_t session_len;
 	int logged_state;
-	uint32_t logged_games, logged_dropped;
+	uint32_t logged_games, logged_dropped, logged_no_room;
 	uint32_t ports;
 } m;
 
@@ -336,8 +344,21 @@ void mirror_event(const BoSession *s, int event, int32_t frame, const void *data
 	if (event == BO_MIRROR_START) {
 		m.game = 0;
 		if (m.state == ST_UP && !m.drop) {
-			if (!m.buf)
-				m.buf = (uint8_t *)ppw_malloc(BUF_SIZE);
+			if (!m.buf) {
+				uint8_t *b;
+				ppw_unlock();
+				b = (uint8_t *)buf_alloc(BUF_SIZE);
+				ppw_lock();
+				if (!b) {
+					++m.no_room;
+				} else if (m.state == ST_UP && !m.drop && !m.buf) {
+					m.buf = b;
+				} else {
+					ppw_unlock();
+					buf_free(b);
+					return;
+				}
+			}
 			if (m.buf) {
 				m.game = 1;
 				start(s);
@@ -431,7 +452,8 @@ static void mirror_work(uint32_t now)
 				uint32_t n;
 				ppw_lock();
 				n = m.wr - m.rd < SEND_MAX ? m.wr - m.rd : SEND_MAX;
-				memcpy(chunk, m.buf + m.rd, n);
+				if (n)
+					memcpy(chunk, m.buf + m.rd, n);
 				ppw_unlock();
 				if (!n)
 					break;
@@ -457,7 +479,8 @@ void mirror_frame(void (*log)(void *ctx, const char *line), void *ctx)
 {
 	char line[160];
 	int st;
-	uint32_t games, dropped;
+	uint32_t games, dropped, no_room;
+	uint8_t *old = 0;
 	if (!m.host)
 		return;
 	if (!m.worker) {
@@ -469,7 +492,15 @@ void mirror_frame(void (*log)(void *ctx, const char *line), void *ctx)
 	st = m.state;
 	games = m.games;
 	dropped = m.dropped;
+	no_room = m.no_room;
+	if (m.buf && !m.game && m.rd == m.wr) {
+		old = m.buf;
+		m.buf = 0;
+		m.rd = m.wr = 0;
+	}
 	ppw_unlock();
+	if (old)
+		buf_free(old);
 	if (st != m.logged_state) {
 		const uint8_t *b = (const uint8_t *)&m.host;
 		if (st == ST_UP)
@@ -482,10 +513,11 @@ void mirror_frame(void (*log)(void *ctx, const char *line), void *ctx)
 			log(ctx, line);
 		m.logged_state = st;
 	}
-	if (games != m.logged_games || dropped != m.logged_dropped) {
-		sprintf(line, "mirror: %u matches sent, %u dropped (the PC did not keep up)", games, dropped);
+	if (games != m.logged_games || dropped != m.logged_dropped || no_room != m.logged_no_room) {
+		sprintf(line, "mirror: %u matches sent, %u dropped, %u skipped (no room)", games, dropped, no_room);
 		log(ctx, line);
 		m.logged_games = games;
 		m.logged_dropped = dropped;
+		m.logged_no_room = no_room;
 	}
 }

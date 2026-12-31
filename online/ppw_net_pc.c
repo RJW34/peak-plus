@@ -237,6 +237,8 @@ int ppw_fast_recv(uint32_t *host, uint16_t *port, void *buf, uint32_t cap)
 	return r;
 }
 
+void ppw_fast_reset(void) { ppw_sock_flush(); }
+
 void ppw_fast_stats(PpwFastStats *out) { *out = fast; }
 
 /* ---- the Ranked reports' worker (ppw_net.h): a Windows thread, so the PC tests run the threads as

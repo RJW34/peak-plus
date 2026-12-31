@@ -68,6 +68,8 @@ void ppw_sock2_close(void);
  * dropped) or on an error. Recv: as ppw_sock_recv. */
 int ppw_fast_send(uint32_t host, uint16_t port, const void *data, uint32_t len);
 int ppw_fast_recv(uint32_t *host, uint16_t *port, void *buf, uint32_t cap);
+/* Before a match's session and after it: what still came for the last one is forgotten. */
+void ppw_fast_reset(void);
 typedef struct {
 	uint32_t sent, send_busy, send_errors; /* send_busy: dropped, no free slot */
 	uint32_t received, recv_errors;        /* recv_errors: other than "nothing waiting" */

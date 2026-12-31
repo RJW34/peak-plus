@@ -551,6 +551,34 @@ void WeGiveUpInMenus()
   p.DumpOnFail(before);
 }
 
+// A ping that lay here while we loaded gets no answer: Brawl Online would take the load for the link's round trip.
+void NoLateAnswer()
+{
+  const int before = g_failures;
+  Pair p;
+  p.h.want_match = p.j.want_match = false;
+  p.Start();
+  p.Run(T0 + 2 * S);
+  static int answers;
+  answers = 0;
+  p.h.s->env.send = [](void*, uint32_t, uint16_t, const uint8_t* data, uint32_t) { answers += data[0] == BO_DG_PONG; };
+  const auto ping = [&](uint64_t after_us) {
+    const uint8_t text[BO_PING_SIZE] = {BO_DG_PING, 1, 2, 3, 4, 5, 6, 7, 8};
+    const int had = answers;
+    bo_session_poll(p.h.s.get(), p.t);
+    p.t += after_us;
+    p.h.Recv(Datagram{p.t, JOINER_IP, JOINER_NAT_PORT, {text, text + BO_PING_SIZE}}, p.t);
+    return answers - had;
+  };
+  CHECK(ping(1000) == 1);
+  CHECK(ping(33000) == 1);
+  CHECK(ping(300000) == 0);
+  for (int i = 0; i < 5; ++i)
+    CHECK(ping(17000) == 0);  // (one that waited behind the first four)
+  CHECK(ping(17000) == 1);
+  p.DumpOnFail(before);
+}
+
 // CLEANUP_CONNECTION in the menus (PPOnline's backend, GS Stop): the joiner stops, the host hears
 // the leave at once (no 7.2 s silence timeout). And the lobby view's stages (anyone picks' starters).
 void WeStopInMenus()
@@ -1406,6 +1434,7 @@ void test_bo_session()
   PeerLeftAtBarrierHost();
   PeerGaveUpInMenus();
   WeGiveUpInMenus();
+  NoLateAnswer();
   AutoDelay();
   AutoLead();
   WiiVsWii();

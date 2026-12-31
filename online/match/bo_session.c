@@ -1004,7 +1004,11 @@ void bo_session_recv(BoSession *s, uint32_t ip, uint16_t port, const uint8_t *da
 			on_pace(s, data);
 		break;
 	case BO_DG_PING:
-		if (len == BO_PING_SIZE && known) {
+		/* Not one that may have lain here while we loaded: Brawl Online takes our answer's time for the link's, and one
+		 * late answer gave its player up to 4 more frames of input delay for a whole match (PeerData::PongFilter only
+		 * leaves out answers that come together). Nor right after it: a Wii takes in four datagrams at a time, the
+		 * others come with the next passes. */
+		if (len == BO_PING_SIZE && known && now >= s->answer_from && now - s->polled_at < PONG_BURST_US) {
 			memcpy(s->dgram, data, BO_PING_SIZE);
 			s->dgram[0] = BO_DG_PONG;
 			s->env.send(s->env.ctx, ip, port, s->dgram, BO_PING_SIZE);
@@ -1389,6 +1393,9 @@ static void end_peer_left(BoSession *s)
 void bo_session_poll(BoSession *s, uint64_t now)
 {
 	BoPeer *p = &s->peer;
+	if (now - s->polled_at >= PONG_BURST_US)
+		s->answer_from = now + 2 * PONG_BURST_US;
+	s->polled_at = now;
 	/* silence: outside a match GekkoNet is not running and a peer silent for 7.2 s is gone, unless
 	 * its datagrams still come (GS:4544-4600) */
 	if (p->seen && !p->left && !s->gekko && now - p->last_heard > s->silence_us) {

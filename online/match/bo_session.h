@@ -335,7 +335,7 @@ typedef struct {
 	uint8_t last_winner, last_pickers;
 	uint16_t last_stage;
 	uint32_t pool[BO_STAGES_MAX / 32];
-	uint64_t connecting_since, last_state, last_ping, silence_us;
+	uint64_t connecting_since, last_state, last_ping, silence_us, polled_at, answer_from;
 	uint8_t ticked, pinged;
 	uint8_t waiting_init;
 	uint64_t init_wait_since;

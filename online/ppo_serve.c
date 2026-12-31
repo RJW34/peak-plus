@@ -1548,6 +1548,8 @@ static void rr_log(void *ctx, const char *line)
 
 void ppo_serve_step(void)
 {
+	const BoSession *s;
+	int in_match;
 	if (!g.b.mailbox)
 		return;
 	search_step();
@@ -1559,7 +1561,9 @@ void ppo_serve_step(void)
 	}
 	room_supervise();
 	chat_frame();
-	rr_frame(rr_log, 0);
+	s = g.session;
+	in_match = screen_now() == SCREEN_MATCH || (s && s->phase >= BO_PH_BARRIER && s->phase <= BO_PH_RUNNING);
+	rr_frame(in_match, rr_log, 0);
 	mirror_frame(rr_log, 0);
 	ranked_step();
 	service();
