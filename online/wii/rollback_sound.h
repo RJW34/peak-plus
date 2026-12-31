@@ -19,10 +19,13 @@ const unsigned SND_STUBS = 96;  // bytes
 bool sndStart(unsigned stubs);
 void sndStop();
 // At the loop top, before each frame of the match runs, for the first time or again.
-void sndFrame(int frame, bool again);
+// sure: first unconfirmed frame (frame >= sure means speculative; stops are deferred until confirmed).
+void sndFrame(int frame, bool again, int sure = 0x7FFFFFFF);
 struct SndCounts {
     unsigned starts, kept, ended, faded, stopsLeft, lost;
 };
 extern SndCounts sndCounts;
+// Before any wait at the loop top: fade out sounds only the just-finished rerun's earlier run started.
+void sndEndFrame();
 
 #endif

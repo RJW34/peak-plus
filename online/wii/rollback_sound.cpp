@@ -38,6 +38,16 @@ struct Frame {
     u32 n;
     Started s[24];
 };
+struct Defer {
+    u32 sound, id;
+    int frame, fade;
+};
+const u32 DEFER_MAX = 16;
+struct {
+    Defer d[DEFER_MAX];
+    u32 n;
+    bool guessing;
+} df;              // BasicSound::Stop deferred while the frame is still a guess
 Frame frames[8];   // the sounds of each frame's newest run, by frame % 8
 Frame earlier;     // the ones this frame's earlier run started, less those it has started again
 Frame* now;        // the frame that runs now
@@ -75,6 +85,49 @@ void cutHandles(u32 sound)
     for (u32 off = 8; off <= 12; off += 4)
         if (okAddr(at(sound + off)) && at(at(sound + off)) != sound)
             at(sound + off) = 0;
+}
+
+u32 irqOff()
+{
+    u32 m;
+    asm volatile("mfmsr %0" : "=r"(m));
+    asm volatile("mtmsr %0" ::"r"(m & ~0x8000u) : "memory");
+    return m;
+}
+void irqRestore(u32 m) { asm volatile("mtmsr %0" ::"r"(m) : "memory"); }
+
+void dropDefers(u32 sound, int from)
+{
+    const u32 msr = irqOff();
+    for (u32 i = 0; i < df.n;) {
+        if (df.d[i].sound == sound || df.d[i].frame >= from)
+            df.d[i] = df.d[--df.n];
+        else
+            ++i;
+    }
+    irqRestore(msr);
+}
+
+void flushDefers(int sure)
+{
+    for (;;) {
+        Defer d = {0, 0, 0, 0};
+        const u32 msr = irqOff();
+        for (u32 i = 0; i < df.n; ++i)
+            if (df.d[i].frame < sure) {
+                d = df.d[i];
+                df.d[i] = df.d[--df.n];
+                break;
+            }
+        irqRestore(msr);
+        if (!d.sound)
+            return;
+        const Started s = {d.id, d.sound, false};
+        if (plays(s)) {
+            cutHandles(d.sound);
+            ((StopFn)at(at(d.sound) + 0x18))(d.sound, d.fade);
+        }
+    }
 }
 
 struct Site {
@@ -149,6 +202,8 @@ extern "C" void sndAttached(u32 sound, u32 id)
     for (u32 i = 0; sound != sndGiven && i < earlier.n; ++i)
         if (earlier.s[i].sound == sound)
             earlier.s[i].sound = 0;
+    if (sound != sndGiven && df.n)
+        dropDefers(sound, 0x7FFFFFFF);
     if (!now) {
         sndGiven = 0;
         return;
@@ -163,24 +218,47 @@ extern "C" void sndAttached(u32 sound, u32 id)
 }
 
 // Whether BasicSound::Stop leaves this sound alone. (Not when an allocator makes room: it asks until it has.)
-extern "C" u32 sndKeep(u32 sound, u32 back)
+extern "C" u32 sndKeep(u32 sound, u32 back, int fade)
 {
-    if (!again_ || !now)
-        return 0;
-    bool ahead = false;
-    for (u32 i = 0; i < earlier.n; ++i)
-        ahead = ahead || earlier.s[i].sound == sound;
-    for (u32 f = 0; f < 8; ++f)
-        for (u32 i = 0; frames[f].frame > now->frame && i < frames[f].n; ++i)
-            ahead = ahead || frames[f].s[i].sound == sound;
-    if (!ahead)
+    if (!now)
         return 0;
     if (back >= ALLOCATORS && back < ALLOCATORS_END) {
-        cutHandles(sound);
+        if (df.n)
+            dropDefers(sound, 0x7FFFFFFF);
+        if (again_)
+            cutHandles(sound);
         return 0;
     }
-    ++sndCounts.stopsLeft;
-    return 1;
+    if (again_) {
+        bool ahead = false;
+        for (u32 i = 0; i < earlier.n; ++i)
+            ahead = ahead || earlier.s[i].sound == sound;
+        for (u32 f = 0; f < 8; ++f)
+            for (u32 i = 0; frames[f].frame > now->frame && i < frames[f].n; ++i)
+                ahead = ahead || frames[f].s[i].sound == sound;
+        if (ahead) {
+            ++sndCounts.stopsLeft;
+            return 1;
+        }
+    }
+    if (!df.guessing)
+        return 0;
+    const u32 msr = irqOff();
+    u32 slot = df.n;
+    for (u32 i = 0; i < df.n; ++i)
+        if (df.d[i].sound == sound)
+            slot = i;
+    if (slot < DEFER_MAX) {
+        const Defer d = {sound, at(sound + 0x78), now->frame, fade};
+        df.d[slot] = d;
+        if (slot == df.n)
+            ++df.n;
+        irqRestore(msr);
+        ++sndCounts.stopsLeft;
+        return 1;
+    }
+    irqRestore(msr);
+    return 0;
 }
 
 namespace {
@@ -259,6 +337,7 @@ __attribute__((naked)) void sndStopCall()
         "stw 0, 36(1)\n\t"
         "stw 3, 8(1)\n\t"
         "stw 4, 12(1)\n\t"
+        "mr 5, 4\n\t"
         "mr 4, 0\n\t"
         "bl sndKeep\n\t"
         "cmpwi 3, 0\n\t"
@@ -287,7 +366,8 @@ bool sndStart(u32 stubs)
     }
     earlier.n = 0;
     now = 0;
-    again_ = false;
+    df.n = 0;
+    again_ = df.guessing = false;
     player = sndGiven = 0;
     SndCounts none = {0, 0, 0, 0, 0, 0};
     sndCounts = none;
@@ -313,7 +393,7 @@ bool sndStart(u32 stubs)
 // own record of it is not rolled back either.)
 static void endFrame()
 {
-    again_ = false;
+    again_ = df.guessing = false;
     for (u32 i = 0; i < earlier.n; ++i) {
         const Started s = earlier.s[i];
         if (s.music || !plays(s))
@@ -326,25 +406,38 @@ static void endFrame()
     now = 0;
 }
 
+void sndEndFrame()
+{
+    if (on)
+        endFrame();
+}
+
 void sndStop()
 {
     if (!on)
         return;
     endFrame();
+    if (df.n)
+        flushDefers(0x7FFFFFFF);
     for (u32 i = 0; i < 5; ++i)
         put(SITES[i].at, SITES[i].was);
     on = false;
 }
 
-void sndFrame(int frame, bool again)
+void sndFrame(int frame, bool again, int sure)
 {
     if (!on)
         return;
     endFrame();
+    if (again && df.n)
+        dropDefers(0, frame);
+    if (df.n)
+        flushDefers(sure);
     now = &frames[frame & 7];
     if (again && now->frame == frame)
         earlier = *now;
     now->frame = frame;
     now->n = 0;
     again_ = again;
+    df.guessing = frame >= sure;
 }

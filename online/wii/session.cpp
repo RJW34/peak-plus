@@ -1237,8 +1237,10 @@ void sessionLoopTop()
         const u32 us = (u32)(now - drawnFrom);
         drawnUs = (drawnUs * 7 + (us < 20000 ? us : 20000)) / 8;
     }
-    if (rolls())
+    if (rolls()) {
+        sndEndFrame();
         motorsAfterRerun();
+    }
     gapNote(now);
     drain(now);
     if (rolls() && S->phase == BO_PH_RUNNING && now > S->due + 16683)
@@ -1270,7 +1272,7 @@ void sessionLoopTop()
     // input for the next one would reach the peer late.
     drawnFrom = 0;
     if (rolls())
-        sndFrame(S->run.frame - 1, S->rerun);
+        sndFrame(S->run.frame - 1, S->rerun, S->loose ? S->run.frame : S->run.sure);
     if (rolls() && (S->rerun || (long long)(nowUs() + drawnUs - S->due) > 8000)) {
         llDraw(false);
         undrawn += !S->rerun;
