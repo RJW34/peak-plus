@@ -161,18 +161,13 @@ bool setC(bool on)
         const u32 x = (cur >> 16) & 0x3FFu;
         const u32 y = (cur >> 8) & 0xFFu;
         bool ok = false;
-        if ((cur & 0xFC000000u) == 0 && (cur & 0xF0u) != 0 && y >= 1 && y < 4 && x >= 100 && x <= 600) {
-            const u32 total = x * y;
-            const u32 newY = total >= 256 ? 8u : 4u;
-            const u32 newX = total / newY;
-            if (newX >= 32) {
-                siSavedXY = cur & 0x03FFFF00u;
-                siTargetXY = (newX << 16) | (newY << 8);
-                siOrig = cur;
-                siNew = siTargetXY | (cur & 0xFFu);
-                *SI_POLL = siNew;
-                ok = true;
-            }
+        if ((cur & 0xFC000000u) == 0 && (cur & 0xF0u) != 0 && y >= 1 && y < 6 && x >= 32 && x <= 600) {
+            siSavedXY = cur & 0x03FFFF00u;
+            siTargetXY = (*(volatile unsigned short*)0xCC00206Cu & 1u) ? 0x00410800u : 0x002B0600u;
+            siOrig = cur;
+            siNew = siTargetXY | (cur & 0xFFu);
+            *SI_POLL = siNew;
+            ok = true;
         }
         IRQ_RESTORE(level);
         if (!ok)
