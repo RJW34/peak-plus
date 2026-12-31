@@ -411,12 +411,13 @@ void noteLoad(int kind)
     ++loadKinds[kind];
 }
 
+bool reading;  // the session waits for a load (waitLoop)
 int ioWaitFn(void*)
 {
     static bool busy;
     static u32 at;  // one step a retrace
     if (!host || !host->ioStep || (busy && llRetraces() == at))
-        return busy;
+        return reading = busy;
     at = llRetraces();
     discReads = discReads || loadingFn(0);
     busy = host->ioStep() != 0;
@@ -425,7 +426,7 @@ int ioWaitFn(void*)
         noteLoad(loadingFn(0) ? 0 : S->music ? 2 : 1);
     if (!busy)
         discDone();
-    return busy;
+    return reading = busy;
 }
 
 int musicFn(void*, int wait)
@@ -739,6 +740,7 @@ void waitLoop(bool stage)
             localInputNow();
         const u64 now = nowUs();
         gapNote(now);
+        reading = false;
         const int r = stage ? bo_session_stage_create(S, now) : bo_session_loop_top(S, now);
         flushJournal(stage ? "stage constructor (waiting)" : "loop top (waiting)");
         noteState();
@@ -756,8 +758,9 @@ void waitLoop(bool stage)
             writeLogsIfStuck((u32)(now - t0) / 1000);
         }
         // a timed start (the start barrier, the joiner's countdown_at) and the running match's
-        // inputs are polled by the tick
-        if (!(S->phase == BO_PH_START_BARRIER || S->phase == BO_PH_RUNNING ||
+        // inputs are polled by the tick; but not while the game loads a file: with the network asked
+        // without a pause, a Wii does not get to read its card (Zelda's files were not there after 10 s)
+        if (reading || !(S->phase == BO_PH_START_BARRIER || S->phase == BO_PH_RUNNING ||
               (S->phase == BO_PH_BARRIER && S->has_countdown_at)))
             VIWaitForRetrace();
     }
