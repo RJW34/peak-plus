@@ -47,14 +47,14 @@ typedef struct {
 	uint32_t n;
 } Line;
 
-static void ls(Line *l, const char *t)
+static void ls_raw(Line *l, const char *t)
 {
 	while (*t && l->n + 1 < sizeof(l->b))
 		l->b[l->n++] = *t++;
 	l->b[l->n] = 0;
 }
 
-static void lu(Line *l, uint32_t v)
+static void lu_raw(Line *l, uint32_t v)
 {
 	char d[11];
 	int i = 10;
@@ -63,17 +63,19 @@ static void lu(Line *l, uint32_t v)
 		d[--i] = (char)('0' + v % 10);
 		v /= 10;
 	} while (v);
-	ls(l, d + i);
+	ls_raw(l, d + i);
 }
 
+#ifndef BO_NO_LOG
 /* signed, with its sign: -2, +0, +3 */
 static void ld(Line *l, int32_t v)
 {
-	ls(l, v < 0 ? "-" : "+");
-	lu(l, v < 0 ? 0u - (uint32_t)v : (uint32_t)v);
+	ls_raw(l, v < 0 ? "-" : "+");
+	lu_raw(l, v < 0 ? 0u - (uint32_t)v : (uint32_t)v);
 }
+#endif
 
-static void lx(Line *l, uint64_t v, int digits)
+static void lx_raw(Line *l, uint64_t v, int digits)
 {
 	/* in 32-bit halves: a variable 64-bit shift is a compiler runtime call on a 32-bit PowerPC */
 	static const char hexd[] = "0123456789abcdef";
@@ -82,7 +84,7 @@ static void lx(Line *l, uint64_t v, int digits)
 	int i;
 	if (digits == 0) { /* fmt's {:#x} */
 		uint32_t t = hi ? hi : lo;
-		ls(l, "0x");
+		ls_raw(l, "0x");
 		digits = hi ? 9 : 1;
 		while (t >>= 4)
 			++digits;
@@ -92,9 +94,20 @@ static void lx(Line *l, uint64_t v, int digits)
 		d[i] = hexd[(sh >= 32 ? hi >> (sh - 32) : lo >> sh) & 0xF];
 	}
 	d[digits] = 0;
-	ls(l, d);
+	ls_raw(l, d);
 }
 
+#ifdef BO_NO_LOG
+#define ls(l, t) ((void)(l), (void)(t))
+#define lu(l, v) ((void)(l), (void)(v))
+#define ld(l, v) ((void)(l), (void)(v))
+#define lx(l, v, d) ((void)(l), (void)(v), (void)(d))
+#define emit(s, l) ((void)(s), (void)(l))
+#define say(s, a, b) ((void)(s), (void)(a), (void)(b))
+#else
+#define ls ls_raw
+#define lu lu_raw
+#define lx lx_raw
 static void emit(BoSession *s, Line *l)
 {
 	if (s->env.log)
@@ -109,6 +122,7 @@ static void say(BoSession *s, const char *a, const char *b)
 		ls(&l, b);
 	emit(s, &l);
 }
+#endif
 
 static void copy_str(char *dst, uint32_t cap, const char *src)
 {
@@ -710,10 +724,10 @@ static void handle_control(BoSession *s, const char *text, uint32_t len, uint32_
 			return;
 		}
 		if (in->why[0]) {
-			ls(&l, "peer gave up: ");
-			ls(&l, in->why);
+			ls_raw(&l, "peer gave up: ");
+			ls_raw(&l, in->why);
 		} else {
-			ls(&l, "peer left");
+			ls_raw(&l, "peer left");
 		}
 		on_peer_left(s, l.b);
 		return;
@@ -1509,9 +1523,9 @@ static int match_start(BoSession *s, uint64_t now)
 		const int b = bo_screen_setting(m);
 		if (b >= 0 && (b & 0xC0) != 0xC0) {
 			Line e = {{0}, 0};
-			ls(&e, "the screen setting is not 16:9 (");
-			lx(&e, (uint32_t)b, 0);
-			ls(&e, "): set the Wii to 16:9");
+			ls_raw(&e, "the screen setting is not 16:9 (");
+			lx_raw(&e, (uint32_t)b, 0);
+			ls_raw(&e, "): set the Wii to 16:9");
 			fail(s, e.b, 0);
 			return MS_ERROR;
 		}
@@ -1537,6 +1551,7 @@ static int match_start(BoSession *s, uint64_t now)
 		if (s->env.pin)
 			s->env.pin(s->env.ctx);
 		bo_pin_screen(m);
+	}
 	bo_write_seeds(m, seeds);
 	write_u32(s, BO_OBJECT_SERIAL_COUNTER, BO_SERIAL_COUNTER_START);
 	moved = bo_move_task_ids(m, BO_SERIAL_COUNTER_START, s->env.scratch, s->env.scratch_words);
@@ -1620,22 +1635,22 @@ static int barrier(BoSession *s, uint64_t now)
 
 	if (!p->left) {
 		if (p->at_s && p->setup_hash && s->setup_hash && p->setup_hash != s->setup_hash) {
-			ls(&d, "match setup differs (local ");
-			lx(&d, s->setup_hash, 16);
-			ls(&d, ", peer ");
-			lx(&d, p->setup_hash, 16);
-			ls(&d, ")");
+			ls_raw(&d, "match setup differs (local ");
+			lx_raw(&d, s->setup_hash, 16);
+			ls_raw(&d, ", peer ");
+			lx_raw(&d, p->setup_hash, 16);
+			ls_raw(&d, ")");
 		}
 		all_applied = p->at_s && p->applied;
 	}
 	if (!d.n && is_host(s) != s->barrier_host_left)
-		ls(&d, "the host left before the match started");
+		ls_raw(&d, "the host left before the match started");
 	if (!d.n && hp && !s->applied && hp->at_s && hp->sync_valid && hp->match_ports != s->match_ports) {
-		ls(&d, "the match's ports differ (local ");
-		lx(&d, s->match_ports, 0);
-		ls(&d, ", host ");
-		lx(&d, hp->match_ports, 0);
-		ls(&d, ")");
+		ls_raw(&d, "the match's ports differ (local ");
+		lx_raw(&d, s->match_ports, 0);
+		ls_raw(&d, ", host ");
+		lx_raw(&d, hp->match_ports, 0);
+		ls_raw(&d, ")");
 	}
 	if (d.n) {
 		fail(s, d.b, 1);
@@ -1861,11 +1876,11 @@ static void send_desync(BoSession *s, int32_t frame)
 {
 	Line t = {{0}, 0};
 	int i;
-	ls(&t, "{\"t\":\"desync\",\"v\":1,\"m\":");
-	lu(&t, s->match_index);
-	ls(&t, ",\"f\":");
-	lu(&t, (uint32_t)frame);
-	ls(&t, "}");
+	ls_raw(&t, "{\"t\":\"desync\",\"v\":1,\"m\":");
+	lu_raw(&t, s->match_index);
+	ls_raw(&t, ",\"f\":");
+	lu_raw(&t, (uint32_t)frame);
+	ls_raw(&t, "}");
 	for (i = 0; i < 3; ++i)
 		control_copy(s, t.b, t.n, s->control_id++, 0);
 }

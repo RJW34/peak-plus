@@ -49,6 +49,8 @@ FLAGS="-target powerpc-gekko-ibm-kuribo-eabi -nostdlib -nodefaultlibs -ffreestan
 # PPS3_TESTLINK=1: a release build with the test latency ("testLatencyMs" and the like; session.h)
 # and the snapshot engine's fallback for a Dolphin, which raises no write faults.
 [ "${PPS3_TESTLINK:-0}" = 1 ] && [ "${PPS3_DEBUG:-0}" != 1 ] && FLAGS="$FLAGS -DPPS3_TESTLINK"
+# A release leaves out the session's log lines: they only go to OSReport, which nobody sees on a Wii (15 KB).
+[ "${PPS3_DEBUG:-0}" != 1 ] && [ "${PPS3_TESTLINK:-0}" != 1 ] && FLAGS="$FLAGS -DBO_NO_LOG"
 # PPW_MEMTEST=1 sh build.sh: the memory test build (session.cpp), padded by PPW_MEMTEST_PAD bytes.
 [ "${PPW_MEMTEST:-0}" = 1 ] && FLAGS="$FLAGS -DPPW_MEMTEST -DPPW_MEMTEST_PAD=${PPW_MEMTEST_PAD:-160000}"
 # The modules run from the Network heap in MEM2, more than 32 MB from the game's code in MEM1: a call
