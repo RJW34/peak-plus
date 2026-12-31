@@ -13,8 +13,11 @@
  */
 #ifdef PEAK_LAB
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <gccore.h>
 #include <network.h>
+#include <ogc/lwp_watchdog.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -248,12 +251,35 @@ static int serve(void)
 	}
 }
 
+/* A blocking connect to a PC that does not answer can hang for minutes: this one gives up after 5 s. */
+static int reach(struct sockaddr_in *sa)
+{
+	int i, r = -1;
+	s = net_socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+	if (s < 0)
+		return -1;
+	net_fcntl(s, F_SETFL, 4); /* O_NONBLOCK, as IOS numbers it */
+	for (i = 0; i < 100; ++i) {
+		r = net_connect(s, (struct sockaddr *)sa, sizeof(*sa));
+		if (r >= 0 || r == -EISCONN) {
+			net_fcntl(s, F_SETFL, 0);
+			return 0;
+		}
+		if (r != -EINPROGRESS && r != -EALREADY)
+			break;
+		usleep(50 * 1000);
+	}
+	net_close(s);
+	return -1;
+}
+
 int lab_run(const char *pc)
 {
 	char where[80];
 	char *port;
 	struct sockaddr_in sa;
-	int i, r = -1;
+	int r = -1;
+	u64 since;
 	if (pc) {
 		snprintf(where, sizeof(where), "%s", pc);
 	} else {
@@ -270,16 +296,16 @@ int lab_run(const char *pc)
 	sa.sin_port = htons(atoi(port));
 	if (!inet_aton(where, &sa.sin_addr))
 		return -1;
-	for (i = 0; i < 30 && r < 0; ++i) {
-		s = net_socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-		if (s >= 0 && net_connect(s, (struct sockaddr *)&sa, sizeof(sa)) >= 0 && say("PEAKLAB 1\n") == 0) {
-			have = at = 0;
-			r = serve();
-		} else {
+	for (since = gettime(); r < 0 && ticks_to_secs(gettime() - since) < 40;) {
+		if (reach(&sa) != 0) {
 			usleep(1000 * 1000);
+			continue;
 		}
-		if (s >= 0)
-			net_close(s);
+		have = at = 0;
+		if (say("PEAKLAB 1\n") == 0)
+			r = serve();
+		net_close(s);
+		since = gettime(); /* cut off: the PC has as long again to come back */
 	}
 	net_stop();
 	return r;

@@ -10,7 +10,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* pc: "address:port", or NULL (then Project+/lab.txt says). 1: start the game; 0: go home; -1: no PC. */
+/* pc: "address:port", or NULL (then Project+/lab.txt says). 1: start the game; 0: go home; -1: no PC (any more). */
 int lab_run(const char *pc);
 #ifdef __cplusplus
 }

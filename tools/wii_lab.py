@@ -67,7 +67,8 @@ class Wii:
 
     def __init__(self, ip=None, dol=DOL, wait=120):
         self.listen = socket.socket()
-        self.listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name != 'nt':  # (Windows would let a second one share the port)
+            self.listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listen.bind(('0.0.0.0', LAB))
         self.listen.listen(1)
         self.listen.settimeout(wait)

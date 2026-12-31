@@ -763,9 +763,8 @@ int main(int argc, char **argv)
         const char *pc = NULL;
         for (int i = 1; i < argc; i++)
             if (strncmp(argv[i], "lab=", 4) == 0) pc = argv[i] + 4;
-        const int lab = lab_run(pc);
-        if (lab == 0) BackToLoader();
-        if (lab == 1) autoBoot = true;
+        if (lab_run(pc) != 1) BackToLoader();  // (no PC: home too, where it can try again)
+        autoBoot = true;
     }
 #endif
 
