@@ -75,5 +75,8 @@ int sessionHolds(unsigned short out[4], unsigned* until);
 int sessionVsSetup(int stageKind);
 void sessionVsSetupDone();
 const unsigned char* sessionPadLayout(int player);
+#if defined(PPS3_TESTLINK) && !defined(PPS3_DEBUG)
+void sessionKeepResult(const char* text, bool flush);
+#endif
 
 #endif

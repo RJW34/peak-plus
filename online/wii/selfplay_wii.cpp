@@ -9,7 +9,8 @@
 // input is PPS1's ("testInput": true). After so many games, or so many minutes, or when the game has stood still for
 // too long, it leaves for the Homebrew Channel, where the PC reaches the Wii again (tools/wii_lab.py).
 //
-// selfplay.txt, one a line: "games N", "minutes N", "still N" (seconds without a loop top), and the presses:
+// selfplay.txt, one a line: "games N", "minutes N", "still N" (seconds without a loop top), "first N" (home when no
+// game has started after N seconds: a press went nowhere), and the presses:
 // "press SCENE AT LENGTH BUTTONS X Y": SCENE 0 the main menu, 1 the character select before the first game, 2 the same
 // after a game, 3 the stage select; AT and LENGTH in frames since the scene began, BUTTONS in hex (PAD_BUTTON_*), X
 // and Y the stick; "every SCENE N": the scene's presses again every N frames.
@@ -79,13 +80,15 @@ struct Press {
     int x, y;
 };
 Press presses[48];
-u32 count, every[SCENES], games, minutes, still = 90, tellTo, crashGame;
+u32 count, every[SCENES], games, minutes, still = 90, firstBy, tellTo, crashGame;
 
 int scene = -1;
+const char* sceneName = "none";
 bool inMatch, hooked;
 volatile bool leaving;
 u32 t, played, before, endedAt;
 volatile u32 tops;  // loop tops so far
+volatile u32 seconds;  // since init, from the tick (which wraps after 70 s)
 const int HEAPS = 0x47;
 u32 rooms[HEAPS];  // the heaps' largest free blocks, 20 s into the match
 volatile bool roomsNew;
@@ -98,6 +101,7 @@ int sceneNow()
     const char* name = isPtr(o) ? *(const char* const*)o : 0;
     if (!isPtr((u32)name))
         return -1;
+    sceneName = name;
     return !strcmp(name, "muMenuMain") ? MENU
          : !strcmp(name, "scSelctCharacter") ? (played ? CSS_AGAIN : CSS)
          : !strcmp(name, "scSelStage") ? SSS : -1;
@@ -226,8 +230,8 @@ void* tell(void*)
         SLEEP(2ll * TICKS_PER_S);
         same = tops == seen ? same + 2 : 0;
         seen = tops;
-        if (sock < 0) {  // (in a match: the main module has the network up)
-            if (!inMatch)
+        if (sock < 0) {  // (by then the main module has the network up)
+            if (!inMatch && seconds < 30)
                 continue;
             if (top < 0)
                 top = IOS_Open(ip, 0);
@@ -241,6 +245,9 @@ void* tell(void*)
         }
         textLen = sprintf(text, "tops %u, game %u%s, still for %u s, crashes %u", seen, played + 1, inMatch ? "" : " (menus)",
                           same, crashes);
+        if (!inMatch)
+            textLen += sprintf(text + textLen, ", scene %d (%.24s) for %u frames, Network heap %u free in one piece", scene, sceneName, t,
+                               HEAP_MAX_FREE(6));
         if (crashes) {
             textLen += sprintf(text + textLen, ": type %u at %08x lr %08x dsisr %08x dar %08x sp %08x thread %08x", crash[0],
                                crash[1], crash[2], crash[3], crash[4], crash[5], crash[6]);
@@ -303,6 +310,15 @@ extern "C" void ppwplay_pads()
     if (now != scene) {
         scene = now;
         t = 0;
+    }
+    if (!inMatch && now < 0 && !strcmp(sceneName, "scPrizeInfo") && !leaving) {  // "you got ...": A, once in two seconds
+        const u32 b = t++ % 120 >= 90 && t % 120 < 102 ? 0x100 : 0;
+        for (u32 a = 0x244; a < 0x844; a += 0x200)
+            put(ps + a, b, 0, 0);
+        for (u32 a = 0x844; a < 0x944; a += 0x40)
+            put(ps + a, b, 0, 0);
+        before = b;
+        return;
     }
     if (now < 0 || (games && played >= games)) {  // (in a match these hold both players' input, from the session)
         before = 0;
@@ -370,6 +386,8 @@ int init(const char*, uint32_t, const char*, const void*, uint32_t)
             minutes = number(s, 10);
         else if (word(s, "still"))
             still = number(s, 10);
+        else if (word(s, "first"))
+            firstBy = number(s, 10);
         else if (word(s, "tell"))
             tellTo = number(s, 16);
         else if (word(s, "crash"))
@@ -401,7 +419,6 @@ const char* keyHex() { return ""; }
 int onMessage(const char*, uint32_t) { return 0; }
 void nothing() {}
 
-u32 seconds;  // since init, from the tick (which wraps after 70 s)
 u32 tickWas;
 
 void frame(int, int in_match, int)
@@ -449,7 +466,7 @@ void frame(int, int in_match, int)
     if (leaving || inMatch)
         return;
     const bool all = games && played >= games && seconds - endedAt >= 12;  // (the main module writes its results first)
-    if (all || (minutes && seconds >= minutes * 60)) {
+    if (all || (minutes && seconds >= minutes * 60) || (firstBy && !played && seconds >= firstBy)) {
         static u32 wait;
         if (!wait++) {
             sprintf(line, "selfplay: leaving after %u games, %u s", played, seconds);

@@ -225,7 +225,7 @@ bool readConfig()
     }
     cfg.sc.testLocalDelay = -1;
     cfg.sc.testLead = -128;
-#ifdef PPS3_DEBUG
+#if defined(PPS3_DEBUG) || defined(PPS3_TESTLINK)
     {
         u32 n = 0;
         int neg = 0;
@@ -236,6 +236,8 @@ bool readConfig()
         if (json_get(obj, "testLead", &v) == 0 && json_u32(v, &n) == 0 && n <= 20)
             cfg.sc.testLead = neg ? -(int)n : (int)n;
     }
+#endif
+#ifdef PPS3_DEBUG
     if (json_get(obj, "testFighter", &v) == 0)
         json_u32(v, &cfg.sc.testFighter);
     {
@@ -284,6 +286,12 @@ bool readConfig()
         json_u32(v, &cfg.sc.testStage);
     if (json_get(obj, "testQuitFrame", &v) == 0)
         json_u32(v, &cfg.sc.testQuitFrame);
+    static bool netPadded;  // "testNetPad": this much of the Network heap is gone, as a Dolphin has 384 KB more of it than a Wii
+    u32 pad = 0;
+    if (!netPadded && json_get(obj, "testNetPad", &v) == 0 && json_u32(v, &pad) == 0 && pad) {
+        netPadded = true;
+        ((void* (*)(int, u32))0x800249E4)(6, pad);
+    }
     if (json_get(obj, "testLateHeaps", &v) == 0)
         json_u32(v, &cfg.sc.testLateHeaps);
     if (json_get(obj, "testShiftMs", &v) == 0)
@@ -2805,13 +2813,152 @@ void probeTake()
 namespace {
 
 #endif
+#if defined(PPS3_TESTLINK) && !defined(PPS3_DEBUG)
+// Lightweight pad-copy-to-TV latency probe (test builds only, 0 bytes in release): measures
+// age (pad copy -> input taken), frame (input taken -> next loop top), lost (next loop top -> TV
+// retrace), and e2e (pad copy -> TV retrace) in both online rollback matches and offline matches
+// with "lowLatencyOffline": true, and writes one summary line into ppw_results.txt.
+struct LatStat {
+    u32 n, sum, max;  // us
+};
+struct LatPass {
+    u32 id, top, pad, take;
+};
+LatStat latAge, latFrame, latLost, latE2e;
+LatPass latRing[16];
+u32 latPadByFrame[16];
+volatile u32 latArmed, latLastPad, latSlotPass[4];
+u32 latPass, latDrawn, latModeEnd;
+int latDelay = -1;
+bool latTried, latOnline;
+
+void latAdd(LatStat& s, u32 ticks)
+{
+    const u32 us = ticks / 243 * 4;
+    if (us > s.max)
+        s.max = us;
+    ++s.n;
+    s.sum = s.sum + us < s.sum ? 0xFFFFFFFFu : s.sum + us;
+}
+LatPass* latFind(u32 id)
+{
+    LatPass* r = &latRing[id & 15];
+    return id && r->id == id ? r : 0;
+}
+void latOnPad(unsigned*) { latLastPad = OSGetTick(); }
+void latOnCopy(unsigned slot)
+{
+    if (latArmed && slot < 4)
+        latSlotPass[slot] = latDrawn;
+}
+void latOnRetrace(unsigned*)
+{
+    if (!latArmed)
+        return;
+    const u32 t = OSGetTick();
+    const unsigned char* fb = llFrameBuffer();
+    const u32 n = fb ? fb[4] : 0;
+    if (n < 2 || n > 4)
+        return;
+    const u32 next = fb[5] == 0xF0 ? 0 : (fb[5] + 1u) % n;
+    const u32 id = latSlotPass[next];
+    if (*(const u32*)(fb + 0xC + 8 * next) != 2 || !id)
+        return;
+    latSlotPass[next] = 0;
+    const LatPass* r = latFind(id);
+    const LatPass* end = latFind(id + 1);
+    if (!r)
+        return;
+    if (end) {
+        if (r->take)
+            latAdd(latFrame, end->top - r->take);
+        latAdd(latLost, t - end->top);
+    }
+    if (r->pad)
+        latAdd(latE2e, t - r->pad);
+}
+void latInstall()
+{
+    latTried = true;
+    if (!plugHost || plugHost->version < 7)
+        return;
+    typedef u32 (*HeapFreeFn)(int);
+    const HeapFreeFn heapFree = (HeapFreeFn)0x80024A34;
+    llCopyHook = latOnCopy;
+    if (heapFree(0x3C) >= 1536 && !hookSafe(0x8002BA88, latOnPad))
+        hookSafe(0x8002BA8C, latOnPad);
+    if (heapFree(0x3C) >= 1536)
+        hookSafe(0x80023CA8, latOnRetrace);
+}
+void latTop(bool active, bool online, int delay)
+{
+    if (!latTried)
+        latInstall();
+    const u32 t = OSGetTick();
+    if (active && !latArmed) {
+        memset(&latAge, 0, sizeof(latAge));
+        memset(&latFrame, 0, sizeof(latFrame));
+        memset(&latLost, 0, sizeof(latLost));
+        memset(&latE2e, 0, sizeof(latE2e));
+        memset(latRing, 0, sizeof(latRing));
+        memset(latPadByFrame, 0, sizeof(latPadByFrame));
+        for (u32 i = 0; i < 4; ++i)
+            latSlotPass[i] = 0;
+        latPass = latDrawn = latModeEnd = 0;
+        latOnline = online;
+        latDelay = delay;
+        latArmed = 1;
+    } else if (!active && latArmed) {
+        latArmed = 0;
+        const u32 aa = latAge.n ? latAge.sum / latAge.n : 0, fa = latFrame.n ? latFrame.sum / latFrame.n : 0,
+                  la = latLost.n ? latLost.sum / latLost.n : 0, ea = latE2e.n ? latE2e.sum / latE2e.n : 0;
+        char line[220];
+        sprintf(line, "latency: n %u; age %u.%02u (max %u.%02u), frame %u.%02u (max %u.%02u), lost %u.%02u (max %u.%02u), e2e %u.%02u (max %u.%02u) ms (lowlat %u, delay %d)",
+                latE2e.n, aa / 1000, aa % 1000 / 10, latAge.max / 1000, latAge.max % 1000 / 10,
+                fa / 1000, fa % 1000 / 10, latFrame.max / 1000, latFrame.max % 1000 / 10,
+                la / 1000, la % 1000 / 10, latLost.max / 1000, latLost.max % 1000 / 10,
+                ea / 1000, ea % 1000 / 10, latE2e.max / 1000, latE2e.max % 1000 / 10, latModeEnd, latDelay);
+        sessionKeepResult(line, !latOnline);
+    }
+    if (!latArmed)
+        return;
+    const u32 id = ++latPass;
+    LatPass& r = latRing[id & 15];
+    r.id = 0;
+    r.top = t;
+    r.pad = online ? 0 : latLastPad;
+    r.take = online ? 0 : t;
+    r.id = id;
+    if (!online && r.pad)
+        latAdd(latAge, t - r.pad);
+    latModeEnd = llMode();
+    if (online)
+        latDelay = delay;
+}
+}  // namespace
+void latTake(u32 head, u32 delay)
+{
+    if (!latArmed)
+        return;
+    const u32 t = OSGetTick();
+    latPadByFrame[head & 15] = latLastPad;
+    const u32 used = delay == 0 ? latLastPad : (head >= delay ? latPadByFrame[(head - delay) & 15] : 0);
+    LatPass& r = latRing[latPass & 15];
+    if (!r.take && used) {
+        r.pad = used;
+        r.take = t;
+        latAdd(latAge, t - used);
+    }
+}
+namespace {
+#endif
 // Each pass of the main loop: low latency on while the session's match runs (and optionally offline
 // matches when "lowLatencyOffline": true), then step().
 void mainStep()
 {
     const BoSession* s = phase == SESSION || phase == PPO ? sessionHandle() : 0;
     const bool onlineRunning = s && s->phase == BO_PH_RUNNING;
-    const bool offlineRunning = !onlineRunning && cfg.lowLatOffline && inMatch();
+    const bool offlineRunning = !onlineRunning && cfg.lowLatOffline && !sessionMode() && inMatch();
     llPaced(onlineRunning && s->run.guesses);
     llLoopTop(onlineRunning || offlineRunning);
     if (offlineRunning)
@@ -2826,6 +2973,11 @@ void mainStep()
 #endif
     step();
     prTopDone();
+#elif defined(PPS3_TESTLINK)
+    latTop(onlineRunning || offlineRunning, onlineRunning, onlineRunning ? s->run.delay : -1);
+    step();
+    if (latArmed && llWillDraw())
+        latDrawn = latPass;
 #else
     step();
 #endif

@@ -342,6 +342,7 @@ void (*llCopyHook)(unsigned slot);
 void llConfig(unsigned bits) { want_ = bits & 7; }
 unsigned llMode() { return mode_; }
 unsigned char* llFrameBuffer() { return frameBuffer(); }
+bool llWillDraw() { return !undrawn; }
 unsigned llRetraces() { return retraces(); }
 void llNoteWait() { waited = true; }
 unsigned llSinceRefresh() { return paced ? (OSGetTick() - retraceAt) * 4 / 243 + 1 : 0; }

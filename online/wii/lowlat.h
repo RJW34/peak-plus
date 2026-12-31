@@ -33,6 +33,7 @@ bool llMatchLine(char* out);
 // For the timing probe: the game's frame buffer and retrace count, and a call after each early copy
 // with the slot it filled.
 unsigned char* llFrameBuffer();
+bool llWillDraw();
 unsigned llRetraces();
 extern void (*llCopyHook)(unsigned slot);
 

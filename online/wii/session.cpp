@@ -70,6 +70,9 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 #ifdef PPS3_DEBUG
 void probeTake();  // netprobe.cpp's timing probe
 #endif
+#if defined(PPS3_TESTLINK) && !defined(PPS3_DEBUG)
+void latTake(unsigned head, unsigned delay);  // netprobe.cpp's lightweight latency probe
+#endif
 namespace {
 
 typedef void* (*AllocFn)(int heap, u32 size);
@@ -170,14 +173,14 @@ bool validAddr(u32 a, u32 n)
 
 #ifdef PPS3_TESTLINK
 // Every match's summary lines, for /Project+/ppw_results.txt (ppw_net_log.txt keeps its newest few KB only).
-char results[32768];
+char results[8192];  // (with 32 KB a Wii had no room left for the match)
 u32 resultsLen;
 
 void keepResult(const char* text)
 {
     static const char* const KEPT[] = {"bo_session: input delay", "bo_session: the running match", "bo_session: frames shown",
                                        "bo_session: rollback", "bo_session: lead now", "bo_session: session ended",
-                                       "bo_session: desync", "rollback:", "low latency:", "test latency:"};
+                                       "bo_session: desync", "rollback:", "low latency:", "test latency:", "latency:"};
     const u32 n = (u32)strlen(text);
     for (u32 i = 0; i < sizeof(KEPT) / sizeof(KEPT[0]); ++i)
         if (!memcmp(text, KEPT[i], strlen(KEPT[i])) && resultsLen + n + 2 < sizeof(results)) {
@@ -222,16 +225,28 @@ void logLine(const char* text)
     logBuf[logLen++] = '\n';
 }
 
-void writeFile(const char* name, const char* text, u32 len)
+void writeFile(const char* name, const char* text, u32 len, const char* mode = "w")
 {
     char path[64];
     sprintf(path, "%s%s", MOD_PATCH_DIR, name);
-    void* f = FAFopen(path, "w");
+    void* f = FAFopen(path, mode);
     if (!f)
         return;
     FAFwrite(text, 1, len, f);
     FAFclose(f);
 }
+
+#ifdef PPS3_TESTLINK
+void writeResults()
+{
+    static bool begun;
+    if (!resultsLen)
+        return;
+    writeFile("ppw_results.txt", results, resultsLen, begun ? "a" : "w");
+    begun = true;
+    resultsLen = 0;
+}
+#endif
 
 // ---- guest memory for bo_start / bo_session
 
@@ -557,7 +572,7 @@ void writeLogs()
     const char* t = ppw_wii_log(&len);
     writeFile("ppw_net_log.txt", t, len);
 #ifdef PPS3_TESTLINK
-    writeFile("ppw_results.txt", results, resultsLen);
+    writeResults();
 #endif
     logDirty = false;
     lastLogWrite = ppw_time_ms();
@@ -639,6 +654,9 @@ void giveLocalInput()
     if (host->localPad(conf->testInput ? -1 : (int)S->cfg.local_pad, S->local_slot, pad)) {
 #ifdef PPS3_DEBUG
         probeTake();
+#endif
+#if defined(PPS3_TESTLINK) && !defined(PPS3_DEBUG)
+        latTake((u32)S->run.head, (u32)S->run.delay);
 #endif
 #ifdef PPS3_TESTLINK
         // pause, then L+R+A+START (counted in the session's frames: the game's own stop in the pause)
@@ -1371,3 +1389,13 @@ void sessionVsSetupDone()
 }
 
 const unsigned char* sessionPadLayout(int player) { return S && built ? lobbyPadLayout(player) : 0; }
+
+#if defined(PPS3_TESTLINK) && !defined(PPS3_DEBUG)
+void sessionKeepResult(const char* text, bool flush)
+{
+    OSReport("[PPS3] %s\n", text);
+    keepResult(text);
+    if (flush)
+        writeResults();
+}
+#endif
