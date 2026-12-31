@@ -463,7 +463,7 @@ void RunOne(Run kind, int latency, int jitter, int loss, int our_delay)
 
   // inputs: Dolphin's confirmed frames played the inputs we ran with, and we ran Dolphin's
   const int confirmed = gekko_confirmed_frame(s);
-  int checked = 0, ours_ok = 0;
+  int checked = 0, ours_ok = 0, wrong_at = -1;
   for (int f = 0; f <= confirmed && f < ls.frame; ++f)
   {
     const auto it = played.find(f);
@@ -471,9 +471,13 @@ void RunOne(Run kind, int latency, int jitter, int loss, int our_delay)
     if (it == played.end() || mine == our_played_local.end())
       continue;
     ++checked;
-    ours_ok += std::memcmp(it->second.data() + INPUT, mine->second.data(), INPUT) == 0;
+    const bool same = std::memcmp(it->second.data() + INPUT, mine->second.data(), INPUT) == 0;
+    ours_ok += same;
+    wrong_at = same ? wrong_at : f;
   }
-  CHECKF(ours_ok == checked && checked > 100, "our inputs in %d of %d confirmed frames", ours_ok, checked);
+  // (the last one may have been confirmed too late for Dolphin to run it again before we stopped)
+  CHECKF((ours_ok == checked || (ours_ok == checked - 1 && wrong_at == checked - 1)) && checked > 100, "our inputs in %d of %d confirmed frames (not in %d; confirmed to %d)",
+         ours_ok, checked, wrong_at, confirmed);
   CHECKF(theirs_ok == ran, "Dolphin's inputs in %d of the %d frames we ran", theirs_ok, ran);
   std::printf("   inputs: %d frames both ran with the same inputs; we ran %d frames, waited for Dolphin "
               "%d times (%.0f ms in all, longest %.0f ms); Dolphin rolled back %d frames, held %d passes\n",

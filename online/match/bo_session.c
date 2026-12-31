@@ -1274,6 +1274,7 @@ static void end_running(BoSession *s, const char *reason)
 	s->gekko = 0; /* DestroyGekko */
 	s->behind = 0; /* GS:5611 */
 	s->pads_valid = s->after_end; /* PadsClearCurrent, unless our controller plays on */
+	s->desync_end = 0; /* (one of this match's last frame would end the next) */
 	copy_str(s->end_reason, sizeof(s->end_reason), reason);
 	ls(&l, "bo_session: session ended at game frame ");
 	lu(&l, bo_frame_counter(&s->env.mem));
@@ -1417,6 +1418,7 @@ void bo_session_poll(BoSession *s, uint64_t now)
 	if (s->peer_left && (s->phase == BO_PH_CONNECTED || s->phase == BO_PH_CONNECTING)) {
 		s->phase = BO_PH_ENDED;
 		s->disconnected = 1;
+		s->after_end = s->pads_valid = 0; /* (left during "GAME!") */
 		copy_str(s->error, sizeof(s->error), s->peer_left_reason);
 	}
 	/* the state every 50 ms; a session in Error tells the peer (GS:4661-4678) */
@@ -2698,7 +2700,6 @@ int bo_session_loop_top(BoSession *s, uint64_t now)
 	 * DETECTED and goes back to the character select for the next game) */
 	if (s->desync_end && s->phase == BO_PH_RUNNING) {
 		end_running(s, "desync");
-		s->desync_end = 0;
 		s->desynced = 1;
 		return BO_RUN;
 	}
@@ -2713,9 +2714,11 @@ int bo_session_loop_top(BoSession *s, uint64_t now)
 		if (!melee && !pending) {
 			s->did_frame0 = 0;
 			s->await_scene_exit = 0;
+			s->desynced = 0; /* else the next match shows DESYNC DETECTED and ends */
 			s->waiting_init = 0;
 			s->after_end = 0;
 			s->pads_valid = 0;
+			memset(s->local_input, 0, sizeof(s->local_input)); /* else the next match's first input is this one's last */
 			return BO_RUN;
 		}
 		if (s->after_end && melee) {

@@ -1410,10 +1410,11 @@ static void sync(void)
 		g.local_written = 1;
 		wr32(g.b.local, ++g.local_seq);
 	}
-	/* the desync byte, in the game's part (GB writes it every frame; 1: DESYNC DETECTED) */
-	if (g.b.local_size > L_DESYNCED && (s && s->desynced) != g.desynced_last) {
-		g.desynced_last = s && s->desynced;
-		g.b.local[L_DESYNCED] = g.desynced_last;
+	/* the desync byte, in the game's part (GB writes it every frame; 1: DESYNC DETECTED, 2: Game cancelled) */
+	const uint8_t desynced = !s || !s->desynced ? 0 : s->desync_cancelled ? 2 : 1;
+	if (g.b.local_size > L_DESYNCED && desynced != g.desynced_last) {
+		g.desynced_last = desynced;
+		g.b.local[L_DESYNCED] = desynced;
 	}
 	/* SESSION: never while a match runs (the same on both machines for the whole match) */
 	if (in_match || size < S_RULES)

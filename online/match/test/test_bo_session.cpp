@@ -693,6 +693,40 @@ void DesyncEndsGame()
   p.DumpOnFail(before);
 }
 
+// A button held when a match ends is not the next match's first input. (The Wii gives our controller's input in the
+// running match only: here in the first of two.)
+void LastInputForgotten()
+{
+  const int before = g_failures;
+  Pair p;
+  p.h.run_frames = p.j.run_frames = 60;
+  int held = 0, seen = 0, wrong = 0;
+  for (Side* sd : p.sides)
+  {
+    sd->on_frame = [&](Side& x) {
+      BoSession& s = *x.s;
+      if (s.phase != BO_PH_RUNNING)
+        return;
+      uint8_t pad[BO_PAD_SIZE] = {};
+      pad[2] = 2;  // B (A is held in the countdown here)
+      if (s.match_index == 0)
+        bo_session_set_local_input(&s, pad);
+      const uint8_t* pads = bo_session_pads(&s);
+      for (int port = 0; pads && port < 2; ++port)
+      {
+        const bool b = (pads[port * BO_PAD_SIZE + 2] & 2) != 0;
+        held += s.match_index == 0 && b;
+        wrong += s.match_index == 1 && b;
+        seen += s.match_index == 1;
+      }
+    };
+  }
+  p.Start();
+  p.Run(T0 + 120 * S, [&] { return p.h.s->match_index == 2 && p.j.s->match_index == 2; });
+  CHECKF(held > 100 && seen > 200 && wrong == 0, "B held %d times in match 1; match 2: %d of %d", held, wrong, seen);
+  p.DumpOnFail(before);
+}
+
 // Project+'s "RoA Overtime" (BOOST.GCT, Source/Project+/Timeout.asm): a time-up with more than one
 // player ranked first puts 600 frames back on the match timer (stOperatorRuleMelee +0xE0) and no
 // game set comes. The session plays on through it, says so in its log, and ends at the game set
@@ -900,6 +934,7 @@ void RankedDesyncs()
         results[i][1] += s.result.end == BO_END_DESYNC;
         results[i][2] += s.result.cancelled;
       }
+      CHECK(!s.desynced || s.phase != BO_PH_RUNNING);  // the game would end this match as well
       // DESYNC DETECTED, then the CSS
       if (x.g.scene == Game::MELEE && s.phase == BO_PH_CONNECTED && !std::strcmp(s.end_reason, "desync") &&
           results[i][4] != s.match_index)
@@ -1442,6 +1477,7 @@ void test_bo_session()
   StartBarrierTimeout();
   LeftSceneInCountdown();
   DesyncEndsGame();
+  LastInputForgotten();
   RankedDesyncs();
   RankedQuality();
   ExtraCarried();

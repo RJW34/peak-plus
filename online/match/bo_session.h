@@ -373,7 +373,7 @@ typedef struct {
 	uint8_t sd_stage, game_set_quit, desync_told;
 	uint8_t music;         /* a song is being prepared: no guesses */
 	uint8_t desync_end;    /* the running match ends at the next loop top: the states differ (ours or the peer's "desync") */
-	uint8_t desynced;      /* a game of this session ended on a desync (Lobby desynced, GS:469; never cleared) */
+	uint8_t desynced;      /* the last match ended on a desync, until its scene is left (Lobby desynced, GS:469) */
 	uint8_t after_end;     /* the match ended at game set: our controller plays our port (PadsKeepLocalAfterEnd) */
 	uint8_t still[4 * BO_PAD_SIZE];
 	uint8_t waiting;
