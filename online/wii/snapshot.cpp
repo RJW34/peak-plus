@@ -253,17 +253,18 @@ void* take(u32 n)
 
 // A block's hash: two independent lanes (even and odd pairs) so Broadway overlaps the loads and
 // arithmetic, folded into 64 bits with an invertible mix per lane so a change in either lane alone
-// is always seen, and others are missed about once in 2^64.
+// is always seen. Every word changes both values of its lane: where it changed one only, the same bit
+// in a few words (a vector's signs, +1 on some counters) cancelled out and the copy stayed the old one.
 Hash hashBlock(const u32* p)
 {
     u32 a = 0x811C9DC5u, b = 0x9E3779B1u, c = 0x85EBCA6Bu, d = 0xC2B2AE35u;
     for (const u32* end = p + BLOCK / 4; p != end; p += 4) {
-        const u32 t = ((a << 5) | (a >> 27)) + p[0];
-        const u32 u = ((c << 5) | (c >> 27)) + p[2];
+        const u32 t = ((a << 11) | (a >> 21)) + p[0];
+        const u32 u = ((c << 11) | (c >> 21)) + p[2];
         a = (b ^ p[1]) + t;
         c = (d ^ p[3]) + u;
-        b = t;
-        d = u;
+        b = ((t << 19) | (t >> 13)) + p[1];
+        d = ((u << 19) | (u >> 13)) + p[3];
     }
     c ^= d * 0x9E3779B1u;
     d += (c << 13) | (c >> 19);
@@ -1116,10 +1117,11 @@ static void waitDma(u32 n, SnapOp& op)
 }
 
 // work[]'s pages into their copies (a capture) or back from them (a restore). Pages are processed in
-// chunks of 16 (matching irqGap) with one batched cache pass + sync per chunk. Captures load into the
-// locked cache's four 4 KB buffers, hash 256-byte blocks and store only differing runs. Restores copy
-// whole pages (!F_PART) directly from their copy into memory after dcbi (no dcbst, live load or hash);
-// shared pages (F_PART) load their copy and write only their set's slices through putParts.
+// chunks of 16 (matching irqGap) with one batched cache pass + sync per chunk. Both load a page as it is now into
+// one of the locked cache's four 4 KB buffers and hash it in 256-byte blocks; only the runs that differ from the
+// copy move, to the copy or back from it. (Of the pages a frame writes, about a seventh of the bytes differ.)
+// Restores take a whole page from its copy where that has no hashes yet, and where only parts of the page are in
+// the set (F_PART: putParts).
 static void move(bool restore, SnapOp& op, u32 msr)
 {
     if (!e.nWork)
@@ -1135,8 +1137,8 @@ static void move(bool restore, SnapOp& op, u32 msr)
         const u32 cnt = e.nWork - base < 16 ? e.nWork - base : 16;
         u32 t = tick();
         for (u32 j = 0; j < cnt; ++j) {
-            const u32 p = e.pageAt[e.work[base + j]], ea = pageEa(p);
-            if (!restore) {
+            const u32 s = e.work[base + j], p = e.pageAt[s], ea = pageEa(p);
+            if (!restore || !((e.cflags[s] & C_NOHASH) || (e.flags[p] & F_PART))) {
                 for (u32 a = ea; a < ea + 0x1000; a += 32)  // its lines out to memory (they stay cached)
                     asm volatile("dcbst 0,%0" ::"r"(a) : "memory");
             } else if (!(e.flags[p] & F_PART)) {
@@ -1148,33 +1150,29 @@ static void move(bool restore, SnapOp& op, u32 msr)
         op.clean += tick() - t;
 
         u32 last[4];
-        if (restore) {
-            for (u32 j = 0; j < cnt; ++j) {
-                const u32 b = j & 3, lc = LC + b * 0x1000, s = e.work[base + j], p = e.pageAt[s];
-                if (j >= 4)
-                    waitDma(last[b], op);
-                kb += BLOCKS;
-                last[b] = dma(lc, phys(e.slotAddr[s]), 128, LOAD);
-                if (e.flags[p] & F_PART) {
-                    waitDma(last[b], op);
-                    putParts(p, lc);
-                } else {
-                    last[b] = dma(lc, phys(pageEa(p)), 128, STORE);
-                }
-            }
-            continue;
-        }
         for (u32 j = 0; j < cnt + 2; ++j) {
             if (j < cnt) {
-                const u32 b = j & 3;
+                const u32 b = j & 3, s = e.work[base + j], p = e.pageAt[s];
                 if (j >= 4)
                     waitDma(last[b], op);
-                last[b] = dma(LC + b * 0x1000, phys(pageEa(e.pageAt[e.work[base + j]])), 128, LOAD);
+                const bool whole = restore && ((e.cflags[s] & C_NOHASH) || (e.flags[p] & F_PART));
+                last[b] = dma(LC + b * 0x1000, phys(whole ? e.slotAddr[s] : pageEa(p)), 128, LOAD);
             }
             if (j < 2)
                 continue;
-            const u32 b = (j - 2) & 3, lc = LC + b * 0x1000, s = e.work[base + j - 2], to = e.slotAddr[s];
+            const u32 b = (j - 2) & 3, lc = LC + b * 0x1000, s = e.work[base + j - 2], p = e.pageAt[s];
+            const u32 live = pageEa(p), copy = e.slotAddr[s];
             waitDma(last[b], op);
+            if (restore && (e.flags[p] & F_PART)) {
+                putParts(p, lc);
+                kb += BLOCKS;
+                continue;
+            }
+            if (restore && (e.cflags[s] & C_NOHASH)) {
+                last[b] = dma(lc, phys(live), 128, STORE);
+                kb += BLOCKS;
+                continue;
+            }
             t = tick();
             u32 differ = 0;
             for (u32 i = 0; i < BLOCKS; ++i) {
@@ -1182,11 +1180,19 @@ static void move(bool restore, SnapOp& op, u32 msr)
                 Hash& was = e.hashes[s * BLOCKS + i];
                 if (h.a != was.a || h.b != was.b || (e.cflags[s] & C_NOHASH)) {
                     differ |= 1u << i;
-                    was = h;
+                    if (!restore)
+                        was = h;
                 }
             }
-            e.cflags[s] &= ~C_NOHASH;
+            if (!restore)
+                e.cflags[s] &= ~C_NOHASH;
             op.hash += tick() - t;
+            if (restore && differ) {
+                for (u32 a = 0; a < 0x1000; a += 32)
+                    if (differ >> a / BLOCK & 1)
+                        asm volatile("dcbi 0,%0" ::"r"(live + a) : "memory");
+                asm volatile("sync" ::: "memory");
+            }
             for (u32 i = 0; i < BLOCKS;) {
                 if (!(differ >> i & 1)) {
                     ++i;
@@ -1197,7 +1203,9 @@ static void move(bool restore, SnapOp& op, u32 msr)
                     ++k;
                 const u32 off = i * BLOCK, n = (k - i) * BLOCK;
                 kb += n / BLOCK;
-                last[b] = dma(lc + off, phys(to) + off, n / 32, STORE);
+                if (restore)
+                    dma(lc + off, phys(copy) + off, n / 32, LOAD);  // (the queue works in order)
+                last[b] = dma(lc + off, phys(restore ? live : copy) + off, n / 32, STORE);
                 i = k;
             }
         }
@@ -1365,18 +1373,24 @@ u32 snapVerify()
             dcbf(a);
         asm volatile("sync" ::: "memory");
         bool same = true;
+        u32 at = live;
         if (e.flags[p] & F_PART) {
             for (u32 i = firstPart(p); i < e.nParts && e.parts[i].page == p; ++i)
                 same &= !memcmp((const void*)(live + e.parts[i].off), (const void*)(copy + e.parts[i].off), e.parts[i].len);
         } else {
-            for (u32 a = 0; a < 0x1000; a += 4)
-                same &= *(const u32*)(live + a) == *(const u32*)(copy + a);
+            for (u32 a = 0; a < 0x1000 && same; a += 4) {
+                same = *(const u32*)(live + a) == *(const u32*)(copy + a);
+                at = live + a;
+            }
         }
         for (u32 a = copy; a < copy + 0x1000; a += 32)
             dcbf(a);
         if (!same && !(e.st.mode == SNAP_CBITS && (pteRead(p) & PTE_C))) {  // (written again since: by an interrupt)
             ++bad;
-            e.st.badAt = live;
+            e.st.badAt = at;
+            e.st.badLive = *(const u32*)at;
+            e.st.badCopy = *(const u32*)(copy + (at - live));
+            dcbf(copy + (at - live));
         }
     }
     asm volatile("sync" ::: "memory");

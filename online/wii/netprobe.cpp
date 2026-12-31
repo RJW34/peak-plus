@@ -214,6 +214,10 @@ bool readConfig()
     cfg.sc.testInput = testInput != 0;
     cfg.sc.testLatencyMs = cfg.sc.testJitterMs = cfg.sc.testLossPct = cfg.sc.testFighter = cfg.sc.testQuitFrame = 0;
     cfg.sc.testStage = cfg.sc.testWalkFrame = cfg.sc.testNoStep = 0;
+    cfg.sc.testQuitGames = 0xFFFFFFFF;
+    cfg.sc.testRunback = false;
+    cfg.sc.testPauseFrame = 0;
+    cfg.sc.testPauseFrames = 300;
     cfg.sc.rollback = 0;
     if (json_get(obj, "rollback", &v) == 0 && (json_u32(v, &cfg.sc.rollback) != 0 || cfg.sc.rollback > 7))
         cfg.sc.rollback = 0;
@@ -294,10 +298,23 @@ bool readConfig()
         json_u32(v, &cfg.sc.testStage);
     if (json_get(obj, "testQuitFrame", &v) == 0)
         json_u32(v, &cfg.sc.testQuitFrame);
+    cfg.sc.testDesyncFrame = 0;
+    if (json_get(obj, "testDesyncFrame", &v) == 0)
+        json_u32(v, &cfg.sc.testDesyncFrame);
     if (json_get(obj, "testNoStep", &v) == 0)
         json_u32(v, &cfg.sc.testNoStep);
     if (json_get(obj, "testWalkFrame", &v) == 0)
         json_u32(v, &cfg.sc.testWalkFrame);
+    if (json_get(obj, "testQuitGames", &v) == 0)
+        json_u32(v, &cfg.sc.testQuitGames);
+    int runback = 0;
+    if (json_get(obj, "testRunback", &v) == 0)
+        json_bool(v, &runback);
+    cfg.sc.testRunback = runback != 0;
+    if (json_get(obj, "testPauseFrame", &v) == 0)
+        json_u32(v, &cfg.sc.testPauseFrame);
+    if (json_get(obj, "testPauseFrames", &v) == 0)
+        json_u32(v, &cfg.sc.testPauseFrames);
     static bool netPadded;  // "testNetPad": this much of the Network heap is gone, as a Dolphin has 384 KB more of it than a Wii
     u32 pad = 0;
     if (!netPadded && json_get(obj, "testNetPad", &v) == 0 && json_u32(v, &pad) == 0 && pad) {
@@ -808,6 +825,9 @@ void begin()
         a.netcode = cfg.netcode;
         a.ranked = cfg.ranked ? 1 : 0;
         memcpy(a.accounts, cfg.accounts, sizeof(cfg.accounts));
+#ifdef PPS3_TESTLINK
+        strncpy(a.direct_target, cfg.target, sizeof(a.direct_target) - 1);
+#endif
         PpoEnv ops = {ppoSessionStart, ppoSessionStop, 0, 0, ppoUpdateLine, 0};
         // Chat: its module only when asked for and with an account.
         if (cfg.chat && cfg.server[0] && cfg.uid[0] && cfg.playKey[0])
@@ -1776,18 +1796,17 @@ void addSet(u32 a, u32 e, u32 g)
     addRaw(a, e, g);
 }
 
+inline u32 mixWord(u32 h, u32 w)
+{
+    h = (h ^ w) * 0x01000193u;
+    return h << 15 | h >> 17;  // (without it two flipped signs cancel out)
+}
 inline u32 hashPage(const u32* p)
 {
     u32 a = 0x811C9DC5u, b = 0x01000193u;
-    for (u32 i = 0; i < 1024; i += 8) {
-        a = (a ^ p[i]) * 0x01000193u;
-        b = (b ^ p[i + 1]) * 0x01000193u;
-        a = (a ^ p[i + 2]) * 0x01000193u;
-        b = (b ^ p[i + 3]) * 0x01000193u;
-        a = (a ^ p[i + 4]) * 0x01000193u;
-        b = (b ^ p[i + 5]) * 0x01000193u;
-        a = (a ^ p[i + 6]) * 0x01000193u;
-        b = (b ^ p[i + 7]) * 0x01000193u;
+    for (u32 i = 0; i < 1024; i += 2) {
+        a = mixWord(a, p[i]);
+        b = mixWord(b, p[i + 1]);
     }
     return a ^ (b * 0x9E3779B1u);
 }
@@ -2575,8 +2594,8 @@ void report()
         sprintf(line, "telling draws' pages apart: %u, %s each; pages only a draw wrote, two of these: %u", s.draws,
                 ms(s.drawTicks, s.draws).t, s.draws ? s.drawPages * 2 / s.draws : 0);
         prLine(f, line);
-        sprintf(line, "compared with their copies: %u pages; wrong after a capture %u, after a restore %u (%08x)", s.verified,
-                badCaptures, badRestores, s.badAt);
+        sprintf(line, "compared with their copies: %u pages; wrong after a capture %u, after a restore %u (%08x: %08x, its copy %08x)", s.verified,
+                badCaptures, badRestores, s.badAt, s.badLive, s.badCopy);
         prLine(f, line);
         for (u32 k = 0; k < KINDS; ++k) {
             static const char* const KIND[KINDS] = {"all pages", "logic's pages"};

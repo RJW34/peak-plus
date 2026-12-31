@@ -50,7 +50,7 @@ struct SnapStats {
     u32 irqMax;               // the longest time interrupts waited for a capture or restore, in ticks
     SnapOp op[2][2];          // [captures, restores][every written page, those the logic wrote (snapLogicOnly)]
     u32 draws, drawPages, drawTicks;  // snapDraw's calls, the pages only draws wrote, its time
-    u32 verified, badAt;      // pages snapVerify compared; the last one that differed
+    u32 verified, badAt, badLive, badCopy;  // pages snapVerify compared; the last word that differed
 };
 
 // Starts the engine for this match. false, with the reason in `why` (at least 96 bytes), when it
