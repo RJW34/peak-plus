@@ -147,6 +147,10 @@ typedef struct {
 	int (*load)(void *ctx);
 	int (*arm)(void *ctx);
 	int (*loading)(void *ctx);
+	/* (may be 0) Whether the game is preparing a song now. wait: io_wait waits for songs too, from now on. */
+	int (*music)(void *ctx, int wait);
+	/* (may be 0) How many us after `at` the TV refreshes next (1 to a frame); 0: not known now. */
+	uint32_t (*to_refresh)(void *ctx, uint64_t at);
 } BoSessionEnv;
 
 typedef struct {
@@ -364,6 +368,7 @@ typedef struct {
 	int32_t crc_done;      /* the newest frame whose checksum went to GekkoNet (-1: none) */
 	int32_t game_set_frame, sd_tie_frame, sd_clear_frame; /* GS:9702-9779 (-1: none) */
 	uint8_t sd_stage, game_set_quit, desync_told;
+	uint8_t music;         /* a song is being prepared: no guesses */
 	uint8_t desync_end;    /* the running match ends at the next loop top: the states differ (ours or the peer's "desync") */
 	uint8_t desynced;      /* a game of this session ended on a desync (Lobby desynced, GS:469; never cleared) */
 	uint8_t after_end;     /* the match ended at game set: our controller plays our port (PadsKeepLocalAfterEnd) */

@@ -52,6 +52,8 @@ struct RbSide
   static int IoWait(void* ctx)
   {
     RbSide& x = *static_cast<RbSide*>(static_cast<Side*>(ctx)->user);
+    if (x.song_wait && x.sd->now < x.song_until)
+      return ++x.song_waits;
     if (!x.asked)
       return 0;
     if (!x.reading)  // from here on it writes to memory
@@ -61,6 +63,21 @@ struct RbSide
     x.asked = x.reading = 0;
     x.reads += x.sd->s->game_set_frame < 0;  // (past it, one that has stopped waiting for the peer reads on its own)
     return 0;
+  }
+  // a song that the stage starts now and then: being prepared for 0.2 s, in which nothing is saved or gone back to
+  int songs = 0, songs_started = 0, song_waits = 0;
+  uint64_t song_until = 0;
+  bool song_wait = true;
+  static int Music(void* ctx, int wait)
+  {
+    RbSide& x = *static_cast<RbSide*>(static_cast<Side*>(ctx)->user);
+    x.song_wait = wait != 0;
+    return x.sd->now < x.song_until;
+  }
+  static uint32_t ToRefresh(void* ctx, uint64_t at)
+  {
+    const RbSide& x = *static_cast<RbSide*>(static_cast<Side*>(ctx)->user);
+    return 16683 - (uint32_t)((at + x.tv_phase) * 3 % RETRACE_US3 / 3);
   }
   int saves = 0, loads = 0, fail_save_at = 0, fail_load_at = 0;
   uint32_t extra_us = 0;
@@ -165,6 +182,7 @@ struct RbSide
   static int Save(void* ctx, int32_t)
   {
     RbSide& x = *static_cast<RbSide*>(static_cast<Side*>(ctx)->user);
+    CHECKF(x.sd->now >= x.song_until, "saved while a song is prepared");
     if (++x.saves == x.fail_save_at)
       return 0;
     x.extra_us += SAVE_US;
@@ -175,6 +193,7 @@ struct RbSide
   static int Load(void* ctx)
   {
     RbSide& x = *static_cast<RbSide*>(static_cast<Side*>(ctx)->user);
+    CHECKF(x.sd->now >= x.song_until, "went back while a song is prepared");
     if (++x.loads == x.fail_load_at)
       return 0;
     const uint64_t at = x.sd->now + x.extra_us;  // once the GPU is done with the last picture
@@ -238,6 +257,8 @@ struct RbSide
     m.Be32(RNG[0], h);
     if (disc && h % 20 == 0)
       asked = h | 1;
+    if (songs && f % songs == songs - 1)
+      song_until = s.now + 200000, ++songs_started;
     // the game set: the joiner's A from first_set_frame on; and before it, a frame in which the other
     // player's stick was guessed wrong shows one that never happens
     const BoLockstep& o = other->s->run;
@@ -303,6 +324,7 @@ struct RbTrouble
   bool disc = false;                       // both games load something every second or so
   bool pc = false;                         // the joiner is Brawl Online's Dolphin
   int slow_pc = 0;                         // ... and its frames take so many us too long
+  int songs = 0;                           // the host's stage starts a song every so many frames
 };
 
 int g_false_sets = 0;
@@ -334,9 +356,12 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     p.sides[i]->s->env.save = RbSide::Save;
     p.sides[i]->s->env.load = RbSide::Load;
     x[i].disc = w.disc;
+    p.sides[i]->s->env.music = RbSide::Music;
+    p.sides[i]->s->env.to_refresh = RbSide::ToRefresh;
     p.sides[i]->s->env.loading = RbSide::Loading;
     p.sides[i]->s->env.io_wait = RbSide::IoWait;
   }
+  x[0].songs = w.songs;
   x[1].slow_us = w.slow_us;
   x[1].fail_save_at = w.fail_save_at;
   x[1].fail_load_at = w.fail_load_at;
@@ -392,6 +417,9 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
                   "new picture in %.1f%% of refreshes, controller to refresh %.1f ms, false game sets %d\n",
                   i ? "" : c.name, i ? "joiner" : "host  ", fps, s.run.delay, 100.0 * s.guessed / s.run_frames, s.rollbacks,
                   s.deepest, s.reruns, shown, latency, x[i].false_sets);
+    if (print && !i && w.songs)
+      std::printf("   %-34s %d songs started, waited for them %d times 0.5 ms\n", "", x[0].songs_started, x[0].song_waits);
+    CHECKF(!w.pc || i || w.slow_pc || w.disc || (latency > 26 && latency < 31), "%s seed %u: %.1f ms to the TV", c.name, seed, latency);
     CHECKF((s.run.guesses == 0) == (w.fail_save_at && i == 1), "%s: %s guesses %d", c.name, p.sides[i]->who, s.run.guesses);
     CHECKF(!w.disc || (x[i].reads > 20 && x[i].reads == x[1 - i].reads), "%s: %u files read, the other %u", c.name, x[i].reads,
            x[1 - i].reads);
@@ -470,6 +498,10 @@ void test_rollback()
   for (const auto& c : pcs)
     for (uint32_t seed = 1; seed <= 6; ++seed)
       RollbackCase(c, seed, seed == 1, w);
+  w.songs = 200;
+  for (uint32_t seed = 1; seed <= 6; ++seed)
+    RollbackCase({"a PC: songs change, 5 ms, jitter 3", 5000, 3000, 1, 0, 3600, 0, 10, 97.0}, seed, seed == 1, w);
+  w.songs = 0;
   w.disc = true;
   RollbackCase({"a PC: both load files, 10 ms", 10000, 4000, 1, 0, 3600, 9, 100, 0.0}, 1, true, w);
   w.disc = false;

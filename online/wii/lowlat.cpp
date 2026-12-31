@@ -84,6 +84,7 @@ volatile u32 drawnAt;  // ... and when the GPU was done with it (0: not yet)
 RetraceFn retraceWas;
 volatile u32 retraceAt;
 u32 surplus, replaced, undrawnPasses, overWaiting;  // ... of them, begun while a picture waited in the EFB
+volatile u32 shownAgain;                             // refreshes with no new picture
 
 u32 sda()
 {
@@ -188,14 +189,19 @@ bool setC(bool on)
     return true;
 }
 
+volatile u32& slotState(u8* fb, u32 slot) { return *(volatile u32*)(fb + 0xC + 8 * slot); }
+
 void onRetrace(u32 count)
 {
     retraceAt = OSGetTick();
+    u8* fb = frameBuffer();
+    bool fresh = false;
+    for (u32 i = 0; i < fb[4]; ++i)
+        fresh = fresh || slotState(fb, i) == 2;
+    shownAgain += !fresh;
     if (retraceWas)
         retraceWas(count);
 }
-
-volatile u32& slotState(u8* fb, u32 slot) { return *(volatile u32*)(fb + 0xC + 8 * slot); }
 
 // The GPU is done (paced): with a copy, or with the drawing of a picture that has no buffer yet.
 void onFinish()
@@ -338,6 +344,7 @@ unsigned llMode() { return mode_; }
 unsigned char* llFrameBuffer() { return frameBuffer(); }
 unsigned llRetraces() { return retraces(); }
 void llNoteWait() { waited = true; }
+unsigned llSinceRefresh() { return paced ? (OSGetTick() - retraceAt) * 4 / 243 + 1 : 0; }
 
 void llPaced(bool on) { pacedWant = on; }
 
@@ -382,7 +389,7 @@ void llLoopTop(bool running)
         aOff = bOff = cOff = false;
         lastRetrace = passes = copies = skips = skipRun = late = stepDown = padPasses = padNotRun = 0;
         siOrig = siNew = siReapply = 0;
-        replaced = undrawnPasses = overWaiting = 0;
+        replaced = undrawnPasses = overWaiting = shownAgain = 0;
         everOn = false;
     }
     running_ = running;
@@ -467,8 +474,8 @@ bool llMatchLine(char* out)
     const u8* fb = frameBuffer();
     sprintf(out,
             "low latency: asked %u, end %u; copies %u, skip %u, late %u%s%u; pad %u, miss %u; "
-            "SI %08x->%08x (re %u); passes %u; ref %u; buffers %u; replaced %u, undrawn %u (%u over a waiting one)",
+            "SI %08x->%08x (re %u); passes %u; ref %u; buffers %u; replaced %u, undrawn %u (%u over a waiting one), refreshes without a new picture %u",
             want_, mode_, copies, skips, late, stepDown ? ", off@" : ", sd ", stepDown,
-            padPasses, padNotRun, siOrig, siNew, siReapply, passes, refused, fb ? fb[4] : 0, replaced, undrawnPasses, overWaiting);
+            padPasses, padNotRun, siOrig, siNew, siReapply, passes, refused, fb ? fb[4] : 0, replaced, undrawnPasses, overWaiting, shownAgain);
     return true;
 }

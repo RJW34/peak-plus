@@ -230,8 +230,6 @@ bool readConfig()
         if (json_get(obj, "testLead", &v) == 0 && json_u32(v, &n) == 0 && n <= 20)
             cfg.sc.testLead = neg ? -(int)n : (int)n;
     }
-    if (json_get(obj, "testStage", &v) == 0)
-        json_u32(v, &cfg.sc.testStage);
     if (json_get(obj, "testFighter", &v) == 0)
         json_u32(v, &cfg.sc.testFighter);
     {
@@ -276,6 +274,12 @@ bool readConfig()
     cfg.sc.testRollbackGames = 0xFFFFFFFF;
     if (json_get(obj, "testRollbackGames", &v) == 0)
         json_u32(v, &cfg.sc.testRollbackGames);
+    if (json_get(obj, "testStage", &v) == 0)
+        json_u32(v, &cfg.sc.testStage);
+    if (json_get(obj, "testShiftMs", &v) == 0)
+        json_u32(v, &cfg.sc.testShiftMs);
+    if (json_get(obj, "testNoAlignGames", &v) == 0)
+        json_u32(v, &cfg.sc.testNoAlignGames);
 #endif
     str(obj, "name", cfg.sc.name, sizeof(cfg.sc.name));
     if (!cfg.sc.name[0]) {

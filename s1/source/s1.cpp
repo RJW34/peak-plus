@@ -285,6 +285,7 @@ struct State {
     u32 substageLate; // (the stage can be built before the match scene starts: kept here until its end)
     bool ioWaitOff;   // a wait ran out: no more this match
     bool strmWaitOff; // a music stream never got prepared within a wait: no more stream waits this match
+    bool strmGoOn;    // the main module's: the game goes on while a music stream is prepared
     PadGen gen[4];
     u8 cur[4][PAD_STRIDE];  // the pads of the frame being made
     bool curValid;
@@ -797,7 +798,7 @@ u32 streamsPending()
 // (RunIoWait: strm_wait_off).
 void streamWaitTimedOut()
 {
-    if (s.strmWaitOff || !streamsPending())
+    if (s.strmWaitOff || s.strmGoOn || !streamsPending())
         return;
     s.strmWaitOff = true;
     OSReport("[PPS1] a music stream was still not prepared after %u retraces: no more waits for streams this match\n",
@@ -825,7 +826,7 @@ u32 loadsPending()
         if (queued <= 0x95 && loading <= 0x95)
             n += queued + loading;
     }
-    if (!s.strmWaitOff)
+    if (!s.strmWaitOff && !s.strmGoOn)
         n += streamsPending();
     return n;
 }
@@ -890,6 +891,12 @@ int ioStep()
 }
 
 void paceOnceFn() { s.paceOnce = true; }
+
+int musicFn(int wait)
+{
+    s.strmGoOn = !wait;
+    return streamsPending() != 0;
+}
 
 
 void record(u32 frame)
@@ -1026,7 +1033,7 @@ void onSceneStartBody()
     }
     pps1_clockReads = 0;
     s.ioWaitOff = false;
-    s.strmWaitOff = false;
+    s.strmWaitOff = s.strmGoOn = false;
 
     // The setup both machines must share: rules, controller layouts.
     u32 rule = rd32(gg + GG_SET_RULE);
@@ -1555,7 +1562,7 @@ int hostUpdate(char version[24])
     return updKind;
 }
 const PpwHost HOST = {PPW_API_MAGIC, PPW_API_VERSION, ioStep, paceOnceFn, localPadFn, hostUpdate, hookAtFn,
-                      replaceFuncFn, writeCodeFn};
+                      replaceFuncFn, writeCodeFn, musicFn};
 
 void loaderNote(const char* text)
 {

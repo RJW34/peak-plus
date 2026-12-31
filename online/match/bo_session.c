@@ -1744,6 +1744,7 @@ static int countdown(BoSession *s, uint64_t now)
 		s->pace.window = s->peer_pace.window = s->pace_done = -1;
 		s->hold_frame = s->delay_frame = -1;
 		s->hold_left = s->held_us = 0;
+		s->music = 0;
 		s->short_windows = s->loose_windows = 0;
 		s->loose_need = PACE_LOOSE;
 		s->guessed = s->rollbacks = s->reruns = s->deepest = s->redo_differ = 0;
@@ -1865,7 +1866,7 @@ static int go_back(BoSession *s)
 static int may_guess(BoSession *s, int32_t frame, uint64_t now)
 {
 	BoLockstep *r = &s->run;
-	if (!r->guesses || r->local_last < frame)
+	if (!r->guesses || r->local_last < frame || s->music)
 		return 0;
 	if (frame == r->head && now < s->due + s->cfg.patience_us)
 		return 0;
@@ -2080,6 +2081,13 @@ static void match_quality(BoSession *s, int32_t frame, uint64_t now)
 #define PACE_MISSED 10          /* of both windows' 32 frames */
 #define PACE_FIRST 4            /* windows */
 #define PACE_LEAD_FRAMES 60     /* half a frame, which a lead of one more comes to, at 1 % more speed */
+
+/* Against a PC, which follows our pace, the TV refreshes this long after a frame is due. Its picture is done after
+ * 15 ms on a Wii, so it is shown at the refresh after that one even when an input made it wait for patience_us.
+ * (Where a match happened to start decided it before: 17 to 33 ms from the controller to the TV, and with the
+ * worst of it one picture in 30 lost on a bad connection.) */
+#define REFRESH_US 12500u
+#define REFRESH_NEAR_US 1500u
 
 static void hold_back(BoSession *s, uint32_t us)
 {
@@ -2309,6 +2317,10 @@ static int running(BoSession *s, uint64_t now)
 		frame = r->frame;
 		s->pass_reran = 1;
 	}
+	/* Only a sudden death's start depends on when a song is ready: while one is prepared in the middle of a match the
+	 * game goes on, without guesses until then (going back under a song that is being read would break it). */
+	s->music = s->env.music && s->env.music(s->env.ctx, s->game_set_frame >= 0 || s->sd_tie_frame >= 0 ||
+	                                        s->sd_stage != 0 || (r->guesses && r->sure < frame));
 	if (r->guesses && !s->loose && s->env.io_wait) {
 		/* What the last frame asked the disc for is there before the next one, as in the countdown; and it
 		 * is only read once every frame so far has run with the real inputs. Past the game set the peer may
@@ -2458,6 +2470,11 @@ static int running(BoSession *s, uint64_t now)
 		s->held_us += hold;
 		if (hold)
 			s->hold_frame = frame;
+		if (!s->hold_left && !s->paced && s->env.to_refresh) {
+			const uint32_t to = s->env.to_refresh(s->env.ctx, s->due);
+			if (to && (to < REFRESH_US - REFRESH_NEAR_US || to > REFRESH_US + REFRESH_NEAR_US))
+				hold_back(s, (to + FRAME_US - REFRESH_US) % FRAME_US);
+		}
 	}
 	++s->run_frames;
 	match_quality(s, frame, now);

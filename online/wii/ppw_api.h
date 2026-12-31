@@ -31,7 +31,7 @@
 // accepts a main table of its own version or newer, and the main module reads PpwHost::version before
 // using a field added after 6. A release whose main module needs a newer PPS1 says so in its manifest
 // ("pps1", PPW_PPS1_NEEDED below): an older PPS1 does not load it, and the Wii asks for a manual install.
-#define PPW_API_VERSION 7u
+#define PPW_API_VERSION 8u
 // The oldest main module table PPS1 runs (6: no new entry points were added since).
 #define PPW_MAIN_MIN 6u
 // PpwHost::hookAt's limit: hooks the main module may have at once.
@@ -87,6 +87,9 @@ struct PpwHost {
     int (*replaceFunc)(unsigned addr, void* fn, void** orig);
     // writeCode: the instruction word at `addr`, with the caches made to see it. 1: written.
     int (*writeCode)(unsigned addr, unsigned word);
+    // (version 8) Whether the game is preparing a song (a music stream) now. wait: ioStep waits for songs too, as
+    // it does from each match's start on.
+    int (*music)(int wait);
 };
 
 // The main module's entry points. Every function is called on the game's main thread.

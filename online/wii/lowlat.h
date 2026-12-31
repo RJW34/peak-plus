@@ -20,6 +20,7 @@ void llPadPass();                       // right before the session takes our co
 void llWaitTick();                      // in the session's waits, each time (A keeps the pad thread going, and
                                         // a paced match's picture goes to the buffer that got free)
 void llNoteWait();                      // the session waited for the peer in this pass (not our own lateness)
+unsigned llSinceRefresh();              // us since the TV's last refresh; 0: only known in a paced match
 unsigned llMode();                      // the bits in use now
 void llPaced(bool on);                  // before llLoopTop: this match rolls back
 // Whether the pass that starts now draws its frame; without, it only runs the frame's logic. Until the next

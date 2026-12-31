@@ -129,6 +129,8 @@ u32 syncSends, received;
 u32 longHolds;  // the running match's waits of two frames or more (logged up to 40 a match)
 u64 padFor;     // rollback: the frame (when it is due) our controller was read for
 u32 loadWaits;  // retraces spent waiting for loads
+u32 loadKinds[4];   // ... for files, sound effects, songs; and the loop tops with a song being prepared, waited for or not
+int loadFrames[2];  // ... in the running match: the first and the last frame with any of it
 int guessFrom;  // tests in Dolphin: no guesses before this frame
 u32 undrawn;    // ... new frames that ran without a picture, because they would have ended too late
 u64 drawnFrom;  // ... when the drawn pass that runs now went on after our loop top (0: it draws nothing)
@@ -399,6 +401,16 @@ void discDone()
     snapAnew();
 }
 
+void noteLoad(int kind)
+{
+    if (S->phase != BO_PH_RUNNING)
+        return;
+    if (!(loadKinds[0] | loadKinds[1] | loadKinds[2] | loadKinds[3]))
+        loadFrames[0] = S->run.head;
+    loadFrames[1] = S->run.head;
+    ++loadKinds[kind];
+}
+
 int ioWaitFn(void*)
 {
     static bool busy;
@@ -409,9 +421,29 @@ int ioWaitFn(void*)
     discReads = discReads || loadingFn(0);
     busy = host->ioStep() != 0;
     loadWaits += busy;
+    if (busy)
+        noteLoad(loadingFn(0) ? 0 : S->music ? 2 : 1);
     if (!busy)
         discDone();
     return busy;
+}
+
+int musicFn(void*, int wait)
+{
+    const int song = host && host->version >= 8 ? host->music(wait) : 0;
+    if (song)
+        noteLoad(3);
+    return song;
+}
+
+uint32_t toRefreshFn(void*, uint64_t at)
+{
+#ifdef PPS3_TESTLINK
+    if (conf->testNoAlignGames >> (S->match_index & 31) & 1)
+        return 0;
+#endif
+    const u32 since = llSinceRefresh();
+    return since ? 16683 - (since + 60 * 16683 + (u32)(at - nowUs())) % 16683 : 0;
 }
 
 void logFn(void*, const char* line) { logLine(line); }
@@ -641,7 +673,13 @@ void rollbackEnd()
                   "not noted %u",
             sndCounts.starts, sndCounts.kept, sndCounts.ended, sndCounts.faded, sndCounts.stopsLeft, sndCounts.lost);
     crumb(line);
-    undrawn = loadWaits = 0;
+    if (loadKinds[0] | loadKinds[1] | loadKinds[2] | loadKinds[3]) {
+        sprintf(line, "rollback: loads in the match, frames %d to %d: waited %u retraces for files, %u for sounds, %u for songs; "
+                      "a song was being prepared at %u loop tops",
+                loadFrames[0], loadFrames[1], loadKinds[0], loadKinds[1], loadKinds[2], loadKinds[3]);
+        crumb(line);
+    }
+    undrawn = loadWaits = loadKinds[0] = loadKinds[1] = loadKinds[2] = loadKinds[3] = 0;
 }
 
 // A rumble that only a wrong guess started goes on: the frames that ran again never knew of it. Once they
@@ -964,6 +1002,8 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     env.load = loadFn;
     env.arm = armFn;
     env.loading = loadingFn;
+    env.music = musicFn;
+    env.to_refresh = toRefreshFn;
     if (bo_session_init(S, &cfg, &env, nowUs()) != 0) {
         sprintf(why, "bo_session_init refused the config");
         S = 0;
@@ -1004,6 +1044,20 @@ void sessionLoopTop()
         lobbyStep();
     localInputNow();
     const int r = bo_session_loop_top(S, now);
+#ifdef PPS3_TESTLINK
+    static int seenFrame;
+    if (rolls() && S->run.head != seenFrame) {
+        seenFrame = S->run.head;
+        if (seenFrame == 120)
+            S->due += conf->testShiftMs * 1000u;
+        if (llSinceRefresh() && (seenFrame == 60 || seenFrame == 119 || seenFrame == 121 || seenFrame % 600 == 180)) {
+            char line[120];
+            sprintf(line, "low latency: the TV refreshes %u us after frame %d is due",
+                    16683 - (llSinceRefresh() + 60 * 16683 + (u32)(S->due - nowUs())) % 16683, seenFrame);
+            crumb(line);
+        }
+    }
+#endif
     flushJournal("loop top");
     noteState();
     if (r == BO_WAIT)
@@ -1186,6 +1240,10 @@ int sessionVsSetup(int stageKind)
     u8* st = lobbyStageSel();
     if (!bo_valid_stage_kind((u32)stageKind) && st)
         stageKind = *(u16*)(st + 0x22);
+#ifdef PPS3_TESTLINK
+    if (conf->testStage)
+        stageKind = conf->testStage;
+#endif
     if (!lb.setup) {
         const bool picks = picksStage(lb);
         const bool valid = bo_valid_stage_kind((u32)stageKind) != 0;
