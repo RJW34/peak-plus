@@ -112,13 +112,18 @@ class Wii:
         return a and a.split()[1]
 
     def get(self, path):
-        a = self.ask('GET ' + path, may_fail=True)
-        if a is None:
-            return None
-        data = self.f.read(int(a))
-        if len(data) != int(a):
-            raise IOError(f'{path}: cut short')
-        return data
+        """The file, compared with the Wii's own hash: now and then a word arrives as 00000000 instead of FFFFFFFF
+        (seen with the USB LAN adapter), which TCP's checksum cannot see."""
+        for _ in range(5):
+            a = self.ask('GET ' + path, may_fail=True)
+            if a is None:
+                return None
+            data = self.f.read(int(a))
+            if len(data) != int(a):
+                raise IOError(f'{path}: cut short')
+            if hashlib.sha256(data).hexdigest() == self.hash(path):
+                return data
+        raise IOError(f'{path}: arrives different every time')
 
     def list(self, folder):
         """[(name, size)], size None for a folder."""

@@ -13,6 +13,8 @@
 // "press SCENE AT LENGTH BUTTONS X Y": SCENE 0 the main menu, 1 the character select before the first game, 2 the same
 // after a game, 3 the stage select; AT and LENGTH in frames since the scene began, BUTTONS in hex (PAD_BUTTON_*), X
 // and Y the stick; "every SCENE N": the scene's presses again every N frames.
+// "tell HEX": the PC's address, which then hears of this Wii every 2 s (port 4297), and where every thread is once the
+// game stands still; "crash N": game N crashes on purpose, to try that.
 
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -31,6 +33,7 @@ void* FAFopen(const char* path, const char* mode);
 int FAFread(void* buf, u32 size, u32 count, void* handle);
 int FAFclose(void* handle);
 int IOS_Open(const char* path, u32 mode);
+int IOS_Ioctl(int fd, u32 cmd, void* in, u32 inLen, void* out, u32 outLen);
 int IOS_Ioctlv(int fd, u32 cmd, u32 in, u32 out, void* vec);
 int IOS_Close(int fd);
 extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
@@ -54,7 +57,12 @@ const CreateThreadFn CREATE_THREAD = (CreateThreadFn)0x801E0CFC;      // OSCreat
 const ResumeThreadFn RESUME_THREAD = (ResumeThreadFn)0x801E1364;      // OSResumeThread
 const SleepFn SLEEP = (SleepFn)0x801E1A80;                            // OSSleepTicks
 const IoctlvRebootFn IOCTLV_REBOOT = (IoctlvRebootFn)0x8021316C;      // IOS_IoctlvReboot
+typedef void (*CrashFn)(u16 type, u32* context, u32 dsisr, u32 dar);
+typedef void* (*SetErrorHandlerFn)(u16 type, CrashFn fn);
+const SetErrorHandlerFn SET_ERROR_HANDLER = (SetErrorHandlerFn)0x801D87BC;  // OSSetErrorHandler
 const int HEAP_THREAD = 0x3A;                                         // MEM1
+typedef u32 (*MaxFreeFn)(int heap);
+const MaxFreeFn HEAP_MAX_FREE = (MaxFreeFn)0x80024A34;                // gfHeapManager::getMaxFreeSize
 const u32 TICKS_PER_S = 60750000;
 // gfPadSystem::updateSystem's end (chat_wii.cpp's second hook)
 const u32 PADS_AT = 0x8002A4D8, PADS_WORD = 0x38000000, PADS_NEXT = 0x39610020;
@@ -71,13 +79,16 @@ struct Press {
     int x, y;
 };
 Press presses[48];
-u32 count, every[SCENES], games, minutes, still = 90;
+u32 count, every[SCENES], games, minutes, still = 90, tellTo, crashGame;
 
 int scene = -1;
 bool inMatch, hooked;
 volatile bool leaving;
 u32 t, played, before, endedAt;
 volatile u32 tops;  // loop tops so far
+const int HEAPS = 0x47;
+u32 rooms[HEAPS];  // the heaps' largest free blocks, 20 s into the match
+volatile bool roomsNew;
 
 bool isPtr(u32 p) { return (p >= 0x80000000 && p < 0x81800000) || (p >= 0x90000000 && p < 0x94000000); }
 
@@ -151,6 +162,120 @@ void* watch(void*)
     }
     return 0;
 }
+
+// ---- telling the PC
+
+// The first crash. Its thread is parked where it was: the game stands still, but the others go on, so the PC hears of it
+// and the Wii still goes home.
+u32 crash[7], crashes;  // type, at, lr, dsisr, dar, sp, thread
+u8 parkStack[0x400] __attribute__((aligned(32)));
+void park()
+{
+    for (;;)
+        SLEEP(TICKS_PER_S);
+}
+
+void onCrash(u16 type, u32* c, u32 dsisr, u32 dar)
+{
+    if (!crashes++) {
+        const u32 what[7] = {type, c[0x198 / 4], c[0x84 / 4], dsisr, dar, c[1], *(volatile u32*)0x800000E4};
+        for (u32 i = 0; i < 7; ++i)
+            crash[i] = what[i];
+    }
+    c[1] = (u32)parkStack + sizeof(parkStack) - 16;
+    c[0x198 / 4] = (u32)park;
+    c[0x19C / 4] |= 0x8002;  // interrupts on
+}
+
+char text[1400] __attribute__((aligned(32)));
+u32 textLen, to[16] __attribute__((aligned(32)));
+Vec toVec[4] __attribute__((aligned(32)));
+int top = -1, sock = -1;
+
+void send()
+{
+    memset(to, 0, sizeof(to));
+    to[0] = sock;
+    to[2] = 1;
+    to[3] = 0x08020000 | 4297;  // {length, AF_INET, port}
+    to[4] = tellTo;
+    toVec[0].p = text;
+    toVec[0].len = textLen;
+    toVec[1].p = to;
+    toVec[1].len = 40;
+    DCFlushRange(text, sizeof(text));
+    DCFlushRange(to, sizeof(to));
+    if (textLen)
+        IOS_Ioctlv(top, 0x0D, 2, 0, toVec);  // SENDTO
+    textLen = 0;
+}
+
+void callers(u32 sp)
+{
+    for (u32 i = 0; i < 9 && isPtr(sp) && !(sp & 3); ++i) {
+        sp = *(volatile u32*)sp;
+        if (isPtr(sp) && !(sp & 3))
+            textLen += sprintf(text + textLen, " %08x", *(volatile u32*)(sp + 4));
+    }
+}
+
+void* tell(void*)
+{
+    static const char ip[32] __attribute__((aligned(32))) = "/dev/net/ip/top";
+    for (u32 seen = 0, same = 0;;) {
+        SLEEP(2ll * TICKS_PER_S);
+        same = tops == seen ? same + 2 : 0;
+        seen = tops;
+        if (sock < 0) {  // (in a match: the main module has the network up)
+            if (!inMatch)
+                continue;
+            if (top < 0)
+                top = IOS_Open(ip, 0);
+            to[0] = 2;  // AF_INET, SOCK_DGRAM
+            to[1] = 2;
+            to[2] = 0;
+            DCFlushRange(to, sizeof(to));
+            sock = top < 0 ? -1 : IOS_Ioctl(top, 0x0F, to, 12, 0, 0);  // SOCKET
+            if (sock < 0)
+                continue;
+        }
+        textLen = sprintf(text, "tops %u, game %u%s, still for %u s, crashes %u", seen, played + 1, inMatch ? "" : " (menus)",
+                          same, crashes);
+        if (crashes) {
+            textLen += sprintf(text + textLen, ": type %u at %08x lr %08x dsisr %08x dar %08x sp %08x thread %08x", crash[0],
+                               crash[1], crash[2], crash[3], crash[4], crash[5], crash[6]);
+            callers(crash[5]);
+        }
+        send();
+        if (roomsNew) {
+            roomsNew = false;
+            textLen = sprintf(text, "heaps (number:KB:largest free KB)");
+            for (int i = 1; i < HEAPS; ++i)
+                if (const u32 size = *(volatile u32*)(0x80494958 + 16 * i + 8))  // g_HeapInfos
+                    textLen += sprintf(text + textLen, " %d:%u:%u", i, size >> 10, rooms[i] >> 10);
+            send();
+        }
+        if (same < 4 || same > 12)
+            continue;
+        for (u32 m = *(volatile u32*)0x800030C8; isPtr(m) && textLen < 1300; m = *(volatile u32*)(m + 4))  // modules
+            textLen += sprintf(text + textLen, "%u:%08x ", *(volatile u32*)m, m);
+        send();
+        u32 k = 0;
+        for (u32 th = *(volatile u32*)0x800000DC; isPtr(th) && k < 40; th = *(volatile u32*)(th + 0x2FC), ++k) {
+            const volatile u32* c = (const volatile u32*)th;
+            textLen += sprintf(text + textLen, "thread %08x state %u suspended %d priority %d at %08x lr %08x:", th,
+                               *(const volatile u16*)(th + 0x2C8), c[0x2CC / 4], c[0x2D0 / 4], c[0x198 / 4], c[0x84 / 4]);
+            callers(c[1]);
+            textLen += sprintf(text + textLen, "\n");
+            if (textLen > 1150)
+                send();
+        }
+        send();
+    }
+    return 0;
+}
+
+u8 tellThread[0x320] __attribute__((aligned(32))), tellStack[0x1000] __attribute__((aligned(32)));
 
 // ---- the presses
 
@@ -231,20 +356,24 @@ bool word(const char*& s, const char* w)
 
 int init(const char*, uint32_t, const char*, const void*, uint32_t)
 {
-    static char text[2048];
+    static char file[2048];
     char path[64], line[160];
     sprintf(path, "%sselfplay.txt", MOD_PATCH_DIR);
     void* f = FAFopen(path, "r");
-    const int len = f ? FAFread(text, 1, sizeof(text) - 1, f) : -1;
+    const int len = f ? FAFread(file, 1, sizeof(file) - 1, f) : -1;
     if (f)
         FAFclose(f);
-    for (const char* s = text; len > 0 && *s;) {
+    for (const char* s = file; len > 0 && *s;) {
         if (word(s, "games"))
             games = number(s, 10);
         else if (word(s, "minutes"))
             minutes = number(s, 10);
         else if (word(s, "still"))
             still = number(s, 10);
+        else if (word(s, "tell"))
+            tellTo = number(s, 16);
+        else if (word(s, "crash"))
+            crashGame = number(s, 10);
         else if (word(s, "every")) {
             const u32 c = number(s, 10);
             if (c < SCENES)
@@ -293,6 +422,13 @@ void frame(int, int in_match, int)
         installHook("pad", PADS_AT, PADS_WORD, PADS_NEXT, ppwplay_pads);
         CREATE_THREAD(thread, watch, 0, stack + sizeof(stack), sizeof(stack), 4, 1);
         RESUME_THREAD(thread);
+        static const u8 types[] = {2, 3, 5, 6, 15};  // DSI, ISI, alignment, program, protection
+        for (u32 i = 0; tellTo && i < sizeof(types); ++i)
+            SET_ERROR_HANDLER(types[i], onCrash);
+        if (tellTo) {
+            CREATE_THREAD(tellThread, tell, 0, tellStack + sizeof(tellStack), sizeof(tellStack), 5, 1);
+            RESUME_THREAD(tellThread);
+        }
     }
     if (inMatch && !in_match) {
         ++played;
@@ -301,6 +437,15 @@ void frame(int, int in_match, int)
         say(line);
     }
     inMatch = in_match != 0;
+    static u32 matchTops;
+    matchTops = inMatch ? matchTops + 1 : 0;
+    if (crashGame == played + 1 && matchTops == 900)
+        *(volatile u32*)0x00000010 = 1;
+    if (matchTops == 1200 && tellTo) {
+        for (int i = 1; i < HEAPS; ++i)
+            rooms[i] = *(volatile u32*)(0x80494958 + 16 * i + 4) ? HEAP_MAX_FREE(i) : 0;
+        roomsNew = true;
+    }
     if (leaving || inMatch)
         return;
     const bool all = games && played >= games && seconds - endedAt >= 12;  // (the main module writes its results first)
