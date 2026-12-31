@@ -30,7 +30,7 @@ INCLUDES	:=
 #---------------------------------------------------------------------------------
 # options for code generation
 #---------------------------------------------------------------------------------
-CFLAGS	=-g -O3 -mrvl -Wall $(MACHDEP) $(INCLUDE) -fpermissive -DWOLFSSL_USER_SETTINGS -DPEAKPLUS_VERSION=\"$(VERSION)\" $(if $(TESTSCRIPT),-DPEAK_TESTSCRIPT)
+CFLAGS	=-g -O3 -mrvl -Wall $(MACHDEP) $(INCLUDE) -fpermissive -DWOLFSSL_USER_SETTINGS -DPEAKPLUS_VERSION=\"$(VERSION)\" $(if $(TESTSCRIPT),-DPEAK_TESTSCRIPT) $(if $(LAB),-DPEAK_LAB)
 CXXFLAGS	=	$(CFLAGS) -std=gnu++0x -w
 
 LDFLAGS	= -g	$(MACHDEP) -mrvl -Wl,-Map,$(notdir $@).map,-s,--section-start,.init=0x80A00000

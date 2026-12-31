@@ -152,6 +152,18 @@ gc_discard PPWCHAT $COBJS
 [ ! -f "$OUT/PPWCHAT.elf.rel" ] || mv "$OUT/PPWCHAT.elf.rel" "$OUT/PPWCHAT.rel"
 "$PY" -I "$UP/tools/gamecode/reltool.py" check "$OUT/PPWCHAT.rel" --elf "$OUT/PPWCHAT.elf"
 
+# PPS3_SELFPLAY=1: PPWPLAY.rel, the module of a Wii that plays by itself (selfplay_wii.cpp; tests only), with
+# the chat module's id, whose place it takes.
+if [ "${PPS3_SELFPLAY:-0}" = 1 ]; then
+  "$LLVM/clang" $CXX $MAIN $FLAGS -DPPW_UPD selfplay_wii.cpp -o "$OUT/selfplay_wii.o"
+  POBJS="$OUT/selfplay_wii.o $OUT/chat_libc.o"
+  "$LLVM/ld.lld" $POBJS -T "$GC/test.ld" --unresolved-symbols=ignore-all -e _prolog -r -Map "$OUT/PPWPLAY.map" \
+    -o "$OUT/PPWPLAY.elf"
+  "$E2R" "$OUT/PPWPLAY.elf" -s "$LST" --rel-id 21302
+  [ ! -f "$OUT/PPWPLAY.elf.rel" ] || mv "$OUT/PPWPLAY.elf.rel" "$OUT/PPWPLAY.rel"
+  "$PY" -I "$UP/tools/gamecode/reltool.py" check "$OUT/PPWPLAY.rel" --elf "$OUT/PPWPLAY.elf"
+fi
+
 # No relative branch may leave any module (both run from MEM2): reltool's far_branches.
 "$PY" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import reltool as t
 bad = 0

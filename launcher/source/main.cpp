@@ -44,6 +44,9 @@
 #include "fatmounter.h"
 //#include "dolloader.h"  // Dead code moved to unused/ folder
 #include "app_booter_bin.h"
+#ifdef PEAK_LAB
+#include "PeakPlus/lab.h"
+#endif
 #include <limits.h>
 #ifdef PEAK_TESTSCRIPT
 static u32 peakTestKeys();
@@ -754,6 +757,17 @@ int main(int argc, char **argv)
     loadConfigFile();
     loadInfoFile();
     loadConfig();
+
+#ifdef PEAK_LAB
+    {
+        const char *pc = NULL;
+        for (int i = 1; i < argc; i++)
+            if (strncmp(argv[i], "lab=", 4) == 0) pc = argv[i] + 4;
+        const int lab = lab_run(pc);
+        if (lab == 0) BackToLoader();
+        if (lab == 1) autoBoot = true;
+    }
+#endif
 
     WPAD_Init();
     WPAD_SetDataFormat(WPAD_CHAN_ALL, WPAD_FMT_BTNS_ACC_IR);
