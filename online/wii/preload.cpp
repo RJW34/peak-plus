@@ -17,6 +17,8 @@
 
 extern "C" int sprintf(char* out, const char* fmt, ...);
 void snapOpen();  // snapshot.h
+bool snapCopy(void* dst, const void* src, unsigned len);
+bool nothingGuessed();  // session.cpp
 
 namespace {
 typedef unsigned int u32;
@@ -42,6 +44,7 @@ const CacheFn IC_INVALIDATE = (CacheFn)0x801D77CC;  // ICInvalidateRange
 const CreateThreadFn CREATE_THREAD = (CreateThreadFn)0x801E0CFC;
 const ThreadFn RESUME_THREAD = (ThreadFn)0x801E1364, SUSPEND_THREAD = (ThreadFn)0x801E15FC;
 const JoinFn JOIN_THREAD = (JoinFn)0x801E1224;
+int (*const ATOI)(const char*) = (int (*)(const char*))0x803FC704;
 void (*const SLEEP_TICKS)(long long) = (void (*)(long long))0x801E1A80;  // OSSleepTicks
 
 const u32 PIECE = 0x10000, THREAD = 0x320, STACK = 0x2000, FILES = 3;
@@ -58,16 +61,16 @@ u8 *mem, *thread;
 int next;          // the one to have ready: 0 Zelda, 1 Sheik
 char tail[16];     // its costume, "00.pac"
 char face[2][24];  // their portraits
-volatile bool planned, quit, busy;
-volatile u32 held;  // our files the game has open: it stays in our functions until it has closed them
-bool on, changed;  // changed: the next portrait the game asks for is the new form's
-u32 calm;       // loop tops since a change
+volatile bool on, planned, quit, busy;
+volatile u32 held;  // our open files and in-progress copies from `mem`
+bool changed;  // changed: the next portrait the game asks for is the new form's
+volatile u32 calm;  // loop tops since a change
 void* card;     // the file the game has open on the card, if it is one of theirs
 char asked[24];  // its name
 
 struct Note {
     char name[24];
-    u32 size, kept, us;
+    u32 size, kept, us, wrong;
 } notes[4];
 volatile u32 noted, told;
 
@@ -92,20 +95,32 @@ const u8* record(u32 p)
 }
 int form(const u8* r) { return r && r[0] == ZELDA ? 0 : r && r[0] == SHEIK ? 1 : -1; }
 
+inline u32 irqOff()
+{
+    u32 msr;
+    asm volatile("mfmsr %0" : "=r"(msr));
+    asm volatile("mtmsr %0" ::"r"(msr & ~0x8000u) : "memory");
+    return msr;
+}
+inline void irqRestore(u32 msr) { asm volatile("mtmsr %0" ::"r"(msr) : "memory"); }
+
+// Is there something to read, and nobody reading what we have? (After a change the match first reads a portrait.)
+bool work() { return !held && (planned ? busy : calm > 10); }
+
 void* readAhead(void*)
 {
     void* f = 0;
     char path[80];
     u32 i = FILES;
     for (;;) {
-        u32 msr;  // no interrupt between the look at `quit` and the sleep: preStop wakes us only once
-        asm volatile("mfmsr %0" : "=r"(msr));
-        asm volatile("mtmsr %0" ::"r"(msr & ~0x8000u) : "memory");
-        if (!quit)
+        const u32 msr = irqOff();  // no interrupt between the look at `quit` and the sleep: preStop wakes us only once
+        if (!quit && !work())
             SUSPEND_THREAD(thread);
-        asm volatile("mtmsr %0" ::"r"(msr) : "memory");
+        irqRestore(msr);
         if (quit)
             break;
+        if (!work())
+            continue;
         if (!planned) {
             planned = busy = true;
             if (f)
@@ -117,8 +132,6 @@ void* readAhead(void*)
                 files[k].whole = false;
             }
         }
-        if (i == FILES)
-            continue;
         File& o = files[i];
         if (!f) {
             o.have = 0;
@@ -170,12 +183,22 @@ void* preOpen(const char* path, const char* mode)
     const char* name = nameOf(path);
     const bool portrait = memcmp(name, "InfFace", 7) == 0, theirs = portrait && changed;
     changed = changed && !portrait;
-    if (File* o = wholeOne(path)) {
+    const u32 msr = irqOff();
+    File* o = on ? wholeOne(path) : 0;
+    if (o)
         ++held;
-        return o;
+    // Both players may be one of the two: then the game has the form's files already and only asks for its portrait
+    // (50 numbers from 651 for Zelda, from 701 for Sheik).
+    const int number = portrait ? ATOI(name + 7) : 0, who = number > 650 && number <= 750 ? number > 700 : -1;
+    if (on && who == next) {
+        next = !who;
+        planned = false;
     }
+    irqRestore(msr);
+    if (o)
+        return o;
     void* f = FAF_OPEN(path, mode);
-    if (f && (portrait || memcmp(name, NAMES[0], 8) == 0 || memcmp(name, NAMES[1], 8) == 0)) {
+    if (on && f && (portrait || memcmp(name, NAMES[0], 8) == 0 || memcmp(name, NAMES[1], 8) == 0)) {
         card = f;
         strncpy(asked, name, sizeof(asked) - 1);
         if (theirs)  // (their costume came before: the other one is next by now)
@@ -204,6 +227,18 @@ int preClose(void* f)
     return FAF_CLOSE(f) ? -1 : 0;
 }
 
+// The costume comes last: from here on the other one is next.
+void came(const char* name)
+{
+    for (int k = 0; k < 2; ++k)
+        if (memcmp(name, NAMES[k], 8) == 0 && ((name[8] >= '0' && name[8] <= '9') || name[8] == 'A')) {  // (P+'s AltR and AltZ)
+            next = !k;
+            strncpy(tail, name + 8, sizeof(tail) - 1);
+            planned = false;
+            changed = true;
+        }
+}
+
 // A piece counts once it is read whole.
 u32 preRead(u8* dst, u32 one, u32 count, void* f)
 {
@@ -212,22 +247,41 @@ u32 preRead(u8* dst, u32 one, u32 count, void* f)
         return FAF_READ(dst, one, count, f);
     const u32 t = tick(), size = one * count;
     const char* name = ours ? ((File*)f)->name : asked;
-    u32 kept = 0;
-    snapOpen();
-    for (u32 k = 0; k < FILES; ++k) {
-        const File& o = files[k];
-        if (strcmp(o.name, name) != 0 || o.have > size)
-            continue;
-        kept = ours ? o.have : o.have & ~31u;
-        for (u32 a = 0; a < kept; a += 32) {
-            const u32 *from = (const u32*)(o.at + a);
-            u32* to = (u32*)(dst + a);
-            asm volatile("dcbt 0,%0; dcbz 0,%1" ::"r"(from + 16), "r"(to) : "memory");
-            for (u32 w = 0; w < 8; ++w)
-                to[w] = from[w];
-            asm volatile("dcbf 0,%0" ::"r"(to) : "memory");
+    u32 kept = 0, wrong = 0;
+    const u32 msr = irqOff();
+    const bool useMem = ours || on;
+    if (useMem)
+        ++held;
+    irqRestore(msr);
+    if (useMem) {
+        snapOpen();
+        for (u32 k = 0; k < FILES; ++k) {
+            const File& o = files[k];
+            if (strcmp(o.name, name) != 0 || o.have > size)
+                continue;
+            kept = ours ? o.have : o.have & ~31u;
+            // 4 KB at a time, fetched 256 bytes ahead; its lines go out together, and what was read leaves the cache
+            const u32 lines = kept & ~31u;
+            for (u32 at = snapCopy(dst, o.at, lines) ? lines : 0; at < lines; at += 0x1000) {
+                const u32 end = lines - at < 0x1000 ? lines : at + 0x1000;
+                for (u32 a = at; a < end; a += 32) {
+                    const u32* from = (const u32*)(o.at + a);
+                    u32* to = (u32*)(dst + a);
+                    asm volatile("dcbt 0,%0; dcbz 0,%1" ::"r"(from + 64), "r"(to) : "memory");
+                    for (u32 w = 0; w < 8; ++w)
+                        to[w] = from[w];
+                }
+                for (u32 a = at; a < end; a += 32)
+                    asm volatile("dcbf 0,%0; dcbf 0,%1" ::"r"(dst + a), "r"(o.at + a) : "memory");
+            }
+            asm volatile("sync" ::: "memory");
+            memcpy(dst + lines, o.at + lines, kept - lines);
+#ifdef PPS3_TESTLINK
+            for (u32 a = 0; a < lines; a += 516)  // (all of them would take as long as the copy did before)
+                wrong += *(u32*)(dst + a) != *(const u32*)(o.at + a);
+#endif
         }
-        asm volatile("sync" ::: "memory");
+        --held;
     }
     u32 n = kept;
     if (!ours && kept < size && (!kept || FAF_SEEK(f, kept, 0) == 0))
@@ -236,17 +290,38 @@ u32 preRead(u8* dst, u32 one, u32 count, void* f)
     strncpy(o.name, name, sizeof(o.name) - 1);
     o.size = size;
     o.kept = kept;
+    o.wrong = wrong;
     o.us = (tick() - t) / 243 * 4;
     ++noted;
-    // the costume comes last: from here on the other one is next
-    for (int k = 0; k < 2; ++k)
-        if (memcmp(name, NAMES[k], 8) == 0 && ((name[8] >= '0' && name[8] <= '9') || name[8] == 'A')) {  // (P+'s AltR and AltZ)
-            next = !k;
-            strncpy(tail, name + 8, sizeof(tail) - 1);
-            planned = false;
-            changed = true;
-        }
+    came(name);
     return n;
+}
+
+// gfArchive::update's copy of a file the other player's fighter has in memory already (its name is 0x28 into the
+// archive). Written for the first time page by page it takes 100 ms.
+const u32 CLONE_AT = 0x80015944, CLONE_WAS = 0x4BFEE9F5;  // bl memcpy
+void preClone(u8* dst, const u8* src, u32 size, const char* archive)
+{
+#ifdef PPS3_TESTLINK
+    const u32 t = tick();
+#endif
+    u32 fast = 0;
+    if (size >= 0x10000 && nothingGuessed()) {
+        snapOpen();
+        fast = snapCopy(dst, src, size) ? size & ~31u : 0;
+    }
+    memcpy(dst + fast, src + fast, size - fast);
+    const char* name = nameOf(archive + 0x28);
+#ifdef PPS3_TESTLINK
+    Note& o = notes[noted % 4];
+    strncpy(o.name, name, sizeof(o.name) - 1);
+    o.size = size;
+    o.kept = fast;
+    o.wrong = memcmp(dst, src, size) != 0;
+    o.us = (tick() - t) / 243 * 4;
+    ++noted;
+#endif
+    came(name);
 }
 
 const struct {
@@ -267,6 +342,8 @@ void preStart(unsigned stubs, void* room)
     for (u32 k = 0; k < 4; ++k)
         if (*(volatile u32*)HOOKS[k].at != HOOKS[k].was)
             return;
+    if (*(volatile u32*)CLONE_AT != CLONE_WAS)
+        return;
     const u8* r = record(form(record(0)) >= 0 ? 0 : 1);
     if (form(r) < 0)
         return;
@@ -283,6 +360,9 @@ void preStart(unsigned stubs, void* room)
     card = 0;
     calm = 60;
     noted = told = 0;
+    if (!CREATE_THREAD(thread, readAhead, 0, mem + PRE_ROOM, STACK, 24, 0))
+        return;
+    on = true;
     for (u32 k = 0; k < 4; ++k) {
         const u32 stub = stubs + 16 * k, to = (u32)HOOKS[k].to;
         put(stub, 0x3D800000 | to >> 16);           // lis r12
@@ -291,30 +371,40 @@ void preStart(unsigned stubs, void* room)
         put(stub + 12, 0x4E800420);                 // bctr
         put(HOOKS[k].at, 0x48000000 | ((stub - HOOKS[k].at) & 0x03FFFFFC));
     }
-    CREATE_THREAD(thread, readAhead, 0, mem + PRE_ROOM, STACK, 24, 0);
+    const u32 stub = stubs + 64;
+    put(stub, 0x3D800000 | (u32)preClone >> 16);
+    put(stub + 4, 0x618C0000 | ((u32)preClone & 0xFFFF));
+    put(stub + 8, 0x7D8903A6);
+    put(stub + 12, 0x7F26CB78);  // mr r6, r25: the archive
+    put(stub + 16, 0x4E800420);
+    put(CLONE_AT, 0x48000001 | ((stub - CLONE_AT) & 0x03FFFFFC));
     RESUME_THREAD(thread);
-    on = true;
 }
 
 void preStep()
 {
     calm = planned ? 0 : calm + 1;
-    if (on && !held && (planned || calm > 10))  // (after a change the match reads a portrait first)
+    if (on && work())
         RESUME_THREAD(thread);
 }
 
-bool preBusy() { return on && busy; }
+bool preBusy() { return on && work(); }
 
 void preStop()
 {
     if (!on)
         return;
+    const u32 msr = irqOff();
     on = false;
+    for (u32 k = 0; k < FILES; ++k)
+        files[k].whole = false;
+    irqRestore(msr);
     for (u32 k = 0; k < 4; ++k) {
-        for (u32 ms = 0; k == 2 && held && ms < 1000; ++ms)  // (no file of ours is opened any more: one still open is read and closed first)
+        for (u32 ms = 0; k == 2 && held && ms < 1000; ++ms)  // (no file of ours is opened any more: one still open or copying finishes first)
             SLEEP_TICKS(60750);
         put(HOOKS[k].at, HOOKS[k].was);
     }
+    put(CLONE_AT, CLONE_WAS);
     quit = true;
     RESUME_THREAD(thread);
     JOIN_THREAD(thread, 0);
@@ -325,6 +415,6 @@ void preNote(char* text, unsigned cap)
     text[0] = 0;
     for (; told != noted; ++told)
         if (noted - told <= 4 && strlen(text) + 80 < cap)
-            sprintf(text + strlen(text), " %s %u bytes (%u ready) %u us;", notes[told % 4].name, notes[told % 4].size,
-                    notes[told % 4].kept, notes[told % 4].us);
+            sprintf(text + strlen(text), " %s %u bytes (%u ready, %u wrong) %u us;", notes[told % 4].name, notes[told % 4].size,
+                    notes[told % 4].kept, notes[told % 4].wrong, notes[told % 4].us);
 }

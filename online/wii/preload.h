@@ -5,7 +5,7 @@
 #ifndef PPW_PRELOAD_H
 #define PPW_PRELOAD_H
 
-const unsigned PRE_STUBS = 64;        // bytes
+const unsigned PRE_STUBS = 96;        // bytes
 const unsigned PRE_ROOM = 0x4B0000;   // bytes, 32-byte aligned: Zelda's motion file, a costume and the thread
 // Is one of the two in this match (its records are set up)?
 bool preWanted();
@@ -13,7 +13,7 @@ bool preWanted();
 // `room`. The memory is ours until preStop has returned.
 void preStart(unsigned stubs, void* room);
 void preStop();
-// Every loop top at which the game reads nothing itself: the next piece.
+// Every loop top at which the game reads nothing itself: the thread goes on, if there is more to read.
 void preStep();
 // Is there more to read? (Then our thread sleeps where it would only wait.)
 bool preBusy();

@@ -1225,6 +1225,9 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     return true;
 }
 
+// Has no frame run so far been a guess (preload.cpp)?
+bool nothingGuessed() { return S && S->run.sure >= S->run.frame; }
+
 void sessionLoopTop()
 {
     if (!S)

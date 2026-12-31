@@ -779,7 +779,7 @@ bool snapStart(char* why, u32 spare)
     e.raw = (Run*)take(MAXRAW * sizeof(Run));
     e.parts = (Part*)take(MAXPART * sizeof(Part));
     e.stub = (u32*)take(sizeof(STUB));
-    e.stubs = (u32)take(160);
+    e.stubs = (u32)take(224);
     e.pageAt = (u16*)take(MAXCOPY * 2);
     e.cflags = (u8*)take(MAXCOPY);
     e.slotAddr = (u32*)take(MAXCOPY * 4);
@@ -1280,6 +1280,45 @@ int snapRestore()
     irqRestore(msr);
     SCHED_ON();
     return (int)e.nWork;
+}
+
+bool snapCopy(void* dst, const void* src, u32 len)
+{
+    u32 d = (u32)dst, s = (u32)src;
+    len &= ~31u;
+    if (!e.on || !len || ((d | s) & 31) || !memRange(d, d + len) || !memRange(s, s + len))
+        return false;
+    for (u32 a = 0; a < len; a += 32) {
+        dcbf(s + a);
+        asm volatile("dcbi 0,%0" ::"r"(d + a) : "memory");
+    }
+    asm volatile("sync" ::: "memory");
+    u32 msr = 0;
+    for (u32 off = 0; off < len;) {
+        if ((off & 0x3FFFF) == 0) {
+            SCHED_OFF();
+            msr = irqOff();
+            lcSwap(STORE);
+        } else {
+            irqRestore(msr);
+            irqOff();
+        }
+        for (u32 b = 0; b < 4 && off < len; ++b) {
+            const u32 n = len - off < 0x1000 ? len - off : 0x1000, lc = LC + b * 0x1000;
+            dma(lc, phys(s), n >> 5, LOAD);
+            dma(lc, phys(d), n >> 5, STORE);
+            s += n;
+            d += n;
+            off += n;
+        }
+        dmaWait(e.sent - 1);
+        if ((off & 0x3FFFF) == 0 || off == len) {
+            lcSwap(LOAD);
+            irqRestore(msr);
+            SCHED_ON();
+        }
+    }
+    return true;
 }
 
 u32 snapStubs() { return e.stubs; }

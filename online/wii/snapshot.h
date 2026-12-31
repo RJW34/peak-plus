@@ -60,7 +60,7 @@ bool snapStart(char* why, u32 spare);
 void* snapSpare();
 void snapStop();
 bool snapOn();
-u32 snapStubs();  // room for a few short stubs in MEM1 while the engine is on (160 bytes, 32-byte aligned)
+u32 snapStubs();  // room for a few short stubs in MEM1 while the engine is on (224 bytes, 32-byte aligned)
 const SnapStats& snapStats();
 // Captures the state now, as `tag` (the caller's frame), in place of the last capture. false: there was no room
 // for a page's copy, and there is nothing to go back to until the next capture, which starts anew.
@@ -75,6 +75,9 @@ void snapAnew();
 // A load begins that nothing will ever go back over: until the next capture (which starts anew) what is written
 // for the first time needs no copy.
 void snapOpen();
+// Copies len & ~31 bytes by the locked cache's DMA, four times as fast as the CPU can. No: the engine is off, or one of
+// the two is not aligned to 32 bytes.
+bool snapCopy(void* dst, const void* src, u32 len);
 // Leaves out the pages only a draw has written: no logic reads what a draw writes, and the next draw
 // writes it again. The caller says when each draw starts and ends (snapDraw).
 void snapLogicOnly(bool on);
