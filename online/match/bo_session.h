@@ -167,6 +167,9 @@ typedef struct {
 			         from the round trip (bo_auto_delay) */
 	uint8_t local_pad;    /* the controller (0-3 GameCube, 4-7 Wii Remote) whose buttons are the hold */
 	uint8_t no_lead;         /* 1: the Wii waits for the Dolphin's inputs itself (the old rule, no lead) */
+#ifdef PPS3_TESTLINK
+	uint32_t no_step_games;  /* a bit for each match that leaves out the frames more at once after a stall */
+#endif
 	int8_t test_local_delay; /* tests: 1 + our own input delay at most, the rest as lead (0: off) */
 	int8_t test_lead;        /* tests: the lead with test_local_delay, frames (-128: what it saves) */
 	uint16_t test_stage;  /* tests: the host's random stage for every game when it is in the pool (0: drawn) */
@@ -272,7 +275,7 @@ typedef struct {
 	int32_t pending;
 	int32_t rtt_us;
 	/* the first BO_LINK_SAMPLES round trips the filter passed (GS:4535-4537), for Ranked's ping check */
-	int32_t first[BO_LINK_SAMPLES];
+	int32_t first[BO_LINK_SAMPLES], last[BO_LINK_SAMPLES];
 	uint32_t samples;
 } BoRtt;
 
@@ -378,6 +381,7 @@ typedef struct {
 	/* Rollback. kept: the frame whose start is saved (at or before run.sure while a guess is open); guess:
 	 * the pad the peer's port got in each guessed frame. */
 	uint8_t armed;         /* from the barrier on: this side can roll back in this match */
+	uint8_t rollback_failed; /* !go_back() ended the last game: a desync restart plays without rollback */
 	uint8_t rerun;         /* this pass runs a frame again: nothing of it is shown */
 	uint8_t loose;         /* past the game set, without the peer's input: nothing is checked any more */
 	int32_t kept, final_n; /* final_n: frames whose checksum went to GekkoNet */
@@ -387,7 +391,7 @@ typedef struct {
 	uint32_t guessed, rollbacks, reruns, deepest, redo_differ;
 	uint8_t pass_reran;    /* frames were run again in this pass */
 	uint8_t paced;         /* with another Wii that rolls back: both keep the pace (pace_act) */
-	uint8_t catch_up;      /* after a stall: the frames that may still run at once, and one */
+	uint8_t catch_up;      /* the frames that may still run at once, undrawn, to make up for lost time */
 	/* The pace of two Wiis that roll back (bo_session.c): when the next new frame is due, and how late the
 	 * peer's inputs come after the frame that needs them was due. */
 	uint64_t due;
@@ -395,11 +399,13 @@ typedef struct {
 	int32_t late_us[BO_PACE_RING];
 	BoPace pace, peer_pace;     /* the last window, ours and the peer's */
 	int32_t pace_done;          /* the last window acted on */
+	uint32_t pace_in;           /* pace packets of the peer's in this match */
 	int32_t pace_scatter;       /* how well our window's middle is known */
 	int32_t hold_frame, delay_frame; /* the last frame held back; the frame the delay last changed at */
+	int32_t stall_window, usual_us; /* against a PC: the window that tells whether it came out of our stall early (0: none); the middle lateness before */
 	uint32_t hold_left, hold_step, held_us;
 	uint8_t short_windows, loose_windows, loose_need; /* in a row, for more and for less input delay (a PC: lead) */
-	int32_t lead_least; /* the lead over a PC that the match began with */
+	int32_t wait_least; /* against a PC: the lead that the match began with, or our input delay when we roll back */
 	int32_t counter_base;  /* game frame counter - GekkoNet frame at the start (119) */
 	/* counters for the caller's log */
 	uint32_t run_frames, run_waits, wait_ms_max, wait_ms_total, frames_unchecked, counter_moved;
@@ -415,7 +421,14 @@ typedef struct {
 	 * without a wait for the peer of over 2 ms in them (upstream: late frames without a rollback
 	 * before them, this machine's own speed). A Brawl Online peer follows our speed only while we
 	 * say so (PeerBehind); a constant false told it never to. */
-	uint32_t pass_wait_us, own_late, behind_prev_late;
+	uint32_t pass_wait_us, pass_hold_us, own_late, behind_prev_late;
+#ifdef PPS3_TESTLINK
+	int32_t slow_frame, slow_here, slow_behind; /* the late spot under way: its first frame, the peer's inputs at hand, frames behind */
+	uint32_t slow_us, slow_given;
+	int32_t slow_log, slow_from; /* the window the log line of a stall ends with; its first frame */
+	int16_t slow_mid[12];
+#endif
+	uint32_t given_up;      /* frames of lost time not made up for (rollback against a PC) */
 	int32_t behind_prev_frame;
 	uint8_t behind;
 	uint32_t wait_hist[5], spare_hist[3];
@@ -480,7 +493,8 @@ int bo_rollback_delay(int32_t rtt_us);
 /* The automatic delay with a lead (the default): see bo_session.c. */
 #define BO_LEAD_MAX 6
 void bo_auto_lead(int32_t rtt_us, int *delay, int *lead);
-void bo_share_lead(int32_t rtt_us, int *delay, int *lead);
+/* ... against a Dolphin when we roll back too: no lead. */
+int bo_share_delay(int32_t rtt_us);
 
 /* SetLocalLock (GS:10283-10306): our lock-in (sent in every state message; its port values cut as
  * the peer cuts them), then the host's decision if both are locked in. `game` is the lobby's next

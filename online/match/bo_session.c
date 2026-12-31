@@ -29,6 +29,7 @@
  * 10 frames after (P+'s salty runback). GameBridge.h:58-70, ppom.h:896-902. */
 #define SESSION_QUIT_BY BO_SESSION_QUIT_BY
 #define SESSION_QUIT_RUNBACK 0x21Eu
+#define RUNBACK_LATE_FRAMES 10 /* online_match.cpp: L+R+Y up to 10 frames after the quit */
 #define MAX_ROLLBACK_FRAMES 7     /* GS: the desync's recovery list ends this far behind */
 #define QUALITY_INTERVAL 150      /* PeerData.h QUALITY_INTERVAL_FRAMES */
 #define QUALITY_FIRST_FRAME HARD_SYNC_UNTIL
@@ -132,14 +133,6 @@ static uint32_t now_ms(BoSession *s, uint64_t now)
 		s->ms_base_us = now;
 	}
 	return s->ms;
-}
-
-static int32_t clamp_rtt(const BoPeer *p)
-{
-	/* std::clamp(rtt_ms, 0.0, MAX_RTT_MS); a player that left counts 0 (GS:13053-13057, 12735-12742) */
-	if (p->left || p->rtt.rtt_us < 0)
-		return 0;
-	return p->rtt.rtt_us > MAX_RTT_US ? MAX_RTT_US : p->rtt.rtt_us;
 }
 
 /* ---- roles (GS:1939-1960): the configured host is the host; a joiner whose host left is its own */
@@ -918,26 +911,48 @@ static void on_pong(BoSession *s, const uint8_t *d, uint64_t now)
 		r->rtt_us = r->rtt_us < 0 ? out : (4 * r->rtt_us + out) / 5;
 		if (r->samples < BO_LINK_SAMPLES)
 			r->first[r->samples] = out;
+		r->last[r->samples % BO_LINK_SAMPLES] = out;
 		++r->samples;
 	}
 }
 
-int32_t bo_session_link_us(const BoSession *s, uint32_t *samples)
+/* the middle one, or the one that a quarter of them are above */
+static int32_t median(const BoRtt *r, const int32_t *of, int high)
 {
-	const BoRtt *r = &s->peer.rtt;
 	const uint32_t n = r->samples < BO_LINK_SAMPLES ? r->samples : BO_LINK_SAMPLES;
 	int32_t v[BO_LINK_SAMPLES];
 	uint32_t i, j;
-	*samples = s->peer.left ? 0 : r->samples;
-	if (!*samples)
-		return -1;
 	for (i = 0; i < n; ++i) {
-		const int32_t x = r->first[i];
+		const int32_t x = of[i];
 		for (j = i; j > 0 && v[j - 1] > x; --j)
 			v[j] = v[j - 1];
 		v[j] = x;
 	}
+	if (high)
+		return v[n * 5 / 8];
 	return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+
+int32_t bo_session_link_us(const BoSession *s, uint32_t *samples)
+{
+	*samples = s->peer.left ? 0 : s->peer.rtt.samples;
+	return *samples ? median(&s->peer.rtt, s->peer.rtt.first, 0) : -1;
+}
+
+/* The round trip that a match's input delay is for: the sixth of the last eight. (One pong that a load held up for
+ * 0.8 s put 160 ms onto the smoothed one on a LAN, and the match got two frames of delay and a lead of 6 for it.) */
+static int32_t usual_rtt(const BoPeer *p)
+{
+	/* at most MAX_RTT_MS; a player that left counts 0 (GS:13053-13057, 12735-12742) */
+	const int32_t us = p->left || !p->rtt.samples ? 0 : median(&p->rtt, p->rtt.last, 1);
+	return us > MAX_RTT_US ? MAX_RTT_US : us;
+}
+
+/* The one its start is timed with: the smoothed one, unless such a pong is in it. */
+static int32_t start_rtt(const BoPeer *p)
+{
+	const int32_t usual = usual_rtt(p);
+	return p->rtt.rtt_us < 2 * usual ? p->rtt.rtt_us : usual;
 }
 
 void bo_session_recv(BoSession *s, uint32_t ip, uint16_t port, const uint8_t *data, uint32_t len,
@@ -1149,6 +1164,9 @@ static void end_running(BoSession *s, const char *reason)
 			}
 			ls(&t, "; passes late on our own ");
 			lu(&t, s->own_late);
+			ls(&t, " (time of ");
+			lu(&t, s->given_up);
+			ls(&t, " frames given up)");
 			ls(&t, s->behind ? ", saying behind" : ", not behind");
 			emit(s, &t);
 			ls(&a, "bo_session: the peer's input when a frame ran: none spare ");
@@ -1191,7 +1209,12 @@ static void end_running(BoSession *s, const char *reason)
 				lu(&b, (uint32_t)s->run.delay);
 				ls(&b, " at the end, held back ");
 				lu(&b, s->held_us / 1000u);
-				ls(&b, s->run.guesses ? " ms" : " ms; off at the end");
+				ls(&b, " ms");
+				if (s->paced) {
+					ls(&b, ", pace packets ");
+					lu(&b, s->pace_in);
+				}
+				ls(&b, s->run.guesses ? "" : "; off at the end");
 				emit(s, &b);
 			}
 		}
@@ -1309,20 +1332,20 @@ void bo_auto_lead(int32_t rtt_us, int *delay, int *lead)
 	*delay = cover - *lead > BO_LS_MAX_DELAY ? BO_LS_MAX_DELAY : cover - *lead;
 }
 
-/* The same when we can correct ourselves too: then the PC need not carry the distance alone. Ahead of us it gets every
- * input of ours too late, even on a LAN. Measured on a Wii (corrections a game on the PC, those on the Wii):
- *   LAN: delay 0 lead 2: 33 to 328, 0; delay 0 lead 0: 5, 0; delay 0 lead -1: 0 to 5, 2 to 10; delay 1 lead 0: 0, 0
- *   about 60 ms, 2 % lost: delay 0 lead 2: 122 and 343, 8 and 4; delay 0 lead 0: 350, 8 and 13; delay 1 lead 0: 19 and 118, 8 and 6
- * So our input waits a frame, 46 ms from the controller to the TV where offline takes 59, and there is no lead. Farther
- * away than about 60 ms the lead takes what is left of the trip. The match raises it when the PC's inputs come too late
- * after all (pace_act). */
-void bo_share_lead(int32_t rtt_us, int *delay, int *lead)
+/* When we can correct ourselves too, there is no lead: ahead of us the PC gets every input of ours too late, even on a
+ * LAN. Our own input waits instead: a frame on a LAN (46 ms from the controller to the TV, offline takes 59), one more
+ * from about 15 ms each way on, and so on. Corrections of the PC in a minute, by the way from one to the other:
+ *            10 ms  15 ms  20 ms  25 ms  30 ms  40 ms  50 ms
+ *   1 frame      4     85    217    289    388    338    352
+ *   2 frames     0      0      7      5    315    305    378
+ *   3 frames     0      1      0      4     21      1    357
+ * and with a lead of 3 beside the first one 182 to 391 (test_rollback.h's PC; on a Wii 0 to 4 on a LAN with one frame,
+ * 33 to 328 with a lead of 2 and none). A Wii measures the round trip about 20 ms too long: both sides answer at their
+ * next loop top. The match adds a frame when the PC's inputs come too late after all (pace_window). */
+int bo_share_delay(int32_t rtt_us)
 {
-	int left;
-	bo_auto_lead(rtt_us, delay, lead);
-	left = *delay + *lead - 2;
-	*delay = left - BO_LEAD_MAX > 1 ? left - BO_LEAD_MAX : 1;
-	*lead = left > *delay ? left - *delay : 0;
+	const int d = rtt_us < 50000 ? 1 : 1 + (rtt_us - 10000) / 40000;
+	return d > BO_LS_MAX_DELAY ? BO_LS_MAX_DELAY : d;
 }
 
 int bo_auto_delay(int32_t rtt_us)
@@ -1548,14 +1571,22 @@ static int barrier_entry(BoSession *s, uint64_t now)
 	s->holds_valid = 0;
 	s->holds_until = 0;
 	/* a desynced game played again has started: its checksums are no longer needed (GS:12933) */
-	s->recovery_pending = 0;
-	s->peer.recovery.valid = 0;
+	{
+		const int restart = s->recovery_pending;
+		s->recovery_pending = 0;
+		s->peer.recovery.valid = 0;
+		if (!restart)
+			s->rollback_failed = 0;
+	}
 	s->at_s = 1;
 	s->applied = (uint8_t)host;
 	s->barrier_host_left = (uint8_t)host;
 	s->barrier_since = now;
 	s->phase = BO_PH_BARRIER;
-	s->armed = s->cfg.rollback && s->env.save && s->env.load && (!s->env.arm || s->env.arm(s->env.ctx));
+	s->armed = !s->rollback_failed && s->cfg.rollback && s->env.save && s->env.load &&
+		   (!s->env.arm || s->env.arm(s->env.ctx));
+	if (s->rollback_failed && s->cfg.rollback)
+		say(s, "bo_session: rollback off for the restarted game (could not go back in the last one)", 0);
 	send_state(s, now, 0);
 	ls(&l, "bo_session: at the barrier (P");
 	lu(&l, s->local_slot + 1u);
@@ -1644,7 +1675,7 @@ static int barrier(BoSession *s, uint64_t now)
 		emit(s, &l);
 		s->applied = 1;
 		send_state(s, now, 0);
-		rtt = clamp_rtt(p);
+		rtt = start_rtt(p);
 		s->countdown_at = now + (uint32_t)(rtt / 2);
 		s->has_countdown_at = 1;
 	}
@@ -1661,24 +1692,25 @@ static int barrier(BoSession *s, uint64_t now)
 			Line l = {{0}, 0};
 			/* a Peak+ Wii on the other side waits for inputs as we do: neither rolls back, so the
 			 * whole ping is input delay on both, the same on both (no lead: it could not run ahead).
-			 * Brawl Online's Dolphin always rolls back: it keeps its lead, and we guess what is late */
+			 * Brawl Online's Dolphin always rolls back: it gets a lead where we cannot */
 			const int both = s->peer.wii >= 2 && s->armed;
 			if (delay < 0 && both)
-				delay = bo_rollback_delay(clamp_rtt(p));
+				delay = bo_rollback_delay(usual_rtt(p));
 			else if (delay < 0 && (s->cfg.no_lead || s->peer.wii))
-				delay = bo_auto_delay(clamp_rtt(p));
+				delay = bo_auto_delay(usual_rtt(p));
 			else if (delay < 0 && s->armed)
-				bo_share_lead(clamp_rtt(p), &delay, &lead);
+				delay = bo_share_delay(usual_rtt(p));
 			else if (delay < 0)
-				bo_auto_lead(clamp_rtt(p), &delay, &lead);
+				bo_auto_lead(usual_rtt(p), &delay, &lead);
 			if (s->cfg.test_local_delay > 0 && s->cfg.test_local_delay - 1 < delay) {
 				const int total = s->cfg.no_lead || s->peer.wii || s->cfg.input_delay >= 0 ? delay : delay + lead;
 				lead = s->cfg.test_lead != -128 ? s->cfg.test_lead : total - (s->cfg.test_local_delay - 1);
 				delay = s->cfg.test_local_delay - 1;
 			}
 			bo_ls_init(&s->run, s->cfg.gekko_magic, delay, (uint32_t)s->silence_us / 1000u);
-			s->run.adv_bias = s->lead_least = lead;
+			s->run.adv_bias = lead;
 			s->run.guesses = (uint8_t)(both || (s->armed && !s->peer.wii));
+			s->wait_least = s->run.guesses ? delay : lead;
 			s->paced = (uint8_t)both;
 			ls(&l, "bo_session: input delay ");
 			lu(&l, (uint32_t)delay);
@@ -1687,7 +1719,7 @@ static int barrier(BoSession *s, uint64_t now)
 				lu(&l, (uint32_t)(lead > 0 ? lead : -lead));
 			}
 			ls(&l, s->cfg.input_delay >= 0 ? " (set), round trip " : " (auto), round trip ");
-			lu(&l, (uint32_t)clamp_rtt(p) / 1000u);
+			lu(&l, (uint32_t)usual_rtt(p) / 1000u);
 			ls(&l, " ms");
 			if (s->run.guesses) {
 				ls(&l, ", rollback up to ");
@@ -1710,6 +1742,9 @@ static int barrier(BoSession *s, uint64_t now)
 static int running(BoSession *s, uint64_t now);
 
 /* ---- the countdown and the start barrier: GS:12576-12787 */
+
+#define CATCH_UP_MAX 12   /* undrawn frames in a row: the 7 that Brawl Online's Dolphin runs ahead, and those it makes meanwhile */
+#define CATCH_UP_EVERY 16 /* and one more after as many frames on time */
 
 static int countdown(BoSession *s, uint64_t now)
 {
@@ -1737,7 +1772,7 @@ static int countdown(BoSession *s, uint64_t now)
 		say(s, "bo_session: at the start barrier", 0);
 	}
 	all_at_start = s->peer.left || s->peer.at_start;
-	rtt = clamp_rtt(&s->peer);
+	rtt = start_rtt(&s->peer);
 	host = is_host(s);
 	if (host && !s->go && all_at_start && s->run.link.connected) {
 		s->go = 1;
@@ -1760,11 +1795,14 @@ static int countdown(BoSession *s, uint64_t now)
 		s->kept = s->final_n = 0;
 		s->due = now;
 		s->pace.window = s->peer_pace.window = s->pace_done = -1;
+		s->pace_in = 0;
 		s->hold_frame = s->delay_frame = -1;
+		s->stall_window = 0;
 		s->hold_left = s->held_us = 0;
 		s->music = 0;
 		s->short_windows = s->loose_windows = 0;
 		s->loose_need = PACE_LOOSE;
+		s->catch_up = CATCH_UP_MAX;
 		s->guessed = s->rollbacks = s->reruns = s->deepest = s->redo_differ = 0;
 		s->game_set_frame = s->sd_tie_frame = s->sd_clear_frame = -1;
 		s->sd_stage = s->game_set_quit = s->desync_told = 0;
@@ -1774,7 +1812,10 @@ static int countdown(BoSession *s, uint64_t now)
 		s->wait_ms_total = 0;
 		s->pass_frame = -1;
 		s->frames_lost = s->long_passes = s->pass_max_ms = 0;
-		s->pass_wait_us = s->own_late = s->behind_prev_late = 0;
+		s->pass_wait_us = s->pass_hold_us = s->own_late = s->behind_prev_late = s->given_up = 0;
+#ifdef PPS3_TESTLINK
+		s->slow_frame = s->slow_log = 0;
+#endif
 		s->behind_prev_frame = 0;
 		s->behind = 0;
 		memset(s->wait_hist, 0, sizeof(s->wait_hist));
@@ -2099,6 +2140,7 @@ static void match_quality(BoSession *s, int32_t frame, uint64_t now)
 #define PACE_MISSED 10          /* of both windows' 32 frames */
 #define PACE_FIRST 4            /* windows */
 #define PACE_LEAD_FRAMES 60     /* half a frame, which a lead of one more comes to, at 1 % more speed */
+#define PACE_OWN_MORE 2         /* frames that our own input may wait more: what is late then is a PC that is too slow */
 
 /* Against a PC, which follows our pace, the TV refreshes this long after a frame is due. Its picture is done after
  * 15 ms on a Wii, so it is shown at the refresh after that one even when an input made it wait for patience_us.
@@ -2107,7 +2149,15 @@ static void match_quality(BoSession *s, int32_t frame, uint64_t now)
 #define REFRESH_US 12500u
 #define REFRESH_NEAR_US 1500u
 
-#define CATCH_UP_MAX 12 /* frames after a stall: the 7 that Brawl Online's Dolphin runs ahead, and those it makes meanwhile */
+/* A PC can come out of the spot that cost us time earlier than it went into it: its game gains up to 25 ms on the
+ * clock where Zelda and Sheik change, falls back by half a percent at most, and corrects itself for our inputs until
+ * then. From this much on a frame more of ours at once brings us closer together than we were. */
+#define PACE_EARLY_US 10000
+#ifdef PPS3_TESTLINK
+#define NO_STEP(s) ((s)->cfg.no_step_games >> ((s)->match_index % 32) & 1)
+#else
+#define NO_STEP(s) 0
+#endif
 
 static void hold_back(BoSession *s, uint32_t us)
 {
@@ -2136,7 +2186,7 @@ static void pace_act(BoSession *s)
 		s->loose_windows = p->tight + q->tight <= 1 ? s->loose_windows + 1 : 0;
 		if (s->short_windows >= 2) {
 			/* as many frames as the middle input was too late by, one at least */
-			const int32_t over = (p->late_us + q->late_us) / 2 - (int32_t)s->cfg.patience_us;
+			const int32_t over = (p->late_us + q->late_us) / 2 - (int32_t)(s->cfg.patience_us / 2u);
 			want += over > 0 ? 1 + over / (int32_t)FRAME_US : 1;
 			if (want > BO_LS_MAX_DELAY)
 				want = BO_LS_MAX_DELAY;
@@ -2171,14 +2221,18 @@ static void pace_window(BoSession *s)
 	int32_t v[BO_PACE_WINDOW];
 	uint8_t *d = s->dgram;
 	int i, j, missed = 0, tight = 0;
+	/* Two Wiis both wait: half of what we wait at most is too long in every frame, the picture gets late with it. */
+	const int32_t cap = (int32_t)(s->paced ? s->cfg.patience_us / 2u : s->cfg.patience_us);
+	/* (a PC's inputs may well come two frames early) */
+	const int32_t least = (s->paced ? -2 : -8) * (int32_t)FRAME_US;
 	if (s->run.sure < (w + 1) * BO_PACE_WINDOW)
 		return;
 	for (i = 0; i < BO_PACE_WINDOW; ++i) {
 		int32_t x = s->late_us[(w * BO_PACE_WINDOW + i) % BO_PACE_RING];
-		if (x < -2 * (int32_t)FRAME_US) /* the match's start, or our own stall: not the peer's pace */
-			x = -2 * (int32_t)FRAME_US;
-		missed += x > (int32_t)s->cfg.patience_us;
-		tight += x > (int32_t)s->cfg.patience_us - (int32_t)FRAME_US;
+		if (x < least) /* the match's start, or our own stall: not the peer's pace */
+			x = least;
+		missed += x > cap;
+		tight += x > cap - (int32_t)FRAME_US;
 		for (j = i; j > 0 && v[j - 1] > x; --j)
 			v[j] = v[j - 1];
 		v[j] = x;
@@ -2191,31 +2245,71 @@ static void pace_window(BoSession *s)
 	s->pace.delay = (uint8_t)s->run.delay;
 	if (!s->paced) {
 		const int32_t over = s->pace.late_us - (int32_t)s->cfg.patience_us, first = w * BO_PACE_WINDOW;
-		if (w < PACE_FIRST || first <= s->hold_frame || first <= s->delay_frame)
+#ifdef PPS3_TESTLINK
+		if (s->slow_log) {
+			const int k = w - s->slow_from / BO_PACE_WINDOW;
+			if (k >= 0 && k < 12)
+				s->slow_mid[k] = (int16_t)(s->pace.late_us / 10);
+			if (w >= s->slow_log) {
+				Line l = {{0}, 0};
+				ls(&l, "bo_session: late at frame ");
+				lu(&l, (uint32_t)s->slow_from);
+				ls(&l, ": the PC's inputs before ");
+				ld(&l, s->usual_us / 10);
+				ls(&l, "0 us, then");
+				for (i = 0; i < 12; ++i) {
+					ls(&l, " ");
+					ld(&l, s->slow_mid[i]);
+				}
+				ls(&l, " (x10)");
+				emit(s, &l);
+				s->slow_log = 0;
+			}
+		}
+#endif
+		if (s->stall_window && w >= s->stall_window) {
+			const int32_t early = s->usual_us - s->pace.late_us;
+			const uint32_t more = early < PACE_EARLY_US ? 0 : ((uint32_t)early + FRAME_US - PACE_EARLY_US) / FRAME_US;
+			s->stall_window = 0;
+			if (more && more <= s->catch_up && !s->hold_left && !NO_STEP(s)) {
+				Line l = {{0}, 0};
+				s->due -= more * FRAME_US;
+				ls(&l, "bo_session: the PC came out of our stall ");
+				ld(&l, early);
+				ls(&l, " us early: frames more at once ");
+				lu(&l, more);
+				emit(s, &l);
+			}
+		}
+		if (first < HARD_SYNC_UNTIL || first <= s->hold_frame || first <= s->delay_frame) /* (it still jumps to our frame) */
 			return;
-		const int more = s->run.adv_bias < BO_LEAD_MAX && !s->cfg.no_lead && missed * 3 >= BO_PACE_WINDOW;
-		/* a bad moment is not kept for the whole match: the further ahead the PC runs, the deeper it corrects itself */
+		/* a PC that says it cannot keep 60 frames a second: we go its pace, more delay would not help it */
+		const int slow = s->peer.behind == 1;
+		const int most = s->cfg.input_delay >= 0 || s->cfg.no_lead ? s->wait_least : s->wait_least + PACE_OWN_MORE;
+		const int more = !slow && s->run.delay < most && s->run.delay < BO_LS_MAX_DELAY && missed * 3 >= BO_PACE_WINDOW;
+		/* a bad moment is not kept for the whole match */
 		s->loose_windows = tight > 1 || more ? 0 : s->loose_windows + 1;
-		if (more || (s->run.adv_bias > s->lead_least && s->loose_windows >= s->loose_need)) {
+		if (more || (s->run.delay > s->wait_least && s->loose_windows >= s->loose_need)) {
 			Line l = {{0}, 0};
-			s->run.adv_bias += more ? 1 : -1;
+			s->run.delay += more ? 1 : -1;
 			/* 4 s of calm for the first frame less, and twice as long for each after it */
 			if (!more)
 				s->loose_need = s->loose_need < 128 ? 2 * s->loose_need : 255;
 			else if (s->loose_need < PACE_LOOSE * 4)
 				s->loose_need = PACE_LOOSE * 4;
 			s->loose_windows = 0;
-			s->delay_frame = s->run.head + PACE_LEAD_FRAMES;
-			ls(&l, "bo_session: lead now ");
-			ld(&l, s->run.adv_bias);
+			s->delay_frame = s->run.head + 2 * PACE_LEAD_FRAMES;
+			ls(&l, "bo_session: input delay now ");
+			ld(&l, s->run.delay);
 			ls(&l, " at frame ");
 			lu(&l, (uint32_t)s->run.head);
 			ls(&l, " (inputs too late: ");
 			lu(&l, (uint32_t)missed);
 			ls(&l, " of 16)");
 			emit(s, &l);
-		} else if (over > 0 && (s->run.adv_bias >= BO_LEAD_MAX || s->cfg.no_lead)) {
+		} else if (over > 0 && (slow || s->run.delay >= most)) {
 			hold_back(s, (uint32_t)over);
+			s->loose_windows = 0; /* its inputs come in time because we wait: no calm */
 		}
 		if (s->loose_windows == 255)
 			s->loose_windows = 254;
@@ -2247,6 +2341,7 @@ static void on_pace(BoSession *s, const uint8_t *d)
 	if ((int32_t)w <= s->peer_pace.window)
 		return;
 	s->peer_pace.window = (int32_t)w;
+	++s->pace_in;
 	s->peer_pace.late_us = (int32_t)late;
 	s->peer_pace.missed = d[10];
 	s->peer_pace.delay = d[11];
@@ -2334,31 +2429,36 @@ static int running(BoSession *s, uint64_t now)
 		send_desync(s, r->desync_frame);
 		s->desync_end = 1; /* GS:7155-7161: it does not heal; the game ends on both */
 	}
+	/* Only a sudden death's start depends on when a song is ready: while one is prepared in the middle of a match the
+	 * game goes on, without guesses until then (going back under a song that is being read would break it). */
+	s->music = s->env.music && s->env.music(s->env.ctx, s->game_set_frame >= 0 || s->sd_tie_frame >= 0 ||
+	                                        s->sd_stage != 0 || !right);
 	if (!right) {
+		if (s->music && (!s->env.io_wait || (s->env.loading && s->env.loading(s->env.ctx)) ||
+		                 s->env.io_wait(s->env.ctx)))
+			return BO_WAIT;
 		if (!go_back(s)) {
 			say(s, "bo_session: the game could not go back to a guessed frame: desync", 0);
 			send_desync(s, r->sure);
 			s->desync_told = 1;
 			end_running(s, "desync");
 			s->desynced = 1;
+			s->rollback_failed = 1;
 			return BO_RUN;
 		}
 		frame = r->frame;
 		s->pass_reran = 1;
 	}
-	/* Only a sudden death's start depends on when a song is ready: while one is prepared in the middle of a match the
-	 * game goes on, without guesses until then (going back under a song that is being read would break it). */
-	s->music = s->env.music && s->env.music(s->env.ctx, s->game_set_frame >= 0 || s->sd_tie_frame >= 0 ||
-	                                        s->sd_stage != 0 || (r->guesses && r->sure < frame));
 	if (r->guesses && !s->loose && s->env.io_wait) {
 		/* What the last frame asked the disc for is there before the next one, as in the countdown; and it
 		 * is only read once every frame so far has run with the real inputs. Past the game set the peer may
 		 * be gone: the result is final, and nothing is taken back any more. */
 		if (r->sure < frame && s->env.loading && s->env.loading(s->env.ctx)) {
-			if (s->game_set_frame < 0 || s->game_set_frame >= r->sure)
+			if (s->game_set_frame < 0 || s->game_set_frame + (s->game_set_quit ? RUNBACK_LATE_FRAMES : 0) >= r->sure)
 				return BO_WAIT;
 			s->loose = 1;
 		} else if (s->env.io_wait(s->env.ctx)) {
+			s->catch_up = CATCH_UP_MAX; /* (a load is no slow scene, nor is a second one right after it) */
 			return BO_WAIT;
 		}
 	}
@@ -2367,22 +2467,67 @@ static int running(BoSession *s, uint64_t now)
 	if (r->guesses && frame != s->pass_frame && frame == r->head) {
 		const uint32_t slot = (uint32_t)frame % BO_PACE_RING;
 		if (now - s->due > FRAME_US) {
-			/* A stall is not made up for: another Wii waits for us. A PC runs on for as long as it may guess, and
-			 * takes 20 s to fall back to its lead, correcting itself that deep all the while: the frames it has
-			 * sent by now run at once, undrawn. (Only after a real stall: not when every frame takes too long.) */
-			const int32_t here = r->remote_have - frame - 1;
-			if (!s->catch_up && !s->paced && now - s->due > 3 * FRAME_US)
-				s->catch_up = CATCH_UP_MAX + 1;
-			if (s->catch_up > 1 && here > 0) {
-				--s->catch_up;
-				if (now - s->due > (uint32_t)here * FRAME_US)
-					s->due = now - (uint32_t)here * FRAME_US;
-			} else {
-				s->catch_up = 0;
-				s->due = now;
+			/* Lost time is not made up for between two Wiis: the other one waits for us. A PC runs on for as long
+			 * as it may guess, and then takes 3 s to fall back by each frame we lost, correcting itself all the
+			 * while: the frames it has sent by now run at once, undrawn. Not without end, though (catch_up), or a
+			 * Wii that is too slow for a scene would show ever fewer pictures of it. What stays lost are whole
+			 * frames, so that the TV still refreshes when it did. */
+			const int32_t here = r->remote_have - frame;
+			uint32_t behind = (uint32_t)(now - s->due) / FRAME_US;
+			if (!s->paced && s->pace.window >= HARD_SYNC_UNTIL / BO_PACE_WINDOW) {
+				if (!s->stall_window)
+					s->usual_us = s->pace.late_us;
+				s->stall_window = frame / BO_PACE_WINDOW + 2;
 			}
+			if (s->paced) {
+				s->due = now;
+				behind = 0;
+			} else if (s->catch_up && here >= 0) {
+				/* (right after a load more of its input may be on the way to us than we know of) */
+				const uint32_t most = behind > MAX_ROLLBACK_FRAMES ? (uint32_t)here : behind;
+				--s->catch_up;
+				behind -= behind > most ? most : behind;
+			}
+#ifdef PPS3_TESTLINK
+			if (!s->paced && !s->slow_frame) {
+				s->slow_frame = frame;
+				s->slow_here = here;
+				s->slow_behind = (int32_t)((uint32_t)(now - s->due) / FRAME_US);
+				s->slow_us = (uint32_t)(now - s->pass_at);
+				s->slow_given = s->given_up;
+				if (!s->slow_log && s->stall_window) {
+					s->slow_log = frame / BO_PACE_WINDOW + 11;
+					s->slow_from = frame;
+					memset(s->slow_mid, 0, sizeof(s->slow_mid));
+				}
+			}
+#endif
+			s->given_up += behind;
+			s->due += behind * FRAME_US;
 		} else {
-			s->catch_up = 0;
+			if (s->catch_up < CATCH_UP_MAX && frame % CATCH_UP_EVERY == 0)
+				++s->catch_up;
+#ifdef PPS3_TESTLINK
+			if (s->slow_frame) {
+				Line l = {{0}, 0};
+				ls(&l, "bo_session: late at frame ");
+				lu(&l, (uint32_t)s->slow_frame);
+				ls(&l, ": pass ");
+				lu(&l, s->slow_us);
+				ls(&l, " us, behind ");
+				ld(&l, s->slow_behind);
+				ls(&l, ", inputs at hand ");
+				ld(&l, s->slow_here);
+				ls(&l, "; on time after ");
+				ld(&l, frame - s->slow_frame);
+				ls(&l, " frames, given up ");
+				lu(&l, s->given_up - s->slow_given);
+				ls(&l, ", left ");
+				lu(&l, s->catch_up);
+				emit(s, &l);
+				s->slow_frame = 0;
+			}
+#endif
 		}
 		s->top_us[slot] = (uint32_t)s->due;
 		if (r->remote_have >= frame)
@@ -2402,7 +2547,7 @@ static int running(BoSession *s, uint64_t now)
 				++s->long_passes;
 				s->frames_lost += (us + FRAME_US / 2) / FRAME_US - 1;
 			}
-			if (us > FRAME_US + LATE_US && s->pass_wait_us <= 2000u && !s->pass_reran)
+			if (us > s->pass_hold_us && us - s->pass_hold_us > FRAME_US + LATE_US && s->pass_wait_us <= 2000u && !s->pass_reran)
 				++s->own_late;
 		}
 		/* UpdatePeerFollow's own test (GS:7429-7443), on the same frames as upstream's time sync */
@@ -2417,6 +2562,7 @@ static int running(BoSession *s, uint64_t now)
 		s->pass_frame = frame;
 		s->pass_at = now;
 		s->pass_wait_us = 0;
+		s->pass_hold_us = 0;
 		s->pass_reran = 0;
 	}
 	if (frame == r->head) {
@@ -2461,8 +2607,8 @@ static int running(BoSession *s, uint64_t now)
 		 * rollback, once no more frames may be guessed). If it was only late, our game is no longer
 		 * the peer's from here on: no checksum of it goes out, it would be told as a desync */
 		if (!s->loose && !may_guess(s, frame, now)) {
-			if (s->game_set_frame < 0 || s->game_set_frame >= r->sure || r->local_last < frame ||
-			    (r->guesses && (r->sure == frame || frame - s->kept < s->cfg.rollback))) {
+			if (s->game_set_frame < 0 || s->game_set_frame + (s->game_set_quit ? RUNBACK_LATE_FRAMES : 0) >= r->sure ||
+			    r->local_last < frame || (r->guesses && (r->sure == frame || frame - s->kept < s->cfg.rollback))) {
 				if (!s->waiting) {
 					s->waiting = 1;
 					s->wait_since = now;
@@ -2513,6 +2659,7 @@ static int running(BoSession *s, uint64_t now)
 		s->due += FRAME_US + (frame % 3 == 0) + hold; /* 16683 1/3 us */
 		s->hold_left -= hold;
 		s->held_us += hold;
+		s->pass_hold_us = hold;
 		if (hold)
 			s->hold_frame = frame;
 		if (!s->hold_left && !s->paced && s->env.to_refresh) {

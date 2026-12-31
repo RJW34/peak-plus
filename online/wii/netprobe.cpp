@@ -76,9 +76,13 @@ struct Config {
     u32 slot;      // the update slot this boot runs (boot.txt, written by PPS1): 1 or 2, 0 the hand-installed files
     u32 mode;
     u32 netcode;
+#ifdef PPS3_TESTLINK
     char echo[40];
     char cap[40];
+#endif
+#if defined(PPS3_TESTLINK) || defined(PPS3_DEBUG)
     bool record;   // "mode": "record"
+#endif
     bool session;  // "role": "host" / "joiner", or "play" through mm
     bool play;     // "play": true: play the match mm finds (the session on the P2P port), not a link test
     bool ranked;   // "ranked" (default true): PPOnline may search Ranked
@@ -145,7 +149,7 @@ void str(JsonSpan obj, const char* key, char* out, u32 cap)
 
 bool readConfig()
 {
-    static char text[2048] __attribute__((aligned(32)));
+    char text[2048] __attribute__((aligned(32)));
     char path[64];
     sprintf(path, "%sppw_net.json", MOD_PATCH_DIR);
     void* f = FAFopen(path, "r");
@@ -167,9 +171,13 @@ bool readConfig()
     str(obj, "target", cfg.target, sizeof(cfg.target));
     str(obj, "appVersion", cfg.appVersion, sizeof(cfg.appVersion));
     str(obj, "mode", mode, sizeof(mode));
+#ifdef PPS3_TESTLINK
     str(obj, "echo", cfg.echo, sizeof(cfg.echo));
     str(obj, "cap", cfg.cap, sizeof(cfg.cap));
+#endif
+#if defined(PPS3_TESTLINK) || defined(PPS3_DEBUG)
     cfg.record = strcmp(mode, "record") == 0;
+#endif
     cfg.mode = (mode[0] == 'u') ? MM_MODE_UNRANKED : MM_MODE_DIRECT;
     // The Direct session (session.cpp)
     char role[16];
@@ -205,7 +213,7 @@ bool readConfig()
         json_bool(v, &testInput);
     cfg.sc.testInput = testInput != 0;
     cfg.sc.testLatencyMs = cfg.sc.testJitterMs = cfg.sc.testLossPct = cfg.sc.testFighter = cfg.sc.testQuitFrame = 0;
-    cfg.sc.testStage = 0;
+    cfg.sc.testStage = cfg.sc.testWalkFrame = cfg.sc.testNoStep = 0;
     cfg.sc.rollback = 0;
     if (json_get(obj, "rollback", &v) == 0 && (json_u32(v, &cfg.sc.rollback) != 0 || cfg.sc.rollback > 7))
         cfg.sc.rollback = 0;
@@ -286,6 +294,10 @@ bool readConfig()
         json_u32(v, &cfg.sc.testStage);
     if (json_get(obj, "testQuitFrame", &v) == 0)
         json_u32(v, &cfg.sc.testQuitFrame);
+    if (json_get(obj, "testNoStep", &v) == 0)
+        json_u32(v, &cfg.sc.testNoStep);
+    if (json_get(obj, "testWalkFrame", &v) == 0)
+        json_u32(v, &cfg.sc.testWalkFrame);
     static bool netPadded;  // "testNetPad": this much of the Network heap is gone, as a Dolphin has 384 KB more of it than a Wii
     u32 pad = 0;
     if (!netPadded && json_get(obj, "testNetPad", &v) == 0 && json_u32(v, &pad) == 0 && pad) {
@@ -321,7 +333,7 @@ bool readConfig()
     // with no reinstall. The hand-installed files (boot 0 0) keep ppw_net.json's, the installer's
     // copy of BO's launcher version.
     {
-        static char man[1536];
+        char man[1536];
         char boot[64];
         cfg.slot = 0;
         sprintf(path, "%spf/ppwnet/boot.txt", MOD_PATCH_DIR);
@@ -379,9 +391,15 @@ bool readConfig()
     // "update", "updateUrl" and "channel" are the updater's (PPWUPD.rel reads them itself, at boot).
     if (cfg.play)
         cfg.session = true;
+#if defined(PPS3_TESTLINK) || defined(PPS3_DEBUG)
     if (cfg.record)
         return false;
+#endif
+#ifdef PPS3_TESTLINK
     return cfg.session || cfg.echo[0] || cfg.cap[0] || (cfg.server[0] && cfg.uid[0] && cfg.playKey[0]);
+#else
+    return cfg.session || (cfg.server[0] && cfg.uid[0] && cfg.playKey[0]);
+#endif
 }
 
 void startSearch()
@@ -489,13 +507,15 @@ const char* ppoUpdateLine(void*, int)
 }
 
 // S1: the echo test.
-const u32 TICKS_PER_MS = 60750;  // 243 MHz bus / 4
+[[gnu::unused]] const u32 TICKS_PER_MS = 60750;  // 243 MHz bus / 4
+#ifdef PPS3_TESTLINK
 uint32_t echoHost;
 uint16_t echoPort;
 struct EchoStats {
     u32 frames, slow, worstFrame, worstCost, sent, received, rttMin, rttMax, rttSum, late;
 } es;
 u32 lastTick, echoSeq;
+#endif
 
 // MEM1, and MEM2 below IOS's part (as PPS1's validAddr): the scenes live in MEM2.
 bool okAddr(u32 a) { return (a >= 0x80000000 && a < 0x817FFFF8) || (a >= 0x90000000 && a < 0x935FFFF8); }
@@ -512,6 +532,7 @@ bool inMatch()
     return okAddr((u32)n) && memcmp(n, "scMelee", 8) == 0;
 }
 
+#ifdef PPS3_TESTLINK
 // "a.b.c.d:port" into echoHost/echoPort, and the socket opened.
 bool openTo(const char* target)
 {
@@ -758,6 +779,7 @@ void capStep()
     if (!match && ppw_time_ms() - lastLogWrite > 10000)
         writeLog();
 }
+#endif
 
 MmState lastMm = MM_IDLE;
 
@@ -824,10 +846,12 @@ void begin()
                 cfg.sc.host ? "host" : "joiner", cfg.sc.peer[0] ? cfg.sc.peer : "-", cfg.sc.localPort,
                 cfg.sc.delay == DELAY_AUTO ? -1 : (int)cfg.sc.delay,
                 cfg.sc.testInput ? ", generated test input" : "");
+#ifdef PPS3_TESTLINK
     else if (cfg.cap[0])
         sprintf(line, "PPWNET 0.5.4: config read (S3 capacity test with %s), starting the network", cfg.cap);
     else if (cfg.echo[0])
         sprintf(line, "PPWNET 0.5.4: config read (S1 echo test to %s), starting the network", cfg.echo);
+#endif
     else
         sprintf(line, "PPWNET 0.5.4: config read (server %s:%u, %s), starting the network", cfg.server, cfg.port,
                 cfg.connectCode[0] ? cfg.connectCode : cfg.uid);
@@ -838,6 +862,7 @@ void begin()
     sprintf(line, "running on IOS%u r%u (the game asks for IOS%u r%u)", iosNow >> 16, iosNow & 0xFFFF,
             iosWanted >> 16, iosWanted & 0xFFFF);
     logLine(line);
+#if defined(PPS3_TESTLINK) || defined(PPS3_DEBUG)
     // Where the OS keeps MEM2's end and the IPC buffer (requests to IOS live there): OS globals
     // 0x80003118-0x80003134 (OpenRVL OSHardware.h). P+ writes 0xCC fill into 0x935F0000.
     volatile u32* g = (volatile u32*)0x80003118;
@@ -891,6 +916,7 @@ void begin()
         sprintf(line, "P+ LA code (lis r12,0x935F) at %08x", found);
         logLine(line);
     }
+#endif
     if (ppw_net_init() != 0) {
         enter(FAILED, "could not start the network thread");
         return;
@@ -932,7 +958,7 @@ void step()
                 else
                     enter(FAILED, why);
             }
-#ifndef PPS3_DEBUG  // (left out of debug builds, which need the room)
+#ifdef PPS3_TESTLINK
             else if (cfg.cap[0])
                 startCap();
             else if (cfg.echo[0])
@@ -990,17 +1016,20 @@ void step()
                     ppw_time_ms() - phaseSince);
             p2p_release();
             enter(RELEASING, line);
+#if defined(PPS3_TESTLINK) || defined(PPS3_DEBUG)
         } else if (s == P2P_CONNECTED) {
             sprintf(line, "P2P connected to %s after %u ms", p2p_remote_address(0), ppw_time_ms() - phaseSince);
             for (int i = 0; i < p2p_remote_count(); ++i)
                 p2p_send(i, "pp-hello", 8);  // what Brawl Online's test client (mmclient --punch) waits for
             enter(CONNECTED, line);
+#endif
         } else if (s == P2P_ERROR) {
             sprintf(line, "p2p error: %s", p2p_error());
             enter(FAILED, line);
         }
         break;
     }
+#if defined(PPS3_TESTLINK) || defined(PPS3_DEBUG)
     case CONNECTED: {
         // Hold test: keep the link 60 s, send a 4-byte tick each second, log the counts every 10 s.
         static u32 sent, nextTick, nextLog;
@@ -1027,6 +1056,7 @@ void step()
         }
         break;
     }
+#endif
     case RELEASING: {
         P2pState s = p2p_poll();
         if (s != P2P_RELEASED)
@@ -1051,7 +1081,7 @@ void step()
             enter(FAILED, why);
         break;
     }
-#ifndef PPS3_DEBUG
+#ifdef PPS3_TESTLINK
     case ECHOING:
         echoStep();
         break;
@@ -1426,6 +1456,9 @@ void prOnRender(unsigned* regs)
         return;
     prRun += OSGetTick() - t;  // the test's own time here is not the frame's
     t = OSGetTick();
+#else
+    if (snapOn())
+        snapDraw(false);
 #endif
     Pass* r = prFind(prPass);
     if (r) {
@@ -1465,6 +1498,9 @@ void prOnRenderDone(unsigned*)
 #ifdef PPS3_SELFTEST
     if (rbt::onDone())
         return;
+#else
+    if (snapOn())
+        snapDraw(true);
 #endif
     Pass* r = prFind(prPass);
     if (!r || !r->rend || r->fin)
@@ -2810,6 +2846,7 @@ void probeTake()
     if (prLastPad)
         prAdd(H_AGE, t - prLastPad);
 }
+bool probeDrawHooked() { return prAt[1] == 0x800173FC && prAt[4] == 0x80017470; }
 namespace {
 
 #endif

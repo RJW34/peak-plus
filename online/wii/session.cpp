@@ -69,10 +69,59 @@ extern char MOD_PATCH_DIR[0x18];  // "/Project+/"
 
 #ifdef PPS3_DEBUG
 void probeTake();  // netprobe.cpp's timing probe
+bool probeDrawHooked();  // it has put its own hooks at 0x800173FC and 0x80017470
 #endif
 #if defined(PPS3_TESTLINK) && !defined(PPS3_DEBUG)
 void latTake(unsigned head, unsigned delay);  // netprobe.cpp's lightweight latency probe
 #endif
+// Draw-window hooks for snapLogicOnly: 0x800173FC (before render dispatch, between two bl calls)
+// and 0x80017470 (right after bl OSGetTick, where both render paths converge). r12, CTR and LR are
+// dead at both sites, so each site uses a `bl` to a 4-word MEM1 stub (as preload.cpp's HOOKS); the
+// trampoline preserves r0, r3-r31, CR and XER (snapDraw is soft-float, so FPRs are untouched), runs
+// the replaced instruction and returns to site + 4 via blr.
+extern "C" void drawBeginTramp();
+asm(".section .text.drawTramp,\"ax\",@progbits\n"
+    "drawBeginTramp:\n\t"
+    "stwu 1, -144(1)\n\t"
+    "mflr 12\n\t"
+    "stw 12, 128(1)\n\t"
+    "li 12, 0\n\t"
+    "bl .LdrawCommon\n\t"
+    "addi 3, 31, -0x1420\n\t"
+    "blr\n"
+    ".LdrawEnd:\n\t"
+    "stwu 1, -144(1)\n\t"
+    "mflr 12\n\t"
+    "stw 12, 128(1)\n\t"
+    "li 12, 1\n\t"
+    "bl .LdrawCommon\n\t"
+    "lwz 0, 0xF8(22)\n\t"
+    "blr\n"
+    ".LdrawCommon:\n\t"
+    "stw 0, 8(1)\n\t"
+    "stmw 3, 12(1)\n\t"
+    "mfcr 0\n\t"
+    "stw 0, 132(1)\n\t"
+    "mfxer 0\n\t"
+    "stw 0, 136(1)\n\t"
+    "mflr 0\n\t"
+    "stw 0, 140(1)\n\t"
+    "mr 3, 12\n\t"
+    "bl snapDraw\n\t"
+    "lwz 0, 140(1)\n\t"
+    "mtctr 0\n\t"
+    "lwz 0, 136(1)\n\t"
+    "mtxer 0\n\t"
+    "lwz 0, 132(1)\n\t"
+    "mtcrf 0xff, 0\n\t"
+    "lwz 0, 128(1)\n\t"
+    "mtlr 0\n\t"
+    "lmw 3, 12(1)\n\t"
+    "lwz 0, 8(1)\n\t"
+    "addi 1, 1, 144\n\t"
+    "bctr\n"
+    ".previous\n");
+
 namespace {
 
 typedef void* (*AllocFn)(int heap, u32 size);
@@ -180,7 +229,7 @@ void keepResult(const char* text)
 {
     static const char* const KEPT[] = {"bo_session: input delay", "bo_session: the running match", "bo_session: frames shown",
                                        "bo_session: rollback", "bo_session: lead now", "bo_session: session ended",
-                                       "bo_session: desync", "rollback:", "low latency:", "test latency:", "latency:"};
+                                       "bo_session: desync", "bo_session: late at", "rollback:", "low latency:", "test latency:", "latency:"};
     const u32 n = (u32)strlen(text);
     for (u32 i = 0; i < sizeof(KEPT) / sizeof(KEPT[0]); ++i)
         if (!memcmp(text, KEPT[i], strlen(KEPT[i])) && resultsLen + n + 2 < sizeof(results)) {
@@ -455,31 +504,30 @@ void noteLoad(int kind)
     ++loadKinds[kind];
 }
 
-bool reading;  // the session waits for a load (waitLoop)
+bool reading, ioBusy, ranAgain;  // the session waits for a load (waitLoop); ioWaitFn; motorsAfterRerun
 int ioWaitFn(void*)
 {
-    static bool busy;
     static u32 at;  // one step a retrace
     if (!host || !host->ioStep)
-        return reading = busy;
-    if (busy && llRetraces() == at) {
+        return reading = ioBusy;
+    if (ioBusy && llRetraces() == at) {
         // (but a file that is there already goes on at once, and so does the match with the last one)
         const bool files = readsFiles();
         if (files)
             ((void (*)(u32))0x80022F84)(*(volatile u32*)0x8059FFF4);  // gfFileIOManager::update
         if (!files || loadingFn(0))
-            return reading = busy;
+            return reading = ioBusy;
     }
     at = llRetraces();
     if (readsFiles())
         discBegins();
-    busy = host->ioStep() != 0;
-    loadWaits += busy;
-    if (busy)
+    ioBusy = host->ioStep() != 0;
+    loadWaits += ioBusy;
+    if (ioBusy)
         noteLoad(readsFiles() ? 0 : S->music ? 2 : 1);
-    if (!busy)
+    if (!ioBusy)
         discDone();
-    return reading = busy;
+    return reading = ioBusy;
 }
 
 int musicFn(void*, int wait)
@@ -517,13 +565,17 @@ void gapNote(u64 now)
     lastPollAt = now;
 }
 
-void drain(u64 now)
+u64 drainedAt;
+u32 drain(u64 now)  // how many came
 {
+    u32 came = 0;
+    drainedAt = now;
     static u8 buf[1504] __attribute__((aligned(32)));
     uint32_t h;
     uint16_t p;
     int n;
     while ((n = ppw_fast_recv(&h, &p, buf, sizeof(buf))) > 0) {
+        ++came;
 #ifdef PPS3_TESTLINK
         if (hold(false, h, p, buf, (u32)n))
             continue;
@@ -534,6 +586,17 @@ void drain(u64 now)
 #ifdef PPS3_TESTLINK
     releaseHeld(nowUs());
 #endif
+    return came;
+}
+
+// After a longer time without a look, what came meanwhile is still in IOS: the requests had come back empty before
+// it. The session makes up for a lost frame only with inputs it has.
+void drainAll()
+{
+    for (u32 k = 0, came = 0; k < 8 && (k < 2 || came); ++k) {
+        ((void (*)(long long))0x801E1A80)(TICKS_PER_MS / 2);  // OSSleepTicks
+        came = drain(nowUs());
+    }
 }
 
 u32 peerFlags()
@@ -667,6 +730,13 @@ void giveLocalInput()
             pad[2] = pad[6] = pad[10] = (u8)(b >> 8);
             pad[3] = pad[7] = pad[11] = (u8)b;
         }
+        // off the stage: the stick to the right for 9 s and to the left for 7, a jump (X) every 0.5 s
+        if (conf->testWalkFrame && S->phase == BO_PH_RUNNING && (u32)S->run.head >= conf->testWalkFrame) {
+            const u32 at = (u32)S->run.head - conf->testWalkFrame;
+            memset(pad, 0, sizeof(pad));
+            pad[2] = pad[6] = pad[10] = at % 30 < 3 ? 4 : 0;
+            pad[0x30] = (u8)(signed char)(at % 960 < 540 ? 100 : -100);
+        }
 #endif
         bo_session_set_local_input(S, pad);
     }
@@ -676,6 +746,44 @@ void giveLocalInput()
 // until the session's part of the match is over.
 
 bool rolls() { return S->phase == BO_PH_RUNNING && S->run.guesses; }
+
+bool drawOn;
+const struct {
+    u32 at, was;
+} DRAW[2] = {{0x800173FC, 0x387FEBE0}, {0x80017470, 0x801600F8}};  // addi r3,r31,-0x1420; lwz r0,0xF8(r22)
+
+// stubs != 0: install the two draw hooks via 4-word MEM1 stubs; stubs == 0: restore original words.
+__attribute__((noinline)) bool drawHooks(u32 stubs)
+{
+    if (stubs) {
+        if (drawOn || *(volatile u32*)DRAW[0].at != DRAW[0].was || *(volatile u32*)DRAW[1].at != DRAW[1].was)
+            return drawOn;
+    } else if (!drawOn) {
+        return false;
+    }
+    u32 msr;
+    asm volatile("mfmsr %0" : "=r"(msr));
+    asm volatile("mtmsr %0" ::"r"(msr & ~0x8000u) : "memory");
+    for (u32 k = 0; k < 2; ++k) {
+        const u32 at = DRAW[k].at, stub = stubs + 16 * k;
+        if (stubs) {
+            volatile u32* s = (volatile u32*)stub;
+            const u32 to = (u32)drawBeginTramp + 28 * k;  // 7 instructions before .LdrawEnd
+            s[0] = 0x3D800000 | (to >> 16);               // lis r12, to@h
+            s[1] = 0x618C0000 | (to & 0xFFFF);            // ori r12, r12, to@l
+            s[2] = 0x7D8903A6;                            // mtctr r12
+            s[3] = 0x4E800420;                            // bctr
+        }
+        *(volatile u32*)at = stubs ? (0x48000001 | ((stub - at) & 0x03FFFFFC)) : DRAW[k].was;
+        asm volatile("dcbst 0,%0; sync; icbi 0,%0" ::"r"(at) : "memory");
+    }
+    if (stubs)  // stubs is 32-byte aligned (snapStubs() + 160): both 16-byte stubs share one cache line
+        asm volatile("dcbst 0,%0; sync; icbi 0,%0" ::"r"(stubs) : "memory");
+    asm volatile("sync; isync" ::: "memory");
+    asm volatile("mtmsr %0" ::"r"(msr) : "memory");
+    drawOn = stubs != 0;
+    return drawOn;
+}
 
 int armFn(void*)
 {
@@ -687,8 +795,15 @@ int armFn(void*)
     const bool ok = snapStart(why, preWanted() ? PRE_ROOM : 0);
     guessFrom = 30;
     const bool snd = ok && sndStart(snapStubs());
-    if (ok)
+    if (ok) {
         preStart(snapStubs() + SND_STUBS, snapSpare());
+        if (drawHooks(snapStubs() + SND_STUBS + PRE_STUBS))
+            snapLogicOnly(true);
+#ifdef PPS3_DEBUG
+        else if (probeDrawHooked())
+            snapLogicOnly(true);
+#endif
+    }
     sprintf(line, "rollback: %s%s", !ok ? "not in this match: " : snd ? "ready" : "ready, but the sound code is not Brawl's",
             ok ? "" : why);
     crumb(line);
@@ -713,17 +828,26 @@ int loadFn(void*)
     return r >= 0;
 }
 
+void resetPerMatch()
+{
+    discReads = ioBusy = ranAgain = false;
+    drawnFrom = 0;
+    undrawn = loadWaits = loadKinds[0] = loadKinds[1] = loadKinds[2] = loadKinds[3] = 0;
+}
+
 void rollbackEnd()
 {
     if (!snapOn() || (S && (S->phase == BO_PH_BARRIER ||
                             ((S->phase == BO_PH_COUNTDOWN || S->phase == BO_PH_START_BARRIER || S->phase == BO_PH_RUNNING) &&
                              S->run.guesses))))
         return;
+    drawHooks(0);
     preStop();
     sndStop();
     snapStop();
     const SnapStats& s = snapStats();
-    const SnapOp &c = s.op[0][0], &r = s.op[1][0];
+    const u32 lo = (s.op[0][1].n | s.op[1][1].n) != 0;
+    const SnapOp &c = s.op[0][lo], &r = s.op[1][lo];
     char line[480];
     sprintf(line, "rollback: engine off; copies %u of %u, at most %u, first writes %u (longest %u us), lost %u, late %u; saves %u: %u us, "
                   "longest %u, pages %u; loads %u: %u us, longest %u, pages %u; interrupts held up to %u us; new frames not drawn (late) %u, retraces waited for loads %u, started anew %u",
@@ -741,14 +865,13 @@ void rollbackEnd()
                 loadFrames[0], loadFrames[1], loadKinds[0], loadKinds[1], loadKinds[2], loadKinds[3]);
         crumb(line);
     }
-    undrawn = loadWaits = loadKinds[0] = loadKinds[1] = loadKinds[2] = loadKinds[3] = 0;
+    resetPerMatch();
 }
 
 // A rumble that only a wrong guess started goes on: the frames that ran again never knew of it. Once they
 // have run, the controllers do what the game's pad system thinks they do (after Brawl Online's SyncLocalMotor).
 void motorsAfterRerun()
 {
-    static bool ranAgain;
     if (S->rerun) {
         ranAgain = true;
     } else if (ranAgain) {
@@ -796,9 +919,12 @@ void waitLoop(bool stage)
         const bool early = running && rolls() && nowUs() < S->due;
         if (early && preBusy() && nowUs() + 1500 < S->due)  // (the card is read ahead by a thread below ours)
             ((void (*)(long long))0x801E1A80)(TICKS_PER_MS / 2);  // OSSleepTicks
+        const bool longAgo = running && rolls() && nowUs() - drainedAt > 5000;  // a file was read or copied
         do
             drain(nowUs());
         while (OSGetTick() - tk < (running ? TICKS_PER_MS / 2 : 2 * TICKS_PER_MS) && !(early && nowUs() >= S->due));
+        if (longAgo)
+            drainAll();
         if (running && rolls())
             localInputNow();
         const u64 now = nowUs();
@@ -980,7 +1106,8 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     lastHaveSeed = 0;
     lastScene = -1;
     built = false;
-    syncSends = received = 0;
+    syncSends = received = longHolds = 0;
+    resetPerMatch();
     for (int i = 0; i < 8; ++i)
         maxGap[i] = 0;
     u8* p = (u8*)(((u32)block + 31) & ~31u);
@@ -1034,6 +1161,9 @@ bool sessionStart(const SessionConfig* c, const PpwHost* h, char* why)
     cfg.test_stage = (uint16_t)c->testStage;
     cfg.test_local_delay = (int8_t)(c->testLocalDelay + 1);
     cfg.no_lead = c->noLead ? 1 : 0;
+#ifdef PPS3_TESTLINK
+    cfg.no_step_games = c->testNoStep;
+#endif
     cfg.test_lead = (int8_t)c->testLead;
     cfg.local_pad = (uint8_t)(c->pad & 7);
     cfg.advertise_sp = 0;  // peers send us 1200-byte pieces
@@ -1107,6 +1237,8 @@ void sessionLoopTop()
         motorsAfterRerun();
     gapNote(now);
     drain(now);
+    if (rolls() && S->phase == BO_PH_RUNNING && now > S->due + 16683)
+        drainAll();
     now = nowUs();
     if (conf->lobby)
         lobbyStep();
@@ -1238,6 +1370,7 @@ void sessionMatchEnded()
     for (int i = 0; i < 8; ++i)
         maxGap[i] = 0;
     longHolds = 0;
+    resetPerMatch();
 }
 
 BoSession* sessionHandle() { return S; }

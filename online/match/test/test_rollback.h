@@ -10,7 +10,8 @@
 
 namespace
 {
-constexpr uint32_t RB_RULE = 0x805AF800, RB_COND = 0x805AF900, RB_RINFO = 0x805AF940, RB_OPI = 0x805AFA00;
+constexpr uint32_t RB_RULE = 0x805AF800, RB_COND = 0x805AF900, RB_RINFO = 0x805AF940, RB_OPI = 0x805AFA00,
+                   RB_SESSION = TestImage::ARENA2 + 0x300000;
 // a frame's logic, its drawing on the CPU, and on the GPU from the drawing's start (which waits for the
 // GPU to be done with the last one); each up to so much more; the engine's save and load
 constexpr uint32_t LOGIC_US = 3100, LOGIC_MORE_US = 900, DRAW_US = 4200, DRAW_MORE_US = 700, GPU_US = 10900,
@@ -43,7 +44,9 @@ struct RbSide
   {
     uint32_t rng[3], fc, pc, asked, timer;
     uint8_t set, rinfo_tied, scm_flags, opi_flags, paused, prev_start, sd_phase;
-    int sd_wait;
+    uint8_t quit_by, quit_rb, quit_op;
+    int8_t pauser;
+    int sd_wait, pause_lock, quit_frames;
   } kept{}, tops[32]{};
   // the disc: a file the game has asked for (a frame that did not happen may ask for one too), and what has
   // been read, which going back does not undo
@@ -53,6 +56,8 @@ struct RbSide
   static int IoWait(void* ctx)
   {
     RbSide& x = *static_cast<RbSide*>(static_cast<Side*>(ctx)->user);
+    if (x.sd->now < x.load_until)
+      return 1;
     if (x.song_wait && x.sd->now < x.song_until)
       return ++x.song_waits;
     if (!x.asked)
@@ -93,13 +98,20 @@ struct RbSide
   std::map<int32_t, uint64_t> read_at;
   uint32_t slow_us = 0;  // a drawn frame's extra
   int stall_at = 0, slow_clock = 0, slow_pc = 0, slow_peer_us = 0;
+  int load_at = 0;  // this frame asks for files that take 470 ms, the fifth after it for one of 110 ms
+  uint64_t load_until = 0;
   uint32_t stall_us = 300000;
+  int gain_every = 0;   // a Dolphin's game gains 12 ms on the clock in a frame in this many
+  int short_every = 0;  // 35 ms more in a frame in this many
   // pause / quit / sudden death test hooks
-  bool start_pulses = false, false_quit = false;
+  bool start_pulses = false, false_quit = false, pause_sim = false;
   int quit_at = 0, sd_at = 0, sd_real_tie = 0;
-  uint8_t paused = 0, prev_start = 0, sd_phase = 0;
-  int sd_wait = 0;
-  int false_quits = 0, false_starts = 0, false_sds = 0, sd_entered = 0, sd_on_guess = 0;
+  int pause_at = 0, pause_hold = 1, unpause_at = 0, lras_at = 0, runback_at = 0, false_lras_at = 0;
+  uint8_t paused = 0, prev_start = 0, sd_phase = 0, quit_op = 0;
+  int8_t pauser = -1;
+  int sd_wait = 0, pause_lock = 0, quit_frames = 0;
+  int false_quits = 0, false_starts = 0, false_unpauses = 0, false_runbacks = 0, false_sds = 0, sd_entered = 0,
+      sd_on_guess = 0;
   int32_t pause_frames = 0;
   std::vector<int> led_by;  // a Dolphin's frames ahead of the Wii, at each of its frames
   // Brawl Online's Dolphin (GameplaySession.cpp's HardTimeSync, UpdateTimeSync; GekkoNet's AdvantageHistory):
@@ -195,6 +207,25 @@ struct RbSide
       if (sd->s->local_slot == 1 && (sd->s->run.head % 37) == 9)
         pad[2] |= 0x10;
     }
+    if (pause_sim && sd && sd->s->phase == BO_PH_RUNNING && sd->s->local_slot == 1)
+    {
+      // Scripted joiner inputs placed on exact GekkoNet frame tf = head + delay (START=0x1000,
+      // LRAS=0x1160, RUNBACK L+R+Y=0x0860).
+      const int32_t tf = sd->s->run.head + sd->s->run.delay;
+      uint16_t b = 0;
+      if (pause_at && tf >= pause_at && tf < pause_at + pause_hold)
+        b |= 0x1000;
+      if (false_lras_at && tf == false_lras_at)
+        b |= 0x1960;
+      if (unpause_at && tf == unpause_at)
+        b |= 0x1000;
+      if (lras_at && tf == lras_at)
+        b |= 0x1160;
+      if (runback_at && tf == runback_at)
+        b |= 0x0860;
+      if (b)
+        pad[2] |= (uint8_t)(b >> 8), pad[3] |= (uint8_t)b;
+    }
   }
   State Now()
   {
@@ -211,7 +242,13 @@ struct RbSide
             paused,
             prev_start,
             sd_phase,
-            sd_wait};
+            m.At(RB_SESSION + 0x21D)[0],
+            m.At(RB_SESSION + 0x21E)[0],
+            quit_op,
+            pauser,
+            sd_wait,
+            pause_lock,
+            quit_frames};
   }
   // GekkoNet saves every frame: it goes back to the first one guessed wrong, and stays 7 ahead of a slow peer
   void EachSaved(BoSession& s)
@@ -250,16 +287,24 @@ struct RbSide
     x.false_sets += m.At(RB_RULE + 0x74)[0] && !x.kept.set;
     x.false_quits += (m.At(RB_OPI + 0x11B)[0] & 0x30) != 0 && !(x.kept.opi_flags & 0x30);
     x.false_starts += x.paused != x.kept.paused;
+    x.false_unpauses += x.kept.paused && !x.paused;
+    x.false_runbacks += m.At(RB_SESSION + 0x21E)[0] && !x.kept.quit_rb;
     x.false_sds += (m.At(RB_RINFO + 0xF)[0] > 1) && !(x.kept.rinfo_tied > 1);
     m.At(RB_RULE + 0x74)[0] = x.kept.set;
     m.Be32(RB_RULE + 0xE0, x.kept.timer);
     m.At(RB_RINFO + 0xF)[0] = x.kept.rinfo_tied;
     m.At(SC_MELEE + 0xD8)[0] = x.kept.scm_flags;
     m.At(RB_OPI + 0x11B)[0] = x.kept.opi_flags;
+    m.At(RB_SESSION + 0x21D)[0] = x.kept.quit_by;
+    m.At(RB_SESSION + 0x21E)[0] = x.kept.quit_rb;
     x.paused = x.kept.paused;
     x.prev_start = x.kept.prev_start;
     x.sd_phase = x.kept.sd_phase;
+    x.quit_op = x.kept.quit_op;
+    x.pauser = x.kept.pauser;
     x.sd_wait = x.kept.sd_wait;
+    x.pause_lock = x.kept.pause_lock;
+    x.quit_frames = x.kept.quit_frames;
     x.sd->g.Counters();
     return 1;
   }
@@ -343,6 +388,62 @@ struct RbSide
         ++pause_frames;
       }
     }
+    if (pause_sim)
+    {
+      // Brawl + PPOnline pause screen (online_match.cpp pponline_pauseResult): START enters pause
+      // (with a 10-frame entry lockout), freezes g_GameFrame.fc, ignores non-pauser; LRAS (0x1160)
+      // sets OPI_QUIT (0x30), SESSION quitBy and quitRunback (L+R+Y 0x0860 same-frame or within
+      // RUNBACK_LATE_FRAMES = 10), and holds paused until the session ends.
+      auto held = [&](int port) -> uint16_t {
+        return (uint16_t)((uint16_t)pads[port * BO_PAD_SIZE + 2] << 8 | pads[port * BO_PAD_SIZE + 3]);
+      };
+      const uint16_t h0 = held(0), h1 = held(1);
+      const uint8_t st = (uint8_t)(((h0 & 0x1000) ? 1 : 0) | ((h1 & 0x1000) ? 2 : 0));
+      if (!paused)
+      {
+        for (int p = 0; p < 2; ++p)
+        {
+          if ((st & (1 << p)) && !(prev_start & (1 << p)))
+          {
+            paused = 1;
+            pauser = (int8_t)p;
+            pause_lock = 10;
+            break;
+          }
+        }
+      }
+      else
+      {
+        --s.g.fc;
+        s.g.Counters();
+        ++pause_frames;
+        const uint16_t hp = held(pauser);
+        if (quit_op)
+        {
+          ++quit_frames;
+          if (!m.At(RB_SESSION + 0x21E)[0] && quit_frames <= 10 && (hp & 0x0860) == 0x0860)
+            m.At(RB_SESSION + 0x21E)[0] = 1;
+        }
+        else if (pause_lock > 0)
+        {
+          --pause_lock;
+        }
+        else if ((hp & 0x1160) == 0x1160)
+        {
+          quit_op = 1;
+          quit_frames = 0;
+          m.At(RB_OPI + 0x11B)[0] |= 0x30;
+          m.At(RB_SESSION + 0x21D)[0] = (uint8_t)(pauser + 1);
+          m.At(RB_SESSION + 0x21E)[0] = (hp & 0x0860) == 0x0860 ? 1 : 0;
+        }
+        else if ((hp & 0x1000) != 0)
+        {
+          paused = 0;
+          pauser = -1;
+        }
+      }
+      prev_start = st;
+    }
     if (quit_at && f >= quit_at)
       m.At(RB_OPI + 0x11B)[0] = 0x30;
     else if (false_quit && f < first_set_frame && wrong_stick)
@@ -396,7 +497,9 @@ struct RbSide
         m.At(RB_RINFO + 0xF)[0] = 1;
       }
     }
-    else if (!quit_at && (f >= first_set_frame ? (pads[BO_PAD_SIZE + 2] & 1) != 0 : wrong_stick))
+    else if (!quit_at && !pause_sim && (f >= first_set_frame ? (pads[BO_PAD_SIZE + 2] & 1) != 0 : wrong_stick))
+      m.At(RB_RULE + 0x74)[0] = 1;
+    else if (pause_sim && !paused && f >= first_set_frame && (pads[BO_PAD_SIZE + 2] & 1) != 0)
       m.At(RB_RULE + 0x74)[0] = 1;
     if ((int32_t)ran.size() <= f)
       ran.resize(f + 1);
@@ -407,6 +510,10 @@ struct RbSide
     extra_us = 0;
     if (stall_at && f == stall_at && !s.s->rerun)
       us += stall_us;
+    if (load_at && (f == load_at || f == load_at + 5) && !s.s->rerun)
+      load_until = s.now + (f == load_at ? 470000 : 110000);
+    if (short_every && f % short_every == 0 && f && !s.s->rerun)
+      us += 35000;
     if (slow_clock && f % slow_clock == 0 && !s.s->rerun)
       ++s.s->due;
     if (slow_peer_us && !pc && !s.s->rerun)
@@ -415,6 +522,8 @@ struct RbSide
     {
       PcPace(*s.s, f);
       led_by.push_back(s.s->run.head - other->s->run.head);
+      if (gain_every && f % gain_every == 0 && f)
+        s.s->due -= 12000;
       s.s->due += slow_pc;
     }
     us += LOGIC_US + r.below(LOGIC_MORE_US);
@@ -444,7 +553,8 @@ struct RbSide
     pend_done = gpu_free = std::max(start + gpu, start + draw + 400);
     pend_issue = start + draw;
     // the controller read for frame f - delay plays in f (one the delay grew over: the nearest)
-    pend_read = read_at.lower_bound(std::max(0, f - s.s->run.delay))->second;
+    const auto read = read_at.lower_bound(std::max(0, f - s.s->run.delay));
+    pend_read = read == read_at.end() ? s.now : read->second;  // (the first frame can run in the pass that starts the match)
   }
 };
 
@@ -454,7 +564,11 @@ struct RbTrouble
   uint32_t slow_us = 0;                    // a drawn frame's extra
   int fail_save_at = 0, fail_load_at = 0;  // that save or load does not work
   int stall_at = 0;                        // 300 ms pass in this frame
+  int wii_load_at = 0;                     // the host's frame that asks for Zelda's files, against a Dolphin
   int wii_stall_at = 0;                    // the host's frame that takes 560 ms (Zelda's files), against a Dolphin
+  int wii_short_every = 0;                 // a frame in this many takes the host 35 ms longer (Zelda's change), against a Dolphin
+  bool pc_gains = false;                   // ... and the PC's game gains 12 ms on the clock in it
+  bool late_pong = false;                  // a load held up one of the host's pongs for 0.8 s before the match
   int gone_at = 0;                         // switched off
   int slow_clock = 0;                      // a frame in this many takes 1 us more than the host's
   bool disc = false;                       // both games load something every second or so
@@ -506,13 +620,19 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     p.sides[i]->s->env.loading = RbSide::Loading;
     p.sides[i]->s->env.io_wait = RbSide::IoWait;
   }
+  if (w.late_pong)
+    p.h.s->peer.rtt.rtt_us = 180000, p.h.s->peer.rtt.last[0] = 800000;
   x[0].songs = w.songs;
   x[1].slow_us = w.slow_us;
   x[1].fail_save_at = w.fail_save_at;
   x[1].fail_load_at = w.fail_load_at;
   x[1].stall_at = w.stall_at;
   x[0].stall_at = w.wii_stall_at;
+  x[0].load_at = w.wii_load_at;
   x[0].stall_us = 560000;
+  x[0].short_every = w.wii_short_every;
+  x[1].gain_every = w.pc_gains ? w.wii_short_every : 0;
+  p.h.stale = w.wii_short_every && c.delay_us < 5000;
   x[1].slow_clock = w.slow_clock;
   x[1].slow_pc = w.slow_pc;
   x[1].slow_peer_us = w.slow_peer_us;
@@ -591,6 +711,18 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
                   mean(w.wii_stall_at + 600), mean(w.wii_stall_at + 1200), x[0].skipped);
     CHECKF(after < led + 2.5, "%s seed %u: the PC %.1f frames ahead after a stall, %.1f before", c.name, seed, after, led);
   }
+  if (w.pc && !w.gone_at && !w.fail_load_at && x[1].led_by.size() > 1000)
+  {
+    double sum = 0;
+    for (size_t i = 200; i < x[1].led_by.size(); ++i)
+      sum += x[1].led_by[i];
+    const double led = sum / (double)(x[1].led_by.size() - 200);
+    if (print)
+      std::printf("   %-34s the PC ahead by %.2f frames on average, went back %u times (at most %u), the Wii %u; pictures left out %d\n", c.name, led,
+                  p.j.s->rollbacks, (unsigned)p.j.s->deepest, p.h.s->rollbacks, x[0].skipped);
+    CHECKF(!w.pc_gains || p.j.s->rollbacks < 5, "%s seed %u: the PC went back %u times", c.name, seed, p.j.s->rollbacks);
+    CHECKF(!w.wii_short_every || (led < 1 && p.j.s->rollbacks < 230), "%s seed %u: the PC %.2f frames ahead, went back %u times", c.name, seed, led, p.j.s->rollbacks);
+  }
   if (w.gone_at || w.fail_load_at)
   {
     // the host plays no further than its guesses go, and ends as it does without rollback
@@ -602,13 +734,15 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     p.DumpOnFail(before);
     return;
   }
-  if (w.bad_from)  // the lead over a PC went up for it (where our delay did not do), and has come back down
+  if (w.late_pong)
+    CHECKF(p.h.s->wait_least == 1, "%s: input delay %d", c.name, p.h.s->wait_least);
+  if (w.bad_from)  // our delay went up for it (where it did not do), and has come back down
   {
-    CHECKF((seed != 1 || p.h.s->loose_need > 16) && p.h.s->run.adv_bias == p.h.s->lead_least, "%s seed %u: lead %d, at first %d, need %u",
-           c.name, seed, p.h.s->run.adv_bias, p.h.s->lead_least, p.h.s->loose_need);
+    CHECKF((seed != 1 || p.h.s->loose_need > 16) && p.h.s->run.delay == p.h.s->wait_least, "%s seed %u: input delay %d, at first %d, need %u",
+           c.name, seed, p.h.s->run.delay, p.h.s->wait_least, p.h.s->loose_need);
     if (print)
-      std::printf("   %-34s lead %d at the end, %d at first, %u windows of calm for the next\n", c.name, p.h.s->run.adv_bias,
-                  p.h.s->lead_least, p.h.s->loose_need);
+      std::printf("   %-34s input delay %d at the end, %d at first, %u windows of calm for the next\n", c.name, p.h.s->run.delay,
+                  p.h.s->wait_least, p.h.s->loose_need);
   }
   const size_t n = std::min(x[0].ran.size(), x[1].ran.size());
   size_t bad_pads = 0, bad_state = 0, first_bad = 0;
@@ -645,7 +779,7 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
                   s.deepest, s.reruns, shown, latency, x[i].false_sets);
     if (print && !i && w.songs)
       std::printf("   %-34s %d songs started, waited for them %d times 0.5 ms\n", "", x[0].songs_started, x[0].song_waits);
-    CHECKF(!w.pc || i || w.slow_pc || w.disc || w.sd_real_tie || c.dup >= 100 || (latency > 26 + 16.7 * s.run.delay && latency < 31 + 16.7 * s.run.delay),
+    CHECKF(!w.pc || i || w.slow_pc || w.disc || w.sd_real_tie || c.dup >= 100 || (latency > 26 + 16.7 * s.wait_least && latency < 31 + 16.7 * (s.wait_least + 2)),
            "%s seed %u: %.1f ms to the TV", c.name, seed, latency);
     CHECKF((s.run.guesses == 0) == (w.fail_save_at && i == 1), "%s: %s guesses %d", c.name, p.sides[i]->who, s.run.guesses);
     CHECKF(!w.disc || (x[i].reads > 20 && x[i].reads == x[1 - i].reads), "%s: %u files read, the other %u", c.name, x[i].reads,
@@ -664,11 +798,11 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
       CHECKF(std::fabs(fps - 1e6 / (1e6 / 59.94 + (w.slow_pc ? w.slow_pc : w.slow_peer_us))) < 0.5,
              "%s: %s %.2f frames a second (want %.2f)", c.name, p.sides[i]->who, fps,
              1e6 / (1e6 / 59.94 + (w.slow_pc ? w.slow_pc : w.slow_peer_us)));
-    if (!w.fail_save_at && !w.stall_at && !w.wii_stall_at && !w.disc && !w.slow_pc && !w.slow_peer_us && !w.sd_real_tie &&
+    if (!w.fail_save_at && !w.stall_at && !w.wii_stall_at && !w.wii_load_at && !w.disc && !w.slow_pc && !w.slow_peer_us && !w.sd_real_tie &&
         !w.quit_at && !w.start_pulses)
     {
-      CHECKF(fps > (c.loss < 5 && c.dup < 50 ? 59.7 : 58.0) && fps < 60.1, "%s seed %u: %.2f frames a second", c.name, seed, fps);
-      CHECKF(s.run.delay <= c.max_delay + (w.pc ? 1 : 0), "%s seed %u: input delay %d", c.name, seed, s.run.delay);
+      CHECKF(fps > (c.loss < 5 && c.dup < 50 ? 59.7 : 58.0) && fps < (w.pc_gains ? 60.3 : 60.1), "%s seed %u: %.2f frames a second", c.name, seed, fps);
+      CHECKF(s.run.delay <= (w.pc ? s.wait_least + 2 : c.max_delay), "%s seed %u: input delay %d", c.name, seed, s.run.delay);
       CHECKF(100.0 * s.guessed / s.run_frames <= c.max_guess_pct, "%s seed %u: %u of %u guessed", c.name, seed, s.guessed,
              s.run_frames);
       CHECKF(shown >= c.min_shown, "%s seed %u: %.1f%% of refreshes with a new picture", c.name, seed, shown);
@@ -700,7 +834,7 @@ void test_rollback()
   static const RbCase cases[] = {
       {"wired LAN: 0.3 ms, jitter 0.4", 300, 400, 0, 0, 3600, 0, 2, 97.0},
       {"good Wi-Fi: 1 ms, jitter 1.5, 1% loss", 1000, 1500, 1, 0, 3600, 0, 5, 97.5},
-      {"poor Wi-Fi: 2 ms, jitter 4, 2% loss", 2000, 4000, 2, 0, 3600, 0, 5, 96.5},
+      {"poor Wi-Fi: 2 ms, jitter 4, 2% loss", 2000, 4000, 2, 0, 3600, 1, 5, 98.0},
       {"near: 5 ms, jitter 2, 1% loss", 5000, 2000, 1, 0, 3600, 1, 9, 97.0},
       {"10 ms, jitter 4, 1% loss", 10000, 4000, 1, 0, 3600, 1, 9, 97.0},
       {"25 ms, jitter 8, 2% loss", 25000, 8000, 2, 0, 3600, 2, 10, 96.5},
@@ -723,7 +857,7 @@ void test_rollback()
   RollbackCase({"the joiner stalls for 300 ms", 1000, 1500, 1, 0, 3600, 1, 100, 0.0}, 1, true, w);
   w = {};
   w.fail_save_at = 20;
-  RollbackCase({"the joiner's 20th save fails", 2000, 4000, 3, 0, 3600, 9, 100, 0.0}, 1, true, w);
+  RollbackCase({"the joiner's 20th save fails", 2000, 9000, 15, 0, 3600, 9, 100, 0.0}, 1, true, w);
   w = {};
   w.disc = true;
   RollbackCase({"both load files, 10 ms", 10000, 4000, 1, 0, 3600, 9, 100, 0.0}, 1, true, w);
@@ -732,7 +866,7 @@ void test_rollback()
     RollbackCase({"both load files, 40 ms, 5% loss", 40000, 20000, 5, 5, 3600, 9, 100, 0.0}, seed, false, w);
   w.disc = false;
   w.fail_load_at = 3;
-  RollbackCase({"the joiner's 3rd load fails", 2000, 4000, 3, 0, 3600, 9, 100, 0.0}, 1, true, w);
+  RollbackCase({"the joiner's 3rd load fails", 2000, 9000, 15, 0, 3600, 9, 100, 0.0}, 1, true, w);
   // Brawl Online's Dolphin on the other side: guesses as well, but no messages to keep the pace together. (Near
   // ones: played by our session, it saves only when no guess is open, and on a far link one always is.)
   w = {};
@@ -755,10 +889,35 @@ void test_rollback()
     for (uint32_t seed = 1; seed <= 6; ++seed)
       RollbackCase(c, seed, seed == 1, w);
   w.wii_stall_at = 0;
+  w.wii_load_at = 1500;
+  static const RbCase loads[] = {
+      {"a PC: Zelda from the card, 1 ms", 1000, 1500, 1, 0, 3600, 0, 100, 0.0},
+      {"a PC: Zelda from the card, 15 ms", 15000, 4000, 1, 0, 3600, 0, 100, 0.0},
+  };
+  for (const auto& c : loads)
+    for (uint32_t seed = 1; seed <= 6; ++seed)
+      RollbackCase(c, seed, seed == 1, w);
+  w.wii_load_at = 0;
+  w.wii_short_every = 300;
+  static const RbCase shorts[] = {
+      {"a PC: we lose 35 ms every 5 s, 1 ms", 1000, 1500, 1, 0, 3600, 0, 100, 0.0},
+      {"a PC: we lose 35 ms every 5 s, 15 ms", 15000, 4000, 1, 0, 3600, 0, 100, 0.0},
+  };
+  for (const auto& c : shorts)
+    for (uint32_t seed = 1; seed <= 6; ++seed)
+      RollbackCase(c, seed, seed == 1, w);
+  w.pc_gains = true;
+  for (uint32_t seed = 1; seed <= 6; ++seed)
+    RollbackCase({"a PC: ... and it gains 12 ms, 1 ms", 1000, 1500, 1, 0, 3600, 0, 100, 0.0}, seed, seed == 1, w);
+  w.pc_gains = false;
+  w.wii_short_every = 0;
   w.bad_from = 600;
   for (uint32_t seed = 1; seed <= 6; ++seed)
     RollbackCase({"a PC: 45 ms more for 3 s", 5000, 3000, 1, 0, 6000, 0, 100, 0.0}, seed, seed == 1, w);
   w.bad_from = 0;
+  w.late_pong = true;
+  RollbackCase({"a PC: a pong of 0.8 s, 1 ms", 1000, 1500, 1, 0, 3600, 0, 5, 97.0}, 1, true, w);
+  w.late_pong = false;
   w.songs = 200;
   for (uint32_t seed = 1; seed <= 6; ++seed)
     RollbackCase({"a PC: songs change, 5 ms, jitter 3", 5000, 3000, 1, 0, 3600, 0, 10, 97.0}, seed, seed == 1, w);
@@ -862,4 +1021,413 @@ void test_rollback()
              q.j.s->run.delay == 2 && y[0].saves + y[1].saves == 0,
          "asked %d, guesses %d %d, delay %d %d", asked, q.h.s->run.guesses, q.j.s->run.guesses, q.h.s->run.delay,
          q.j.s->run.delay);
+
+  // Ranked + rollback (1): hold_back() for a slow peer must not count as our own lateness
+  // (own_late, behind, BO_CAUSE_SELF) in either Wii-vs-Wii or Wii-vs-PC; a truly slow local machine
+  // must still count as BO_CAUSE_SELF.
+  for (const int mode : {0, 1, 2})  // 0: slow Wii peer, 1: slow PC peer, 2: slow Wii host
+  {
+    const int b = g_failures;
+    const bool pc = mode == 1;
+    Pair r;
+    RbSide rx[2];
+    r.hc.ranked = r.jc.ranked = 1;
+    r.hc.input_delay = r.jc.input_delay = -1;
+    r.hc.rollback = 4;
+    r.jc.rollback = pc ? 7 : 4;
+    r.hc.patience_us = PATIENCE_US;
+    r.jc.patience_us = pc ? 0 : PATIENCE_US;
+    if (pc)
+    {
+      r.jc.input_delay = 2;
+      r.hc.no_lead = 1;  // Wii paces via hold_back() against slow PC
+    }
+    r.net.r = Rng(900 + mode);
+    r.net.delay_us = 1000;
+    r.net.jitter_us = 500;
+    r.net.loss_pct = 0;
+    r.Start();
+    for (int i = 0; i < 2; ++i)
+    {
+      rx[i].Attach(*r.sides[i], *r.sides[1 - i], 910 + mode * 10 + i);
+      rx[i].first_set_frame = 10000;
+      r.sides[i]->s->env.save = RbSide::Save;
+      r.sides[i]->s->env.load = RbSide::Load;
+      r.sides[i]->s->env.to_refresh = RbSide::ToRefresh;
+    }
+    rx[1].pc = rx[0].sees_pc = pc;
+    // Slow peer (mode 0/1) or slow host (mode 2) that runs slow in bursts (20 of every 32 frames at
+    // +5000 us -> ~50 fps average, peer.behind == 1) and recovers for 12 frames while the healthy
+    // side executes hold_back() with hold_step > LATE_US and pass_wait_us == 0.
+    const int slow_idx = mode == 2 ? 0 : 1;
+    int host_ever_behind = 0, joiner_ever_behind = 0;
+    r.sides[slow_idx]->on_running = [&](Side& s) {
+      rx[slow_idx].started = s.now;
+      rx[slow_idx].change_at = s.now + 1000 * S;
+    };
+    for (int i = 0; i < 2; ++i)
+    {
+      r.sides[i]->on_frame = [&, i](Side& s) {
+        if (i == slow_idx && s.s->phase == BO_PH_RUNNING && !s.s->rerun)
+        {
+          const int32_t f = s.s->run.frame - 1;
+          const int extra = (f % 32) == 0 ? 80000 : (f % 32) < 17 ? 4000 : 0;
+          if (pc && i == 1)
+            rx[1].slow_pc = extra;
+          else
+            rx[i].slow_peer_us = extra;
+        }
+        rx[i].Frame(s);
+        if (i == 0 && s.s->behind)
+          host_ever_behind = 1;
+        if (i == 1 && s.s->behind)
+          joiner_ever_behind = 1;
+      };
+    }
+    r.Run(T0 + 180 * S, [&] { return r.h.s->phase == BO_PH_ENDED && r.j.s->phase == BO_PH_ENDED; });
+    const BoSession &hs = *r.h.s, &js = *r.j.s;
+    CHECKF(hs.phase == BO_PH_ENDED && js.phase == BO_PH_ENDED && hs.quality_aborted && js.quality_aborted,
+           "mode %d: phases %d %d aborted %d %d", mode, hs.phase, js.phase, hs.quality_aborted, js.quality_aborted);
+    if (mode != 2)
+    {
+      CHECKF(hs.held_us > 500000, "mode %d: host never held back enough (held_us %u)", mode, hs.held_us);
+      CHECKF(hs.own_late == 0 && !host_ever_behind && hs.quality_cause == BO_CAUSE_PEER,
+             "mode %d: healthy host blamed self: own_late %u ever_behind %d cause %u (held %u ms, peer behind %u)",
+             mode, hs.own_late, host_ever_behind, hs.quality_cause, hs.held_us / 1000, hs.peer.behind);
+      CHECKF(js.quality_cause == BO_CAUSE_SELF, "mode %d: slow peer cause %u (want SELF)", mode, js.quality_cause);
+    }
+    else
+    {
+      CHECKF(hs.own_late > 100 && host_ever_behind && hs.quality_cause == BO_CAUSE_SELF,
+             "mode 2: slow host own_late %u ever_behind %d cause %u (want SELF)", hs.own_late, host_ever_behind,
+             hs.quality_cause);
+      CHECKF(js.own_late == 0 && !joiner_ever_behind && js.quality_cause == BO_CAUSE_PEER,
+             "mode 2: healthy joiner blamed self: own_late %u ever_behind %d cause %u", js.own_late, joiner_ever_behind,
+             js.quality_cause);
+    }
+    std::printf("   Ranked hold_back mode %d: host own_late %u ever_behind %d cause %u (held %u ms), joiner own_late %u cause %u\n",
+                mode, hs.own_late, host_ever_behind, hs.quality_cause, hs.held_us / 1000, js.own_late, js.quality_cause);
+    r.DumpOnFail(b);
+  }
+
+  // Ranked + rollback (2): after !go_back() fails locally in game 1, the restarted game plays without
+  // rollback (on both sides for 2 Wiis; on the Wii with lead for Wii vs PC, no protocol change), and
+  // game 2 turns rollback back on.
+  for (const bool pc : {false, true})
+  {
+    const int b = g_failures;
+    Pair r;
+    RbSide rx[2];
+    r.hc.ranked = r.jc.ranked = 1;
+    r.hc.input_delay = r.jc.input_delay = -1;
+    r.hc.rollback = 4;
+    r.jc.rollback = pc ? 7 : 4;
+    r.hc.patience_us = PATIENCE_US;
+    r.jc.patience_us = pc ? 0 : PATIENCE_US;
+    if (pc)
+      r.jc.input_delay = 2;
+    r.net.r = Rng(pc ? 952 : 951);
+    r.net.delay_us = 2000;
+    r.net.jitter_us = 15000;
+    r.net.loss_pct = 5;
+    r.Start();
+    static int arm_calls[2];
+    arm_calls[0] = arm_calls[1] = 0;
+    uint32_t exited_match[2] = {0, 0};
+    int seen_guesses[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+    int seen_paced[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+    int seen_restore[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+    int seen_arm_after[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+    int saves_before_m1[2] = {0, 0}, saves_after_m1[2] = {0, 0};
+    int adv_m1_host = 0;
+    for (int i = 0; i < 2; ++i)
+    {
+      rx[i].Attach(*r.sides[i], *r.sides[1 - i], 960 + (pc ? 10 : 0) + i);
+      rx[i].first_set_frame = 2000;
+      r.sides[i]->s->env.save = RbSide::Save;
+      r.sides[i]->s->env.load = RbSide::Load;
+      r.sides[i]->s->env.to_refresh = RbSide::ToRefresh;
+      r.sides[i]->s->env.arm = [](void* ctx) {
+        const int slot = static_cast<Side*>(ctx)->me;
+        ++arm_calls[slot];
+        return 1;
+      };
+      r.sides[i]->on_frame = [&, i](Side& s) {
+        BoSession& bs = *s.s;
+        if (bs.phase == BO_PH_RUNNING && bs.match_index < 3 && seen_guesses[bs.match_index][i] < 0)
+        {
+          seen_guesses[bs.match_index][i] = bs.run.guesses;
+          seen_paced[bs.match_index][i] = bs.paced;
+          seen_restore[bs.match_index][i] = bs.setup.restore.valid;
+          seen_arm_after[bs.match_index][i] = arm_calls[i];
+          if (bs.match_index == 1)
+          {
+            saves_before_m1[i] = rx[i].saves;
+            if (i == 0)
+              adv_m1_host = bs.run.adv_bias;
+          }
+        }
+        if (bs.phase == BO_PH_RUNNING && bs.match_index == 0 && bs.run.frame >= 40 && i == (pc ? 0 : 1) &&
+            !rx[i].fail_load_at)
+          rx[i].fail_load_at = rx[i].loads + 1;
+        rx[i].Frame(s);
+        if (s.g.scene == Game::MELEE && bs.phase == BO_PH_CONNECTED && bs.match_index > exited_match[i] &&
+            bs.match_index <= 3)
+        {
+          if (bs.match_index == 2)
+            saves_after_m1[i] = rx[i].saves;
+          exited_match[i] = bs.match_index;
+          s.g.SetScene(Game::MENU);
+          s.g.fc = 0;
+          s.g.Counters();
+          s.g.img->At(RB_RULE + 0x74)[0] = 0;
+          s.menu_left = s.menu_frames;
+          s.ran = 0;
+          s.countdown_pads.clear();
+          rx[i].started = rx[i].ended = 0;
+          rx[i].ran.clear();
+          rx[i].read_at.clear();
+          rx[i].gpu_free = rx[i].pend_done = rx[i].pend_issue = rx[i].last_refresh = 0;
+          rx[i].first_set_frame = 200;
+        }
+        BoLobby v;
+        bo_session_lobby(&bs, &v);
+        if (s.g.scene == Game::MENU && bs.phase == BO_PH_CONNECTED && bs.lock.game != v.game && bs.match_index < 3)
+          LockFor(s, v.game, i ? 0x15 : 0x09);
+      };
+    }
+    rx[1].pc = rx[0].sees_pc = pc;
+    LockFor(r.h, 1, 0x09);
+    LockFor(r.j, 1, 0x15);
+    r.Run(T0 + 300 * S, [&] { return exited_match[0] >= 3 && exited_match[1] >= 3; });
+    CHECKF(exited_match[0] == 3 && exited_match[1] == 3, "pc=%d: matches finished %u/%u (phases %d/%d)", pc,
+           exited_match[0], exited_match[1], r.h.s->phase, r.j.s->phase);
+    CHECKF(r.h.s->session_desyncs == 1 && r.j.s->session_desyncs == 1 && !r.h.s->desync_cancelled,
+           "pc=%d: desyncs %u/%u cancelled %u", pc, r.h.s->session_desyncs, r.j.s->session_desyncs,
+           r.h.s->desync_cancelled);
+    // Match 0: rollback on (both sides). Match 1 (restarted game): rollback OFF (both Wiis, or Wii vs PC).
+    // Match 2 (next game): rollback back ON.
+    CHECKF(seen_guesses[0][0] == 1 && seen_guesses[0][1] == 1, "pc=%d: m0 guesses %d/%d", pc, seen_guesses[0][0],
+           seen_guesses[0][1]);
+    CHECKF(seen_restore[1][0] == 1 && seen_restore[1][1] == 1, "pc=%d: m1 restore %d/%d", pc, seen_restore[1][0],
+           seen_restore[1][1]);
+    CHECKF(seen_guesses[1][0] == 0 && (pc || seen_guesses[1][1] == 0), "pc=%d: m1 guesses %d/%d (want 0)", pc,
+           seen_guesses[1][0], seen_guesses[1][1]);
+    CHECKF(seen_paced[1][0] == 0 && (pc || seen_paced[1][1] == 0), "pc=%d: m1 paced %d/%d", pc, seen_paced[1][0],
+           seen_paced[1][1]);
+    CHECKF(saves_after_m1[0] == saves_before_m1[0] && (pc || saves_after_m1[1] == saves_before_m1[1]),
+           "pc=%d: m1 saves %d->%d / %d->%d", pc, saves_before_m1[0], saves_after_m1[0], saves_before_m1[1],
+           saves_after_m1[1]);
+    const int failed_side = pc ? 0 : 1;
+    CHECKF(seen_arm_after[1][failed_side] == seen_arm_after[0][failed_side],
+           "pc=%d: failed side armed again in m1 (%d -> %d)", pc, seen_arm_after[0][failed_side],
+           seen_arm_after[1][failed_side]);
+    if (pc)
+      CHECKF(adv_m1_host >= 2, "pc=1: m1 Wii lockstep lead %d (want >= 2)", adv_m1_host);
+    CHECKF(seen_restore[2][0] == 0 && seen_restore[2][1] == 0 && seen_guesses[2][0] == 1 && seen_guesses[2][1] == 1,
+           "pc=%d: m2 restore %d/%d guesses %d/%d", pc, seen_restore[2][0], seen_restore[2][1], seen_guesses[2][0],
+           seen_guesses[2][1]);
+    std::printf("   Ranked !go_back restart (pc=%d): m0 guesses %d/%d, m1 guesses %d/%d (lead %d), m2 guesses %d/%d\n",
+                pc, seen_guesses[0][0], seen_guesses[0][1], seen_guesses[1][0], seen_guesses[1][1], adv_m1_host,
+                seen_guesses[2][0], seen_guesses[2][1]);
+    r.DumpOnFail(b);
+  }
+
+  // ---- pause, unpause, L+R+A+START quit, salty runback, disconnect during pause/quit ----
+  struct PauseCfg
+  {
+    const char* name;
+    bool pc;
+    bool quit_loses;
+    int pause_at, pause_hold, unpause_at, lras_at, runback_at, false_lras_at;
+    int spike_at, spike_len, spike_us;
+    int leave_at, gone_at;
+    int first_set;
+    const char* want_end;  // "game set", "quit", or nullptr (disconnect/leave)
+    uint8_t want_res_end;  // BO_END_*
+    bool want_false_unpause, want_false_quit, want_false_runback;
+  };
+  auto RunPause = [](const PauseCfg& c, uint32_t seed) {
+    const int before = g_failures;
+    Pair p;
+    RbSide x[2];
+    p.hc.input_delay = p.jc.input_delay = -1;
+    p.hc.rollback = 4;
+    p.jc.rollback = c.pc ? 7 : 4;
+    p.hc.patience_us = PATIENCE_US;
+    p.jc.patience_us = c.pc ? 0 : PATIENCE_US;
+    p.hc.anyone_picks = p.jc.anyone_picks = 1;
+    p.hc.alternate_stages = p.jc.alternate_stages = 1;
+    p.hc.ranked = p.jc.ranked = c.quit_loses ? 1 : 0;
+    if (c.pc)
+      p.jc.input_delay = 2;
+    p.net.r = Rng(seed * 91 + 7);
+    p.net.delay_us = 3000;
+    p.net.jitter_us = 3000;
+    p.net.loss_pct = 1;
+    p.Start();
+    for (int i = 0; i < 2; ++i)
+    {
+      x[i].Attach(*p.sides[i], *p.sides[1 - i], seed * 13 + i);
+      x[i].first_set_frame = c.first_set;
+      x[i].pause_sim = true;
+      x[i].pause_at = c.pause_at;
+      x[i].pause_hold = c.pause_hold;
+      x[i].unpause_at = c.unpause_at;
+      x[i].lras_at = c.lras_at;
+      x[i].runback_at = c.runback_at;
+      x[i].false_lras_at = c.false_lras_at;
+      p.sides[i]->s->env.save = RbSide::Save;
+      p.sides[i]->s->env.load = RbSide::Load;
+      p.sides[i]->s->env.music = RbSide::Music;
+      p.sides[i]->s->env.to_refresh = RbSide::ToRefresh;
+      p.sides[i]->s->env.loading = RbSide::Loading;
+      p.sides[i]->s->env.io_wait = RbSide::IoWait;
+      p.sides[i]->s->env.mem.r.session = RB_SESSION;
+    }
+    x[1].pc = x[0].sees_pc = c.pc;
+    auto LockStage = [](Side& sd, uint8_t kind, uint16_t stage) {
+      BoLock l{};
+      l.ready = 1;
+      l.css = l.kind = kind;
+      l.costume = 1;
+      l.stage = stage;
+      l.game = 1;
+      l.team = BO_NO_TEAM;
+      bo_session_set_lock(sd.s.get(), &l);
+    };
+    LockStage(p.h, 0x09, 0x03);
+    LockStage(p.j, 0x15, 0x03);
+    bool left = false;
+    p.Run(T0 + 90 * S, [&] {
+      if (c.spike_at)
+      {
+        const int32_t h = p.h.s->run.head;
+        p.net.delay_us = 3000 + (h >= c.spike_at && h < c.spike_at + c.spike_len ? (uint32_t)c.spike_us : 0u);
+      }
+      if (c.leave_at && !left && p.j.s->phase == BO_PH_RUNNING && p.j.s->run.head >= c.leave_at)
+      {
+        bo_session_stop(p.j.s.get());
+        left = true;
+      }
+      if (c.gone_at && p.j.s->phase == BO_PH_RUNNING && p.j.s->run.head >= c.gone_at)
+        p.j.active = false;
+      return x[0].ended && (x[1].ended || !p.j.active || left);
+    });
+    if (c.leave_at)
+    {
+      const BoSession& hs = *p.h.s;
+      CHECKF(left && x[0].ended && hs.phase == BO_PH_ENDED && hs.disconnected && !hs.desynced &&
+                 hs.counter_moved > 0 && hs.run.head <= hs.run.sure + 4,
+             "%s: phase %d disc %d desync %d moved %u head %d sure %d", c.name, hs.phase, hs.disconnected,
+             hs.desynced, hs.counter_moved, hs.run.head, hs.run.sure);
+      std::printf("   %-44s host ended cleanly while paused at frame %d (moved %u)\n", c.name, hs.run.head,
+                  hs.counter_moved);
+      p.DumpOnFail(before);
+      return;
+    }
+    if (c.gone_at)
+    {
+      const BoSession& hs = *p.h.s;
+      CHECKF(x[0].ended && !std::strcmp(hs.end_reason, "quit") && hs.phase == BO_PH_CONNECTED && !hs.desynced &&
+                 hs.loose && hs.result.end == BO_END_QUIT && hs.result.quitter == 1,
+             "%s: end '%s' phase %d desync %d loose %u res %u quitter %u", c.name, hs.end_reason, hs.phase,
+             hs.desynced, hs.loose, hs.result.end, hs.result.quitter);
+      std::printf("   %-44s host finished quit tail via loose=1 at frame %d (quitter P%u)\n", c.name, hs.run.head,
+                  hs.result.quitter + 1u);
+      p.DumpOnFail(before);
+      return;
+    }
+    const size_t n = std::min(x[0].ran.size(), x[1].ran.size());
+    const int32_t set = std::max(p.h.s->game_set_frame, 0);
+    size_t bad_pads = 0, bad_state = 0;
+    for (size_t f = 0; f < n && (int32_t)f <= set; ++f)
+    {
+      bad_pads += x[0].ran[f].pads != x[1].ran[f].pads;
+      bad_state += x[0].ran[f].state != x[1].ran[f].state;
+    }
+    CHECKF(x[0].ended && x[1].ended && !bad_pads && !bad_state, "%s: ended %d/%d bad_pads %zu bad_state %zu", c.name,
+           x[0].ended != 0, x[1].ended != 0, bad_pads, bad_state);
+    for (int i = 0; i < 2; ++i)
+    {
+      const BoSession& s = *p.sides[i]->s;
+      CHECKF(!std::strcmp(s.end_reason, c.want_end) && s.game_set_frame == p.h.s->game_set_frame && !s.desynced &&
+                 s.redo_differ == 0 && s.counter_moved > 0,
+             "%s %s: end '%s' (want '%s') set %d/%d desync %u redo %u moved %u", c.name, p.sides[i]->who, s.end_reason,
+             c.want_end, s.game_set_frame, p.h.s->game_set_frame, s.desynced, s.redo_differ, s.counter_moved);
+      CHECKF(s.result_seq == 1 && s.result.end == c.want_res_end, "%s %s: result_seq %u end %u (want %u)", c.name,
+             p.sides[i]->who, s.result_seq, s.result.end, c.want_res_end);
+      BoLobby v;
+      bo_session_lobby(&s, &v);
+      if (c.want_res_end == BO_END_QUIT)
+      {
+        const uint8_t want_win = c.quit_loses ? 0 : 0xFF;
+        CHECKF(s.result.quitter == 1 && s.result.winner == want_win && !v.setup,
+               "%s %s: quitter %u winner %u (want %u) setup %p", c.name, p.sides[i]->who, s.result.quitter,
+               s.result.winner, want_win, (const void*)v.setup);
+      }
+      else if (c.want_res_end == BO_END_RUNBACK)
+      {
+        CHECKF(s.result.quitter == 1 && s.result.winner == 0xFF && v.setup && v.setup->game == 2,
+               "%s %s: quitter %u winner %u setup %p game %u", c.name, p.sides[i]->who, s.result.quitter,
+               s.result.winner, (const void*)v.setup, v.setup ? v.setup->game : 0u);
+      }
+    }
+    if (c.want_false_unpause)
+      CHECKF(x[0].false_unpauses > 0, "%s: expected host wrong-guess unpause undone", c.name);
+    if (c.want_false_quit)
+      CHECKF(x[0].false_quits > 0, "%s: expected host wrong-guess LRAS undone", c.name);
+    if (c.want_false_runback)
+      CHECKF(x[0].false_runbacks > 0 && p.h.g.img->At(RB_SESSION + 0x21D)[0] == 0 &&
+                 p.h.g.img->At(RB_SESSION + 0x21E)[0] == 0,
+             "%s: expected host wrong-guess runback undone (cnt %d, quitBy %u, quitRb %u)", c.name, x[0].false_runbacks,
+             p.h.g.img->At(RB_SESSION + 0x21D)[0], p.h.g.img->At(RB_SESSION + 0x21E)[0]);
+    std::printf("   %-44s host rb %u, fc %u/%u (paused %d), false u/q/rb %d/%d/%d\n", c.name, p.h.s->rollbacks,
+                p.h.g.fc, p.j.g.fc, x[0].pause_frames, x[0].false_unpauses, x[0].false_quits, x[0].false_runbacks);
+    p.DumpOnFail(before);
+  };
+  static const PauseCfg pause_cases[] = {
+      // 1. Sustained 180-frame pause + unpause across spike -> game set
+      {"pause(1): 3s pause + unpause (2 Wii)", false, false, 300, 1, 480, 0, 0, 0, 478, 8, 60000, 0, 0, 800,
+       "game set", BO_END_GAME_SET, false, false, false},
+      {"pause(1): 3s pause + unpause (PC)", true, false, 300, 1, 480, 0, 0, 0, 478, 8, 60000, 0, 0, 800, "game set",
+       BO_END_GAME_SET, false, false, false},
+      // 2. Wrong-guess unpause while genuinely paused undone -> real unpause -> game set
+      {"pause(2): wrong-guess unpause (2 Wii)", false, false, 300, 11, 420, 0, 0, 0, 309, 6, 55000, 0, 0, 700,
+       "game set", BO_END_GAME_SET, true, false, false},
+      {"pause(2): wrong-guess unpause (PC)", true, false, 300, 11, 420, 0, 0, 0, 309, 6, 55000, 0, 0, 700, "game set",
+       BO_END_GAME_SET, true, false, false},
+      // 3. Real pause -> L+R+A+START quit (Direct and Ranked quit_loses)
+      {"pause(3): LRAS quit Direct (2 Wii)", false, false, 300, 1, 0, 360, 0, 0, 358, 6, 55000, 0, 0, 900, "quit",
+       BO_END_QUIT, false, false, false},
+      {"pause(3): LRAS quit Direct (PC)", true, false, 300, 1, 0, 360, 0, 0, 358, 6, 55000, 0, 0, 900, "quit",
+       BO_END_QUIT, false, false, false},
+      {"pause(3): LRAS quit Ranked (PC)", true, true, 300, 1, 0, 360, 0, 0, 358, 6, 55000, 0, 0, 900, "quit",
+       BO_END_QUIT, false, false, false},
+      // 4. Pause -> Salty Runback (same-frame L+R+A+Y+START, and late L+R+Y 5 frames after LRAS)
+      {"pause(4): salty runback same-frame (2 Wii)", false, false, 300, 1, 0, 360, 360, 0, 358, 6, 55000, 0, 0, 900,
+       "quit", BO_END_RUNBACK, false, false, false},
+      {"pause(4): salty runback same-frame (PC)", true, false, 300, 1, 0, 360, 360, 0, 358, 6, 55000, 0, 0, 900, "quit",
+       BO_END_RUNBACK, false, false, false},
+      {"pause(4): salty runback Y+5 late (2 Wii)", false, false, 300, 1, 0, 360, 365, 0, 0, 0, 0, 0, 0, 900, "quit",
+       BO_END_RUNBACK, false, false, false},
+      {"pause(4): salty runback Y+5 late (PC)", true, false, 300, 1, 0, 360, 365, 0, 0, 0, 0, 0, 0, 900, "quit",
+       BO_END_RUNBACK, false, false, false},
+      // 5. Wrong-guess L+R+A+Y+START while paused undone (SESSION restored), then unpause -> game set
+      {"pause(5): wrong-guess LRAS+Y undone (2 Wii)", false, false, 300, 1, 420, 0, 0, 310, 308, 7, 55000, 0, 0, 700,
+       "game set", BO_END_GAME_SET, false, true, true},
+      {"pause(5): wrong-guess LRAS+Y undone (PC)", true, false, 300, 1, 420, 0, 0, 310, 305, 10, 55000, 0, 0, 700,
+       "game set", BO_END_GAME_SET, false, true, true},
+      // 6. Peer leaves during sustained pause; peer drops during 19-frame quit tail (past RUNBACK_LATE_FRAMES)
+      {"pause(6): peer leaves while paused (2 Wii)", false, false, 300, 1, 0, 0, 0, 0, 0, 0, 0, 380, 0, 900, nullptr,
+       0, false, false, false},
+      {"pause(6): peer leaves while paused (PC)", true, false, 300, 1, 0, 0, 0, 0, 0, 0, 0, 380, 0, 900, nullptr, 0,
+       false, false, false},
+      {"pause(6): peer drops in quit tail (2 Wii)", false, false, 300, 1, 0, 360, 0, 0, 0, 0, 0, 0, 372, 900, "quit",
+       BO_END_QUIT, false, false, false},
+      {"pause(6): peer drops in quit tail (PC)", true, false, 300, 1, 0, 360, 0, 0, 0, 0, 0, 0, 372, 900, "quit",
+       BO_END_QUIT, false, false, false},
+  };
+  for (uint32_t idx = 0; idx < sizeof(pause_cases) / sizeof(pause_cases[0]); ++idx)
+    RunPause(pause_cases[idx], 2000 + idx);
 }

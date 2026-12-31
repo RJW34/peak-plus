@@ -264,6 +264,8 @@ struct Side
   uint64_t pass_us = FRAME_US;  // a loop pass that ran (a slow machine's are longer)
   int behind_sent = 0;          // state messages that said "behind": true
   bool active = true;       // a machine that is not running neither sends nor receives
+  bool stale = false;       // what comes during a pass of over 1.5 frames is seen one look too late (a Wii's requests came back empty)
+  std::vector<Datagram> unseen;
   std::vector<std::string> log;
   int leaves = 0, misdirected = 0;
   std::vector<std::string> leave_texts;
@@ -348,6 +350,11 @@ struct Side
   void Recv(const Datagram& d, uint64_t t)
   {
     now = t;
+    if (stale && pass_us > FRAME_US * 3 / 2)
+    {
+      unseen.push_back(d);
+      return;
+    }
     bo_session_recv(s.get(), d.ip, d.port, d.d.data(), (uint32_t)d.d.size(), t);
     Note(t);
   }
@@ -368,6 +375,9 @@ struct Side
       return BO_RUN;
     }
     r = bo_session_loop_top(s.get(), t);
+    for (const Datagram& d : unseen)
+      bo_session_recv(s.get(), d.ip, d.port, d.d.data(), (uint32_t)d.d.size(), t);
+    unseen.clear();
     Note(t);
     if (r == BO_WAIT)
       return BO_WAIT;

@@ -78,7 +78,7 @@ void snapOpen();
 // Leaves out the pages only a draw has written: no logic reads what a draw writes, and the next draw
 // writes it again. The caller says when each draw starts and ends (snapDraw).
 void snapLogicOnly(bool on);
-void snapDraw(bool end);
+extern "C" void snapDraw(bool end);
 
 // For checking: the pages of the last capture or restore that differ from their copy, over the state's
 // bytes (right after it, before the game runs on).

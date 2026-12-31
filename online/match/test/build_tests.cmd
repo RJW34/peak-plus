@@ -14,7 +14,7 @@ rem (variable names carry S2: vcvars' winsdk.bat uses MATCH for itself)
 set S2TEST=%~dp0
 set S2MATCH=%S2TEST%..
 set S2ONLINE=%S2TEST%..\..
-set S2UP=%S2TEST%..\..\..\upstream\brawlonline.net
+if "%S2UP%"=="" set S2UP=%S2TEST%..\..\..\upstream\brawlonline.net
 set S2GK=%S2UP%\dolphin\Source\Core\Core\Brawlback\include\gekkonet\GekkoLib
 if "%S2OUT%"=="" set S2OUT=C:\t\s2
 if exist "%S2OUT%\obj\upstream_fns.obj" del "%S2OUT%\obj\upstream_fns.obj"
