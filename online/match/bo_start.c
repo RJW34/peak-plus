@@ -770,6 +770,8 @@ void bo_holds_after_countdown(uint8_t pad[BO_PAD_SIZE], uint16_t hold, uint32_t 
 #define FT_ENTRIES_PTR 0x80624780u
 #define FT_ENTRY_COUNT 0x80624784u
 #define FT_ENTRY_SIZE 0x244u
+#define OWNER_LEDGE_GRABS 0x8F0u
+#define SESSION_LEDGE_GRAB_LIMIT 0x2E9u
 #define MODE_MELEE_SIZE_READ 0x320u /* MODE_MELEE_SIZE: ReadFighterFields needs the whole struct mapped */
 
 /* zlib's CRC-32 register fed one host-order (little-endian) word: XOR it in, step 32 bits */
@@ -783,7 +785,7 @@ static uint32_t crc_word(uint32_t crc, uint32_t v)
 }
 
 /* ReadFighterFields (GR:287-360): per player {instance, damage, stocks, x, y, status} */
-static void fighter_fields(const BoMem *m, uint32_t ft[4][6])
+static void fighter_fields(const BoMem *m, uint32_t ft[4][6], uint32_t grabs[4])
 {
 	uint32_t ports = 0, players = 0, count, entries, mm, seen = 0, k, p, i;
 	const uint8_t *mmp;
@@ -791,6 +793,8 @@ static void fighter_fields(const BoMem *m, uint32_t ft[4][6])
 		for (i = 0; i < 6; ++i)
 			ft[p][i] = 0;
 		ft[p][0] = 0xFF;
+		if (grabs)
+			grabs[p] = 0;
 	}
 	/* ReadFighterFields: only the match's own entries (the first n, n the setup's players) */
 	if (ptr32(m, FT_ENTRIES_PTR, &entries)) {
@@ -821,6 +825,8 @@ static void fighter_fields(const BoMem *m, uint32_t ft[4][6])
 			if (ptr32(m, entry + 0x28, &owner) && ptr32(m, owner, &data)) {
 				ft[player][1] = u32_or0(m, data + 0x24);
 				ft[player][2] = u32_or0(m, data + 0x34);
+				if (grabs)
+					grabs[player] = u32_or0(m, data + OWNER_LEDGE_GRABS);
 			}
 			if (ft[player][0] < 4 && ptr32(m, entry + 0x34 + 8 * ft[player][0], &fighter) &&
 			    ptr32(m, fighter + 0x60, &acc) && ptr32(m, acc + 0xD8, &en)) {
@@ -838,7 +844,7 @@ static void fighter_fields(const BoMem *m, uint32_t ft[4][6])
 static uint32_t checksum(const BoMem *m, uint32_t parts[5], uint32_t ft[4][6])
 {
 	uint32_t p, i, fighters = ~0u, crc, frame, rng[3];
-	fighter_fields(m, ft);
+	fighter_fields(m, ft, 0);
 	for (p = 0; p < 4; ++p) {
 		for (i = 0; i < 6; ++i)
 			fighters = crc_word(fighters, ft[p][i]);
@@ -885,16 +891,27 @@ static int32_t float_order(uint32_t b)
 	return (b & 0x80000000u) ? -(int32_t)(b & 0x7FFFFFFFu) : (int32_t)b;
 }
 
-uint8_t bo_game_winner(const BoMem *m, uint32_t ports, uint32_t damage[4], uint32_t stocks[4])
+uint8_t bo_game_winner(const BoMem *m, uint32_t ports, int sd_stage, uint32_t damage[4], uint32_t stocks[4])
 {
-	uint32_t ft[4][6], gg, mm, info, a, b, p;
-	uint8_t place[4] = {0, 0, 0, 0};
-	const uint8_t *mmp, *res;
+	uint32_t ft[4][6], grabs[4], gg, mm, info, a, b, p;
+	uint8_t place[4] = {0, 0, 0, 0}, over = 0;
+	const uint8_t *mmp, *res, *lim;
 	int32_t sa, sb, da, db;
-	fighter_fields(m, ft);
-	for (p = 0; damage && p < 4; ++p) {
-		damage[p] = ft[p][1];
-		stocks[p] = ft[p][2];
+	int oa, ob;
+	fighter_fields(m, ft, grabs);
+	for (p = 0; p < 4; ++p) {
+		if (damage)
+			damage[p] = ft[p][1];
+		if (stocks)
+			stocks[p] = ft[p][2];
+	}
+	/* CheckLedgeGrabs (GS:5479-5493): stock time-out (not sudden death) under SESSION's limit */
+	if (!sd_stage && m->r.session && (lim = rp(m, m->r.session + SESSION_LEDGE_GRAB_LIMIT, 1)) != 0 &&
+	    *lim != 0 && bo_stock_timeout(m)) {
+		for (p = 0; p < 4; ++p) {
+			if ((ports & (1u << p)) && grabs[p] > *lim)
+				over |= (uint8_t)(1u << p);
+		}
 	}
 	/* ReadScorePlaces (GS:5316-5345): on the clock (not stock, gmGlobalModeMelee +0x09's top 3
 	 * bits), each port's place by the game's score (gmResultInfo, GameGlobal +0x18) */
@@ -917,6 +934,10 @@ uint8_t bo_game_winner(const BoMem *m, uint32_t ports, uint32_t damage[4], uint3
 	sb = (int32_t)ft[b][2];
 	da = float_order(ft[a][1]);
 	db = float_order(ft[b][1]);
+	oa = (over >> a) & 1;
+	ob = (over >> b) & 1;
+	if (oa != ob)
+		return (uint8_t)(oa ? b : a);
 	if (place[a] && place[b] && place[a] != place[b])
 		return (uint8_t)(place[a] < place[b] ? a : b);
 	if (sa != sb)
@@ -969,6 +990,20 @@ int bo_sudden_death_follows(const BoMem *m)
 	return (r[2] != 0 ? r[0x10] : r[0xF]) > 1;
 }
 
+int bo_clear_sudden_death_tie(const BoMem *m)
+{
+	uint32_t scene, rule, info;
+	const uint8_t *r;
+	uint8_t *p;
+	if (!m->w || !melee_scene(m, &scene) || !ptr32(m, scene + SCM_OPERATOR_RULE_MELEE, &rule) ||
+	    !ptr32(m, rule + OPR_RESULT_INFO, &info) || !(r = rp(m, info, 0x11)))
+		return 0;
+	if (!(p = m->w(m->r.ctx, info + (r[2] != 0 ? 0x10u : 0x0Fu), 1)))
+		return 0;
+	*p = 1;
+	return 1;
+}
+
 int bo_scene_shows_game_set(const BoMem *m)
 {
 	uint32_t scene;
@@ -979,6 +1014,17 @@ int bo_scene_shows_game_set(const BoMem *m)
 
 #define MM_TIME_LIMIT 0x20u
 #define OPR_REMAINING_FRAMES 0xE0u
+
+int bo_stock_timeout(const BoMem *m)
+{
+	uint32_t scene, mm, limit, rule, left;
+	const uint8_t *mmp;
+	if (!melee_scene(m, &scene) || !mode_melee(m, &mm) || !(mmp = rp(m, mm, MODE_MELEE_SIZE_READ)) ||
+	    (mmp[0x09] >> 5) != 1 || !rd32(m, mm + MM_TIME_LIMIT, &limit) || (int32_t)limit <= 0)
+		return 0;
+	return ptr32(m, scene + SCM_OPERATOR_RULE_MELEE, &rule) &&
+	       rd32(m, rule + OPR_REMAINING_FRAMES, &left) && left == 0;
+}
 
 uint32_t bo_remaining_frames(const BoMem *m)
 {

@@ -291,7 +291,7 @@ static void end(const BoSession *s, const char *reason)
 	const int game_set = !strcmp(reason, "game set"), quit = !strcmp(reason, "quit");
 	JsonOut o;
 	if (game_set || quit)
-		winner = bo_game_winner(&s->env.mem, m.ports, dmg, stk);
+		winner = bo_game_winner(&s->env.mem, m.ports, s->sd_stage, dmg, stk);
 	if (json_begin(&o, JSON_MAX) != 0) {
 		overflow();
 		return;

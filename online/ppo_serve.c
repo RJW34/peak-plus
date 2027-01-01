@@ -129,6 +129,7 @@ enum { MODE_RANKED = 0, MODE_UNRANKED = 1, MODE_DIRECT = 2, MODE_TEAMS = 3 };
 #define SPX_STRIKES 0x0C
 #define SPX_ALTERNATES 0x24
 #define S_ASL_HIGH 0x2E5   /* v15: Special.aslHigh */
+#define SPX_LEDGE_GRAB_LIMIT 0x29 /* SESSION_LEDGE_GRAB_LIMIT (0x2E9) */
 /* v6: a desynced game played again (GameBridge.h:72-78, PutRestore GB:2279-2294) */
 #define S_RESTORE 0x21F
 #define SP_RESTORE_STOCKS 0x3C
@@ -1302,6 +1303,8 @@ static void put_rules(uint8_t *o, const MmRules *ru, uint32_t size)
 	 * on, no MK stage clause: mm.c refuses the others) */
 	if (g.b.version >= 9 && size > S_SPECIAL + SPX_STAMINA_TYPE)
 		o[S_SPECIAL + SPX_STAMINA_TYPE] = 1;
+	if (g.b.version >= 9 && size > S_SPECIAL + SPX_LEDGE_GRAB_LIMIT)
+		o[S_SPECIAL + SPX_LEDGE_GRAB_LIMIT] = ru->ledge_grab_limit;
 }
 
 static void put_room(uint8_t *o, const RoomView *v, const BoLobby *lb, uint32_t size)

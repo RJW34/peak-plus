@@ -82,6 +82,7 @@ typedef struct MmRules {
 	uint8_t hazards;
 	uint8_t hazard_stages[MM_HAZARD_STAGES]; /* the stages whose hazards are the other way; 0 after the last */
 	uint8_t auto_l_cancel, input_assist;
+	uint8_t ledge_grab_limit; /* 0: off (MatchRules::ledge_grab_limit) */
 } MmRules;
 
 typedef struct {

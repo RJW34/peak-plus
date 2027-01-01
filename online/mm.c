@@ -212,7 +212,7 @@ int mm_parse_rules(JsonSpan msg, MmRules *r, char *error, uint32_t cap)
 {
 	static const char *const known[] = {"style", "stocks", "timeMinutes", "damageRatio", "teamAttack", "pause",
 					    "itemFrequency", "itemSwitch", "hazards", "autoLCancel", "inputAssist",
-					    "hazardStages"};
+					    "hazardStages", "ledgeGrabLimit"};
 	static const uint8_t item_switch[8] = {0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 	JsonSpan o, k, v, e;
 	char text[16];
@@ -258,7 +258,8 @@ int mm_parse_rules(JsonSpan msg, MmRules *r, char *error, uint32_t cap)
 	if (rule_byte(o, "stocks", 1, 99, &r->stocks) || rule_byte(o, "timeMinutes", r->style == 2, 99, &r->time_minutes) ||
 	    rule_byte(o, "itemFrequency", 0, 6, &r->item_frequency) || rule_flag(o, "teamAttack", &r->team_attack) ||
 	    rule_flag(o, "hazards", &r->hazards) || rule_flag(o, "autoLCancel", &r->auto_l_cancel) ||
-	    rule_flag(o, "inputAssist", &r->input_assist))
+	    rule_flag(o, "inputAssist", &r->input_assist) ||
+	    rule_byte(o, "ledgeGrabLimit", 0, 0xFF, &r->ledge_grab_limit))
 		goto invalid;
 	if (json_get(o, "damageRatio", &v) == 0) {
 		if (tenths(v, &n) || n < 5 || n > 20)

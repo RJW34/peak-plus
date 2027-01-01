@@ -32,6 +32,10 @@ u32 Online::GameBridge::SessionAddress()
 {
   return g_session_addr;
 }
+void SetTestSessionAddress(uint32_t addr)
+{
+  g_session_addr = addr;
+}
 
 namespace
 {

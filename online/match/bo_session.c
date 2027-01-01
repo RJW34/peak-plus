@@ -1070,7 +1070,7 @@ static void end_running(BoSession *s, const char *reason)
 	res.asl = s->setup.asl;
 	res.frames = bo_frame_counter(&s->env.mem);
 	if (quit || game_set) {
-		winner = bo_game_winner(&s->env.mem, s->match_ports, dmg, stk);
+		winner = bo_game_winner(&s->env.mem, s->match_ports, s->sd_stage, dmg, stk);
 		for (pi = 0; pi < 2; ++pi) {
 			if (!(s->match_ports & (1u << pi)))
 				continue;
@@ -1836,6 +1836,7 @@ static int countdown(BoSession *s, uint64_t now)
 		s->catch_up = CATCH_UP_MAX;
 		s->guessed = s->rollbacks = s->reruns = s->deepest = s->redo_differ = 0;
 		s->game_set_frame = s->sd_tie_frame = s->sd_clear_frame = -1;
+		s->timeout_decided_frame = -1;
 		s->sd_stage = s->game_set_quit = s->desync_told = 0;
 		s->waiting = 0;
 		s->run_frames = s->run_waits = s->wait_ms_max = s->frames_unchecked = s->counter_moved = 0;
@@ -1982,15 +1983,34 @@ static int game_set_check(BoSession *s, int32_t frame)
 {
 	const BoMem *m = &s->env.mem;
 	const int32_t prev = frame - 1;
+	const int new_frame = frame == s->run.head; /* !s.resim_pass (s->rerun is updated later in running()) */
 	const int rule_set = bo_game_set(m);
 	int game_set = 0, quit;
 	if (s->sd_stage == 0) {
-		const int tie = rule_set && bo_sudden_death_follows(m);
+		int tie = rule_set && bo_sudden_death_follows(m);
+		/* GS:10125-10141: a stock time-out decided by our rule (incl. ledge grab limit)
+		 * clears Brawl's sudden-death tie so both machines end instead of playing SD */
+		if (tie && bo_stock_timeout(m)) {
+			const uint8_t w = bo_game_winner(m, s->match_ports, 0, 0, 0);
+			if (w < 4 && bo_clear_sudden_death_tie(m)) {
+				tie = 0;
+				if (s->timeout_decided_frame != prev && new_frame) {
+					Line l = {{0}, 0};
+					s->timeout_decided_frame = prev;
+					ls(&l, "bo_session: time-out at frame ");
+					lu(&l, (uint32_t)prev);
+					ls(&l, " decided without sudden death: P");
+					lu(&l, (uint32_t)w + 1);
+					ls(&l, " wins");
+					emit(s, &l);
+				}
+			}
+		}
 		if (!tie)
 			s->sd_tie_frame = -1;
 		else if (s->sd_tie_frame < 0 || prev < s->sd_tie_frame)
 			s->sd_tie_frame = prev;
-		if (s->sd_tie_frame >= 0 && frame >= s->sd_tie_frame + END_AFTER_GAME_SET) {
+		if (s->sd_tie_frame >= 0 && new_frame && frame >= s->sd_tie_frame + END_AFTER_GAME_SET) {
 			s->sd_stage = 1;
 			say(s, "bo_session: the game set is a tie: the match goes on to sudden death", 0);
 		}
@@ -2000,7 +2020,7 @@ static int game_set_check(BoSession *s, int32_t frame)
 			s->sd_clear_frame = -1;
 		else if (s->sd_clear_frame < 0 || prev < s->sd_clear_frame)
 			s->sd_clear_frame = prev;
-		if (s->sd_clear_frame >= 0 && frame >= s->sd_clear_frame + END_AFTER_GAME_SET) {
+		if (s->sd_clear_frame >= 0 && new_frame && frame >= s->sd_clear_frame + END_AFTER_GAME_SET) {
 			s->sd_stage = 2;
 			say(s, "bo_session: sudden death", 0);
 		}
@@ -2018,7 +2038,7 @@ static int game_set_check(BoSession *s, int32_t frame)
 			emit(s, &l);
 		}
 	}
-	return s->game_set_frame >= 0 && frame >= s->game_set_frame + END_AFTER_GAME_SET;
+	return s->game_set_frame >= 0 && new_frame && frame >= s->game_set_frame + END_AFTER_GAME_SET;
 }
 
 /* ---- Ranked's match quality: PeerData GS:7619-7714 without floats (bo_session.h) */

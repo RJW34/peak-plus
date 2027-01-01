@@ -242,7 +242,7 @@ def start_fns(up, out):
          # S4: the running match's readers (the checksum's, and the loop top's)
          [func(roll, n) for n in ("ForEachMatchEntry", "ReadFighterFields", "FightersCrc", "IsGameSet",
                                   "SuddenDeathFollows", "SceneShowsGameSet", "RemainingFrames", "IsQuitRequested",
-                                  "ReadLedgeGrabs", "StockTimeOut")])
+                                  "ReadLedgeGrabs", "RankedFirstAddr", "StockTimeOut")])
     parts.append("}")
     sess_h = lines_of(core / "include/BrawlOnline/Rollback/GameplaySession.h")
     parts.append("namespace Gprb::Session {")

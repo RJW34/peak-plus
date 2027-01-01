@@ -276,7 +276,7 @@ inline void Winners()
     s.match_ports = 0x3;
     const GameResult res = ReadGameResult(up.sys);
     uint32_t dmg[4], stk[4];
-    const uint8_t ours = bo_game_winner(&m, 0x3, dmg, stk);
+    const uint8_t ours = bo_game_winner(&m, 0x3, 0, dmg, stk);
     CHECKF(res.winner == ours, "seed %u: winner %u vs ours %u", seed, res.winner, ours);
     for (int port = 0; port < 2; ++port)
       CHECKF(res.stocks[port] == (int32_t)stk[port] && std::memcmp(&res.damage[port], &dmg[port], 4) == 0,
@@ -294,6 +294,210 @@ inline void Winners()
               "identical to ReadGameResult\n",
               n, wins[0], wins[1], draws, by_score);
   CHECK(wins[0] > n / 10 && wins[1] > n / 10 && draws > n / 20 && by_score > 0);
+}
+
+// Stock time-out ledge grab limit: bo_stock_timeout, bo_game_winner, bo_clear_sudden_death_tie and
+// bo_session's game_set_check (incl. rerun guard on END_AFTER_GAME_SET transitions) against upstream
+// StockTimeOut, ReadGameResult and RankedFirstAddr.
+inline void LedgeGrabLimit()
+{
+  constexpr u32 SESS = 0x805BE000u, DATA_REGION = 0x80700000u;
+  auto img = std::make_unique<TestImage>();
+  int n = 0, over_decided = 0, both_over = 0, at_limit_safe = 0, sd_ignored = 0, non_to_ignored = 0;
+  for (uint32_t seed = 1; seed <= 70000; ++seed)
+  {
+    Rng r(seed);
+    BuildRunning(*img, r);
+    img->Add(DATA_REGION, 0x10000);
+    const u32 sess = r.below(8) ? SESS : 0;
+    SetTestSessionAddress(sess);
+    static const u8 limits[] = {0, 1, 10, 45, 60, 255};
+    const u8 limit = limits[r.below(sizeof(limits))];
+    if (sess)
+      img->At(sess + Online::GameBridge::SESSION_LEDGE_GRAB_LIMIT)[0] = limit;
+    const u32 gg = img->Rd32(Gprb::Addr::GAME_GLOBAL_PTR);
+    const u32 mm = img->Find(gg + 8, 4) ? img->Rd32(gg + 8) : 0;
+    const u32 mgr = img->Rd32(Gprb::Addr::SCENE_MANAGER_PTR);
+    const u32 sc = img->Find(mgr + 4, 4) ? img->Rd32(mgr + 4) : 0;
+    const u32 rule = sc && img->Find(sc + 0x54, 4) ? img->Rd32(sc + 0x54) : 0;
+    if (mm && img->Find(mm, 0x320) && r.below(5))
+    {
+      img->At(mm + 9)[0] = static_cast<u8>((r.below(5) ? 1 : r.below(3)) << 5);
+      img->Be32(mm + 0x20, r.below(5) ? 28800u : 0u);
+      if (r.below(2))
+      {
+        img->Be16(mm + 0x1A, 0x02);
+        img->At(mm + 0x98 + 1)[0] = 0;
+        img->At(mm + 0x98 + 0x5C + 1)[0] = 0;
+        img->Be32(0x80624784u, 2);
+      }
+    }
+    if (rule && img->Find(rule + 0xE0, 4) && r.below(5))
+      img->Be32(rule + 0xE0, r.below(4) ? 0u : r.below(3));
+    const u32 entries = img->Rd32(0x80624780u);
+    u32 g0 = 0, g1 = 0;
+    if (entries && img->Find(entries, 2 * 0x244) && r.below(5))
+    {
+      for (u32 p = 0; p < 2; ++p)
+      {
+        const u32 e = entries + p * 0x244u;
+        const u32 owner = DATA_REGION + p * 0x1000u;
+        const u32 data = r.below(10) ? owner + 0x40u : 0x817FF800u;
+        img->Be32(e + 0x04, p);
+        img->Be32(e + 0x58, p);
+        img->Be32(e + 0x28, owner);
+        img->Be32(owner, data);
+        const u32 grabs = r.below(3) ? limit : r.below(2) ? static_cast<u32>(limit) + 1 + r.below(20)
+                                                          : (limit ? r.below(limit) : 0);
+        if (p == 0)
+          g0 = grabs;
+        else
+          g1 = grabs;
+        if (img->Find(data + 0x8F4, 1))
+        {
+          img->Be32(data + 0x24, r.below(2) ? 0x42480000u : 0x42C80000u);
+          img->Be32(data + 0x34, r.below(3) ? 2u : 1u + r.below(3));
+          img->Be32(data + Gprb::Addr::OWNER_LEDGE_GRABS, grabs);
+        }
+      }
+    }
+    Up up(*img);
+    BoMem m = MemOf(*img);
+    m.r.session = sess;
+    s = TestSessionState{};
+    s.match_ports = 0x3;
+    s.session_addr = sess;
+    s.sd_stage = r.below(5) ? 0 : 1 + r.below(2);
+    const bool up_to = Gprb::StockTimeOut(up.g());
+    const bool our_to = bo_stock_timeout(&m) != 0;
+    CHECKF(up_to == our_to, "seed %u: StockTimeOut %d vs %d", seed, (int)up_to, (int)our_to);
+    const GameResult res = ReadGameResult(up.sys);
+    uint32_t dmg[4], stk[4];
+    const uint8_t ours = bo_game_winner(&m, 0x3, s.sd_stage, dmg, stk);
+    CHECKF(res.winner == ours, "seed %u: LGL winner %u vs %u (limit %u sd %d to %d grabs %u/%u)", seed, res.winner,
+           ours, limit, s.sd_stage, (int)up_to, g0, g1);
+    over_decided += res.ledge_grab_over == 1 || res.ledge_grab_over == 2;
+    both_over += res.ledge_grab_over == 3;
+    at_limit_safe += up_to && !s.sd_stage && sess && limit > 0 && res.ledge_grab_over == 0 && (g0 == limit || g1 == limit);
+    sd_ignored += up_to && s.sd_stage != 0 && sess && limit > 0 && (g0 > limit || g1 > limit) && res.ledge_grab_over == 0;
+    non_to_ignored += !up_to && sess && limit > 0 && (g0 > limit || g1 > limit) && res.ledge_grab_over == 0;
+    ++n;
+  }
+
+  // Live BoSession game_set_check on a tied stock time-out (2-2 stocks, 0%-0% damage, rankedFirst=2):
+  // (a) P1 over limit -> clears tie byte to 1 (matching RankedFirstAddr), ignores rerun pass at F+19,
+  //     and ends as game set on the new frame with P2 winning;
+  // (b) both over limit -> leaves tie byte at 2, ignores rerun pass at F+19, and enters SD on the new frame.
+  for (int both = 0; both < 2; ++both)
+  {
+    TestImage tie_img;
+    RunningLayout(tie_img);
+    tie_img.Add(DATA_REGION, 0x10000);
+    const u32 mgr = 0x805AF000u, sc = 0x805AF100u, sc_name = 0x805AF300u, rule = 0x805AF400u, cond = 0x805AF600u,
+              rinfo = 0x805AF700u, gg = 0x805AC000u, mm = 0x805AD000u, entries = DATA_REGION;
+    tie_img.Str(sc_name, "scMelee");
+    tie_img.Be32(Gprb::Addr::SCENE_MANAGER_PTR, mgr);
+    tie_img.Be32(mgr + 4, sc);
+    tie_img.Be32(sc, sc_name);
+    tie_img.Be32(sc + 0x54, rule);
+    tie_img.At(rule + 0x74)[0] = 1;  // IsGameSet
+    tie_img.Be32(rule + 0x44, cond);
+    tie_img.Be32(rule + 0xCC, rinfo);
+    tie_img.Be32(rule + 0xE0, 0);    // remaining frames == 0
+    tie_img.At(cond + 8)[0] = 0;     // Versus kind
+    tie_img.At(cond + 0x14)[0] = 0;
+    tie_img.At(rinfo + 2)[0] = 0;
+    tie_img.At(rinfo + 0x0F)[0] = 2;  // 2 players ranked first (tie)
+    tie_img.Be32(Gprb::Addr::GAME_GLOBAL_PTR, gg);
+    tie_img.Be32(gg + 8, mm);
+    tie_img.At(mm + 9)[0] = 1 << 5;  // stock mode
+    tie_img.Be32(mm + 0x20, 28800);  // 8 min limit
+    for (u32 p = 0; p < 2; ++p)
+      tie_img.At(mm + 0x98 + p * 0x5C + 1)[0] = 0;
+    tie_img.Be32(0x80624780u, entries);
+    tie_img.Be32(0x80624784u, 2);
+    for (u32 p = 0; p < 2; ++p)
+    {
+      const u32 e = entries + p * 0x244u, owner = DATA_REGION + 0x2000u + p * 0x1000u, data = owner + 0x40u;
+      tie_img.Be32(e + 0x04, p);
+      tie_img.Be32(e + 0x58, p);
+      tie_img.At(e + 0x0A)[0] = 0xFF;
+      tie_img.Be32(e + 0x28, owner);
+      tie_img.Be32(owner, data);
+      tie_img.Be32(data + 0x24, 0);    // 0% damage
+      tie_img.Be32(data + 0x34, 2);    // 2 stocks
+      tie_img.Be32(data + Gprb::Addr::OWNER_LEDGE_GRABS, p == 0 ? 46u : both ? 50u : 10u);
+    }
+    tie_img.At(SESS + Online::GameBridge::SESSION_LEDGE_GRAB_LIMIT)[0] = 45;
+    Up up(tie_img);
+    const auto rf = Gprb::RankedFirstAddr(up.g());
+    CHECK(rf.has_value() && *rf == rinfo + 0x0Fu);
+    auto ours = std::make_unique<BoSession>();
+    Sent sent;
+    BoSessionConfig c{};
+    c.host = 1;
+    c.peer_ip = 0x0A000022;
+    c.peer_port = 2727;
+    c.name = "Wii";
+    c.game_id = "RSBE01";
+    c.gekko_magic = 0x2B2B;
+    c.input_delay = 2;
+    BoSessionEnv env{};
+    env.send = Sent::Send;
+    env.ctx = &sent;
+    env.mem = MemOf(tie_img);
+    env.mem.r.session = SESS;
+    uint64_t now = 1000000;
+    CHECK(bo_session_init(ours.get(), &c, &env, now) == 0);
+    bo_ls_init(&ours->run, 0x2B2B, 2, 7000);
+    bo_ls_start(&ours->run, 0);
+    ours->phase = BO_PH_RUNNING;
+    ours->match_ports = 0x3;
+    ours->peer.seen = ours->peer.confirmed = 1;
+    ours->peer.last_heard = now;
+    ours->state_sent_at = now;
+    ours->run.frame = ours->run.head = ours->run.sure = 10;
+    ours->run.remote_have = ours->run.local_last = ours->run.acked = 100;
+    ours->run.health_sent = 100;
+    ours->crc_done = 9;
+    ours->final_n = 10;
+    ours->game_set_frame = ours->sd_tie_frame = ours->sd_clear_frame = ours->timeout_decided_frame = -1;
+    for (int step = 0; step < 25 && ours->phase == BO_PH_RUNNING; ++step)
+    {
+      // At F + 19 (frame 28 = 9 + 19), simulate a rerun pass (frame < head): neither end_running nor sd_stage = 1 may fire yet
+      if (ours->run.frame == 28 && ours->run.head == 28)
+      {
+        ours->run.head = 29;
+        now += 16683;
+        ours->peer.last_heard = now;
+        CHECK(bo_session_loop_top(ours.get(), now) == BO_RUN);
+        CHECKF(ours->phase == BO_PH_RUNNING && ours->sd_stage == 0 && ours->run.frame == 29,
+               "rerun pass at F+19 must not transition: phase %d sd %u frame %d", ours->phase, ours->sd_stage,
+               ours->run.frame);
+        continue;
+      }
+      now += 16683;
+      ours->peer.last_heard = now;
+      CHECK(bo_session_loop_top(ours.get(), now) == BO_RUN);
+    }
+    if (!both)
+    {
+      CHECKF(tie_img.At(rinfo + 0x0F)[0] == 1 && ours->phase == BO_PH_CONNECTED && ours->sd_stage == 0 &&
+                 ours->last_winner == 1 && ours->last_pickers == 0x1,
+             "LGL tie break: rf %u phase %d sd %u winner %u pickers %#x", tie_img.At(rinfo + 0x0F)[0], ours->phase,
+             ours->sd_stage, ours->last_winner, ours->last_pickers);
+    }
+    else
+    {
+      CHECKF(tie_img.At(rinfo + 0x0F)[0] == 2 && ours->phase == BO_PH_RUNNING && ours->sd_stage == 1,
+             "LGL both over -> SD: rf %u phase %d sd %u", tie_img.At(rinfo + 0x0F)[0], ours->phase, ours->sd_stage);
+    }
+  }
+  SetTestSessionAddress(0);
+  std::printf("   ledge grab limit: %d images (%d one over, %d both over, %d at limit, %d SD ignored, %d non-timeout "
+              "ignored) + 2 tied time-out sessions (incl. rerun guard), all identical to upstream\n",
+              n, over_decided, both_over, at_limit_safe, sd_ignored, non_to_ignored);
+  CHECK(over_decided > 200 && both_over > 50 && at_limit_safe > 50 && sd_ignored > 50 && non_to_ignored > 50);
 }
 // R1: a frame record's damage as the game has it: any float, sometimes one out of Restore's range
 inline u32 RandomDamage(Rng& r)
@@ -594,6 +798,7 @@ void test_lobby()
 {
   lobbytest::Decisions();
   lobbytest::Winners();
+  lobbytest::LedgeGrabLimit();
   lobbytest::Restores();
   lobbytest::Restarts();
 }

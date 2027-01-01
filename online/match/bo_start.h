@@ -187,17 +187,22 @@ uint32_t bo_frame_checksum(const BoMem *m, uint32_t parts[5]);
 uint32_t bo_frame_record(const BoMem *m, uint32_t damage[4], uint32_t stocks[4]);
 
 /* ReadGameResult's winner of a two-player match (GS:5347-5411) on the ports in `ports` (two bits):
- * the port, or 0xFE for a draw. On the clock the game's own place by score first, then more stocks,
- * then less damage. No PPOnline SESSION here: no pause-screen quit byte, no gone flags (3-4 players
- * only). A NaN damage (never in a game) would not compare as upstream's float does. `damage` and
- * `stocks` (or 0) get every port's, as the result reports them. */
-uint8_t bo_game_winner(const BoMem *m, uint32_t ports, uint32_t damage[4], uint32_t stocks[4]);
+ * the port, or 0xFE for a draw. At a stock time-out (when sd_stage == 0) under SESSION's ledge grab
+ * limit (0x2E9), a player over the limit loses unless both are; then on the clock the game's own
+ * place by score, then more stocks, then less damage. A NaN damage (never in a game) would not
+ * compare as upstream's float does. `damage` and `stocks` (or 0) get every port's, as the result
+ * reports them. */
+uint8_t bo_game_winner(const BoMem *m, uint32_t ports, int sd_stage, uint32_t damage[4], uint32_t stocks[4]);
 
 /* GameplayRollback.cpp:387-460, the state at a loop top (the end of the frame before): */
 int bo_game_set(const BoMem *m);             /* IsGameSet: the rule operator's game set byte */
 int bo_sudden_death_follows(const BoMem *m); /* SuddenDeathFollows: a tie that goes to sudden death */
+/* RankedFirstAddr (GR:569-579): writes 1 to end a decided stock time-out without sudden death */
+int bo_clear_sudden_death_tie(const BoMem *m);
 int bo_scene_shows_game_set(const BoMem *m); /* SceneShowsGameSet: scMelee's state flag 0x80 */
 int bo_quit_requested(const BoMem *m);       /* IsQuitRequested: the pause screen's quit */
+/* StockTimeOut (GR:581-595): stock match with a time limit whose timer reached 0 */
+int bo_stock_timeout(const BoMem *m);
 /* RemainingFrames (GR:431-445): the match timer (stOperatorRuleMelee +0xE0) in frames; 0 with no
  * time limit (or no match), 1 once it ran out */
 uint32_t bo_remaining_frames(const BoMem *m);

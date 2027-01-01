@@ -372,6 +372,7 @@ typedef struct {
 	uint8_t local_valid;
 	int32_t crc_done;      /* the newest frame whose checksum went to GekkoNet (-1: none) */
 	int32_t game_set_frame, sd_tie_frame, sd_clear_frame; /* GS:9702-9779 (-1: none) */
+	int32_t timeout_decided_frame;
 	uint8_t sd_stage, game_set_quit, desync_told;
 	uint8_t music;         /* a song is being prepared: no guesses */
 	uint8_t desync_end;    /* the running match ends at the next loop top: the states differ (ours or the peer's "desync") */
