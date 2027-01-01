@@ -1545,6 +1545,78 @@ void GameSetFinalOnPeerLeft()
   std::printf("   game set when the peer leaves: confirmed keeps winner, pre-set and unconfirmed guess stay disconnect\n");
 }
 
+// Stage-select cursors ("sc"): carried on menus, cleared when turned off or stale (> 1 s),
+// omitted from every packet while a match runs, and harmless to a peer that sends no "sc".
+void SssCursor()
+{
+  const int before = g_failures;
+  Pair p;
+  p.h.want_match = p.j.want_match = false;
+  p.Start();
+  p.Run(T0 + S);
+  BoSssCursor c{1, 2, 5, -1234, 4096};
+  bo_session_set_sss_cursor(p.h.s.get(), &c);
+  bool saw_menu_sc = false, saw_match_sc = false, saw_running_lobby_sc = false;
+  p.net.drop = [&](int, const uint8_t* x, size_t n) {
+    const std::string t(reinterpret_cast<const char*>(x), n);
+    if (t.find("\"sc\":[") != std::string::npos)
+    {
+      const bool in_match = p.h.s->phase >= BO_PH_BARRIER && p.h.s->phase <= BO_PH_RUNNING;
+      saw_menu_sc |= !in_match;
+      saw_match_sc |= in_match;
+    }
+    return false;
+  };
+  p.Run(p.t + S / 2);
+  BoLobby lb{};
+  bo_session_lobby(p.j.s.get(), &lb);
+  CHECKF(saw_menu_sc && lb.sss_cursors[0].on && lb.sss_cursors[0].page == 2 && lb.sss_cursors[0].turns == 5 &&
+             lb.sss_cursors[0].x == -1234 && lb.sss_cursors[0].y == 4096 && !lb.sss_cursors[1].on,
+         "menu cursor: saw %d on %u page %u x %d y %d", (int)saw_menu_sc, lb.sss_cursors[0].on, lb.sss_cursors[0].page,
+         lb.sss_cursors[0].x, lb.sss_cursors[0].y);
+  // turned off -> peer clears it immediately
+  BoSssCursor off{};
+  bo_session_set_sss_cursor(p.h.s.get(), &off);
+  p.Run(p.t + S / 2);
+  bo_session_lobby(p.j.s.get(), &lb);
+  CHECK(!lb.sss_cursors[0].on);
+  // back on, then stale after 1 s without hearing from the peer (drop control messages only)
+  bo_session_set_sss_cursor(p.h.s.get(), &c);
+  p.Run(p.t + S / 2);
+  bo_session_lobby(p.j.s.get(), &lb);
+  CHECK(lb.sss_cursors[0].on);
+  p.net.drop = [](int, const uint8_t* x, size_t) { return x[0] == 'C' || x[0] == 'F'; };
+  p.Run(p.t + S + 200000);
+  bo_session_lobby(p.j.s.get(), &lb);
+  CHECK(!lb.sss_cursors[0].on);
+  // back on menus -> visible again, then enter a match with local_sss_cursor still set:
+  // "sc" must be left out of packets during the match and cursors cleared in the lobby view.
+  p.net.drop = [&](int, const uint8_t* x, size_t n) {
+    const std::string t(reinterpret_cast<const char*>(x), n);
+    if (t.find("\"sc\":[") != std::string::npos && p.h.s->phase >= BO_PH_BARRIER && p.h.s->phase <= BO_PH_RUNNING)
+      saw_match_sc = true;
+    return false;
+  };
+  p.Run(p.t + S / 2);
+  bo_session_lobby(p.j.s.get(), &lb);
+  CHECK(lb.sss_cursors[0].on);
+  p.j.on_frame = [&](Side& x) {
+    if (x.s->phase == BO_PH_RUNNING)
+    {
+      BoLobby mlb{};
+      bo_session_lobby(x.s.get(), &mlb);
+      saw_running_lobby_sc |= mlb.sss_cursors[0].on || mlb.sss_cursors[1].on;
+    }
+  };
+  p.h.want_match = p.j.want_match = true;
+  p.h.run_frames = p.j.run_frames = 30;
+  p.Run(p.t + 60 * S, [&] { return p.h.runs >= 1 && p.j.runs >= 1; });
+  CHECK(!saw_match_sc && !saw_running_lobby_sc);
+  if (g_failures == before)
+    std::printf("   sss cursor: carried on menus, clears on off / 1 s, omitted during matches\n");
+  p.DumpOnFail(before);
+}
+
 void BadConfig()
 {
   Pair p;
@@ -1603,4 +1675,5 @@ void test_bo_session()
   BadConfig();
   PiecesAndSp();
   GameSetFinalOnPeerLeft();
+  SssCursor();
 }

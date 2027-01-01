@@ -290,9 +290,17 @@ void MakeState(Rng& r, StateCase& c)
     st.dsr_n = (uint32_t)c.crcs.size();
     st.dsr_crcs = c.crcs.data();
   }
+  if (r.below(2) == 0)
+  {
+    st.sss_cursor.on = 1;
+    st.sss_cursor.page = static_cast<uint8_t>(r.below(BO_SSS_PAGES));
+    st.sss_cursor.turns = static_cast<uint8_t>(r.below(256));
+    st.sss_cursor.x = static_cast<int16_t>((int)r.below(2 * BO_SSS_CURSOR_RANGE + 1) - BO_SSS_CURSOR_RANGE);
+    st.sss_cursor.y = static_cast<int16_t>((int)r.below(2 * BO_SSS_CURSOR_RANGE + 1) - BO_SSS_CURSOR_RANGE);
+  }
 
   // SendState's object, line for line (GameplaySession.cpp), for these values. Fields the Wii
-  // never sends are left out: "sel" ({}, its selections), "slow", "sc".
+  // never sends are left out: "sel" ({}, its selections), "slow".
   picojson::object& o = c.o;
   const bool host = st.host;
   o["t"] = picojson::value("st");
@@ -309,6 +317,12 @@ void MakeState(Rng& r, StateCase& c)
   o["match"] = picojson::value(static_cast<double>(st.match));
   if (host && st.have_seed)
     o["seed"] = picojson::value(static_cast<double>(st.seed));
+  if (st.sss_cursor.on)
+    o["sc"] = picojson::value(picojson::array{
+        picojson::value(static_cast<double>(st.sss_cursor.page)),
+        picojson::value(static_cast<double>(st.sss_cursor.x)),
+        picojson::value(static_cast<double>(st.sss_cursor.y)),
+        picojson::value(static_cast<double>(st.sss_cursor.turns))});
   o["at_s"] = picojson::value(static_cast<bool>(st.at_s));
   o["applied"] = picojson::value(static_cast<bool>(st.applied));
   o["at_start"] = picojson::value(static_cast<bool>(st.at_start));
@@ -753,6 +767,17 @@ void CompareRead(const std::string& text, const char* what)
       CHECK(in.cd_ahead == PD::JsonUInt(Field(o, "cd_ahead"), 0xFFFF).value_or(0));
     }
   }
+  {
+    const auto sc = PD::ParseSssCursor(Field(o, "sc"), BO_SSS_PAGES, BO_SSS_CURSOR_RANGE);
+    CHECKF(sc.has_value() == ((in.has & BO_HAS_SC) != 0), "%s: sc %d vs %d", what, (int)sc.has_value(),
+           (int)((in.has & BO_HAS_SC) != 0));
+    if (sc && (in.has & BO_HAS_SC))
+    {
+      CHECKF(in.sss_cursor.on == 1 && sc->page == in.sss_cursor.page && sc->x == in.sss_cursor.x &&
+                 sc->y == in.sss_cursor.y && sc->turns == in.sss_cursor.turns,
+             "%s: sc fields", what);
+    }
+  }
 }
 
 // A random JSON value of any type, sometimes a number out of every range.
@@ -886,6 +911,20 @@ void Control()
   }
   std::printf("   %d/%d st messages byte-identical to SendState's picojson\n", same, states);
   std::printf("   e.g. %.600s\n", example.c_str());
+
+  // Stage-select cursor ("sc"): 3-element older form, extremes, and invalid values against ParseSssCursor.
+  for (const char* sc : {
+           R"({"t":"st","v":1,"sc":[0,-4096,4096]})",
+           R"({"t":"st","v":1,"sc":[7,0,-0,255]})",
+           R"({"t":"st","v":1,"sc":[8,0,0,0]})",
+           R"({"t":"st","v":1,"sc":[0,-4097,0,0]})",
+           R"({"t":"st","v":1,"sc":[0,0,4097,0]})",
+           R"({"t":"st","v":1,"sc":[0,1,2,256]})",
+           R"({"t":"st","v":1,"sc":[0,1]})",
+           R"({"t":"st","v":1,"sc":[0,1,2,3,4]})",
+           R"({"t":"st","v":1,"sc":[0,1.5,2,0]})",
+       })
+    CompareRead(sc, "sc edge");
 
   // leave, desync, cd
   int others = 0;

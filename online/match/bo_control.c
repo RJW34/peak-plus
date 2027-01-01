@@ -86,6 +86,16 @@ static void khex(JsonOut *o, const char *k, const uint8_t *b, uint32_t n, int *f
 	hexs(o, b, n);
 }
 
+static void i32(JsonOut *o, int32_t v)
+{
+	if (v < 0) {
+		ch(o, '-');
+		jo_u32(o, (uint32_t)(-v));
+	} else {
+		jo_u32(o, (uint32_t)v);
+	}
+}
+
 static void nums(JsonOut *o, const uint32_t *v, uint32_t n)
 {
 	uint32_t i;
@@ -353,6 +363,19 @@ uint32_t bo_write_state(const BoState *st, char *out, uint32_t cap)
 		knum(&o, "ports", st->ports, &first);
 	if (st->wii)
 		knum(&o, "pw", st->wii, &first);
+	if (st->sss_cursor.on) {
+		const BoSssCursor *c = &st->sss_cursor;
+		key(&o, "sc", &first);
+		ch(&o, '[');
+		jo_u32(&o, c->page);
+		ch(&o, ',');
+		i32(&o, c->x);
+		ch(&o, ',');
+		i32(&o, c->y);
+		ch(&o, ',');
+		jo_u32(&o, c->turns);
+		ch(&o, ']');
+	}
 	if (st->host && st->have_seed)
 		knum(&o, "seed", st->seed, &first);
 	key(&o, "sel", &first);
@@ -564,6 +587,22 @@ static int uint_max(JsonSpan obj, const char *k, uint32_t max, uint32_t *out)
 	if (get(obj, k, &v) || json_u32(v, &n) || n > max)
 		return -1;
 	*out = n;
+	return 0;
+}
+
+/* Signed whole number in [-lim, lim] (PeerData::ParseSssCursor x/y). */
+static int s16_range(JsonSpan v, int16_t lim, int16_t *out)
+{
+	int neg = 0;
+	uint32_t n;
+	if (v.n > 0 && v.p[0] == '-') {
+		neg = 1;
+		++v.p;
+		--v.n;
+	}
+	if (json_u32(v, &n) || n > (uint32_t)lim)
+		return -1;
+	*out = (int16_t)(neg ? -(int32_t)n : (int32_t)n);
 	return 0;
 }
 
@@ -1068,6 +1107,26 @@ int bo_read_control(const char *text, uint32_t len, BoControlIn *in)
 			in->holds_until = num_def(o, "holds_until", 0xFFFF, 0);
 			in->cd_ahead = num_def(o, "cd_ahead", 0xFFFF, 0);
 			in->has |= BO_HAS_HOLDS;
+		}
+	}
+	/* PeerData::ParseSssCursor: [page, x, y] or [page, x, y, turns] */
+	if (!get(o, "sc", &v)) {
+		const char *it, *end;
+		JsonSpan a[4], extra;
+		uint32_t page, turns = 0;
+		int16_t x, y;
+		int r4;
+		if (!array_start(v, &it, &end) && !next_item(&it, end, &a[0]) && !next_item(&it, end, &a[1]) &&
+		    !next_item(&it, end, &a[2]) && (r4 = next_item(&it, end, &a[3])) >= 0 &&
+		    (r4 == 1 || (!json_u32(a[3], &turns) && turns <= 0xFF && next_item(&it, end, &extra) == 1)) &&
+		    !json_u32(a[0], &page) && page < BO_SSS_PAGES && !s16_range(a[1], BO_SSS_CURSOR_RANGE, &x) &&
+		    !s16_range(a[2], BO_SSS_CURSOR_RANGE, &y)) {
+			in->sss_cursor.on = 1;
+			in->sss_cursor.page = (uint8_t)page;
+			in->sss_cursor.turns = (uint8_t)turns;
+			in->sss_cursor.x = x;
+			in->sss_cursor.y = y;
+			in->has |= BO_HAS_SC;
 		}
 	}
 	return 0;

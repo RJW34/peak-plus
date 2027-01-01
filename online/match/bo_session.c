@@ -277,6 +277,9 @@ static void send_state(BoSession *s, uint64_t now, int tick)
 		st.dsr_n = s->recovery.n;
 		st.dsr_crcs = s->recovery.crcs;
 	}
+	/* GS:3390-3396: carry our stage-select cursor only outside a match */
+	if (s->local_sss_cursor.on && !in_match_phase(s))
+		st.sss_cursor = s->local_sss_cursor;
 	len = bo_write_state(&st, s->text, sizeof(s->text));
 	if (!len) {
 		say(s, "bo_session: our state message does not fit", 0);
@@ -797,6 +800,13 @@ static void handle_control(BoSession *s, const char *text, uint32_t len, uint32_
 		p->lock = in->lock;
 	if (in->behind != BO_ABSENT)
 		p->behind = in->behind;
+	/* GS:4072-4079: stage-select cursor ("sc") */
+	if (in->has & BO_HAS_SC) {
+		p->sss_cursor = in->sss_cursor;
+		p->sss_cursor_at = now;
+	} else {
+		p->sss_cursor.on = 0;
+	}
 	if ((in->has & BO_HAS_X) && (in->x_len != p->x_len || memcmp(in->x, p->x, in->x_len) != 0)) {
 		memcpy(p->x, in->x, in->x_len);
 		p->x[in->x_len] = 0;
@@ -2960,6 +2970,11 @@ void bo_session_set_lock(BoSession *s, const BoLock *lock)
 	decide_setup(s);
 }
 
+void bo_session_set_sss_cursor(BoSession *s, const BoSssCursor *cursor)
+{
+	s->local_sss_cursor = *cursor;
+}
+
 void bo_session_lobby(const BoSession *s, BoLobby *out)
 {
 	const uint32_t game = next_game(s);
@@ -2969,6 +2984,12 @@ void bo_session_lobby(const BoSession *s, BoLobby *out)
 	out->last_winner = s->last_winner;
 	out->setup = s->setup.game == game ? &s->setup : 0;
 	out->num_stages = allowed_stages(s, &out->stages);
+	/* GS:10961-10968: peer's cursor for 1 s outside a match */
+	memset(out->sss_cursors, 0, sizeof(out->sss_cursors));
+	if (!in_match_phase(s) && !s->peer.left && s->peer.sss_cursor.on &&
+	    (s->polled_at <= s->peer.sss_cursor_at || s->polled_at - s->peer.sss_cursor_at < 1000000u)) {
+		out->sss_cursors[s->local_slot ^ 1u] = s->peer.sss_cursor;
+	}
 }
 
 void bo_session_set_local_input(BoSession *s, const uint8_t pad[BO_PAD_SIZE])

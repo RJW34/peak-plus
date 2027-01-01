@@ -257,6 +257,7 @@ typedef struct {
 	const BoMatchSetup *setup; /* the setup of `game` once decided (host) or received (joiner), else 0 */
 	const uint16_t *stages; /* AllowedStages: mm's list, else P+'s (anyone picks: START's random) */
 	uint32_t num_stages;
+	BoSssCursor sss_cursors[4]; /* other players' stage-select cursors by in-game port (none in a match) */
 } BoLobby;
 
 /* A window of BO_PACE_WINDOW frames: the middle one of how late the inputs came, how many came after
@@ -316,6 +317,8 @@ typedef struct {
 	uint32_t x_len, x_seq;  /* its extra ("x") as last heard, and how often it changed */
 	char x[BO_EXTRA_MAX + 1];
 	BoRecovery recovery;    /* its "dsr" */
+	BoSssCursor sss_cursor; /* its "sc" as last heard */
+	uint64_t sss_cursor_at;
 } BoPeer;
 
 typedef struct {
@@ -333,6 +336,7 @@ typedef struct {
 	/* the lobby: our lock-in, the setup of the next game (or the last one), the last game's result,
 	 * the random stages not played yet (bit i: the allowed list's stage i) and the last one played */
 	BoLock lock;
+	BoSssCursor local_sss_cursor;
 	BoMatchSetup setup;
 	uint8_t last_winner, last_pickers;
 	uint16_t last_stage;
@@ -507,6 +511,8 @@ int bo_share_delay(int32_t rtt_us);
  * when this game plays the buttons above the asl byte. */
 void bo_session_set_lock(BoSession *s, const BoLock *lock);
 void bo_session_lobby(const BoSession *s, BoLobby *out);
+/* SetLocalSssCursor (GS:10844): our stage-select cursor, sent as "sc" outside a match only. */
+void bo_session_set_sss_cursor(BoSession *s, const BoSssCursor *cursor);
 
 /* Our player's input for this pass (the latest pad of our controller): call before each loop top
  * of a running match. */

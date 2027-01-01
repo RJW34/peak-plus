@@ -28,7 +28,7 @@
  *
  * Not carried (the Wii does not send them, and ignores them from a peer): "px" (P+'s special-mode
  * picks: stamina HP and the All-Star roster, which PPOnline fills only on a room's CSS, OME:830-837;
- * a lock-in's is ignored, a setup with it refused), "sc" (stage select cursor), "slow", "sel" (sent
+ * a lock-in's is ignored, a setup with it refused), "slow", "sel" (sent
  * as {}), the desync's "p". Upstream writes "px", "rs", "x" and "dsr" only when they are set, so for
  * every Direct and Unranked lock-in, setup and state our writers give upstream's bytes.
  */
@@ -49,6 +49,16 @@
 #define BO_HOLD_BUTTONS 0x0F7F
 /* Live countdown frames: from cd_from (at least 2) to the start frame (120). */
 #define BO_CD_MAX 120
+/* Stage-select cursor (GameplaySession.h SssCursor, PPOM v10): page 0..7, x/y in [-4096, 4096]. */
+#define BO_SSS_PAGES 8
+#define BO_SSS_CURSOR_RANGE 4096
+
+typedef struct {
+	uint8_t on;
+	uint8_t page;
+	uint8_t turns;
+	int16_t x, y;
+} BoSssCursor;
 
 typedef struct {
 	uint8_t ready;
@@ -147,6 +157,8 @@ typedef struct {
 	uint8_t dsr;
 	uint32_t dsr_match, dsr_from, dsr_n;
 	const uint32_t *dsr_crcs;
+	/* (opt) outside a match: our stage-select cursor ("sc": [page, x, y, turns]) */
+	BoSssCursor sss_cursor;
 } BoState;
 
 /* A replay's SETP (Gprb BeginReplay): the match's start as a replay plays it again, in the text
@@ -203,6 +215,7 @@ enum { BO_CT_OTHER, BO_CT_ST, BO_CT_LEAVE, BO_CT_DESYNC, BO_CT_CD };
 #define BO_HAS_DESYNC_F (1u << 20)
 #define BO_HAS_X (1u << 21)
 #define BO_HAS_DSR (1u << 22)
+#define BO_HAS_SC (1u << 23)
 
 typedef struct {
 	int type;
@@ -235,6 +248,7 @@ typedef struct {
 	uint32_t x_len;
 	uint32_t dsr_m, dsr_from, dsr_n; /* "dsr": its match, first frame and checksums (dsr_n <= */
 	const char *dsr_hex;       /* BO_RECOVERY_WINDOW, 8 hex digits each, into the text) */
+	BoSssCursor sss_cursor;    /* "sc": stage-select cursor */
 	/* leave */
 	char why[BO_LEAVE_REASON_MAX + 1];
 	uint8_t quality_abort;

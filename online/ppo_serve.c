@@ -86,6 +86,14 @@ enum { MODE_RANKED = 0, MODE_UNRANKED = 1, MODE_DIRECT = 2, MODE_TEAMS = 3 };
 #define L_DIRECT_NUMBER 0x3E
 #define L_OWN 0x40
 #define L_DESYNCED 0x7D
+#define L_OWN_CURSOR 0xC8
+#define L_CURSORS 0xD0
+#define CURSOR_SIZE 8
+#define CUR_STATE 0
+#define CUR_PAGE 1
+#define CUR_TURNS 2
+#define CUR_X 4
+#define CUR_Y 6
 #define L_LOCK_ASL_HIGH 0x1A0
 #define PV_CONTROLLER 0x3B
 #define PV_WII 0x01
@@ -184,6 +192,7 @@ static struct {
 	uint32_t logged[8];   /* commands logged once */
 	uint8_t local_last[L_OURS_END];
 	uint8_t desynced_last;  /* the desync byte last written (the game's part of LOCAL) */
+	uint8_t cursors_last[PLAYERS * CURSOR_SIZE]; /* LOCAL.cursors last written */
 	uint32_t lock_seq;      /* the game's lock-in last read (logged on a change) */
 	int local_written;
 	uint32_t local_seq;
@@ -1408,8 +1417,25 @@ static void sync(void)
 		const uint8_t costume = (uint8_t)(lk[LK_COSTUME] | (lk[LK_CSS] == 0x29 ? 0x20 : 0));
 		rooms_set_lock(lk[LK_READY] != 0, lk[LK_GAME], lk[LK_KIND], costume, g.b.local[L_OWN + PV_STOCKS], ppw_time_ms());
 	}
-	if (active)
+	if (active) {
 		read_lock(g.session);
+		/* v10: read our stage-select cursor from LOCAL.ownCursor (GB:3233-3249) */
+		if (g.b.version >= 10 && g.b.local_size >= L_CURSORS + PLAYERS * CURSOR_SIZE) {
+			const uint8_t *in = g.b.local + L_OWN_CURSOR;
+			BoSssCursor own;
+			memset(&own, 0, sizeof(own));
+			if (in[CUR_STATE] == 1 && in[CUR_PAGE] < BO_SSS_PAGES) {
+				const int16_t x = (int16_t)((uint16_t)in[CUR_X] << 8 | in[CUR_X + 1]);
+				const int16_t y = (int16_t)((uint16_t)in[CUR_Y] << 8 | in[CUR_Y + 1]);
+				own.on = 1;
+				own.page = in[CUR_PAGE];
+				own.turns = in[CUR_TURNS];
+				own.x = x < -BO_SSS_CURSOR_RANGE ? -BO_SSS_CURSOR_RANGE : x > BO_SSS_CURSOR_RANGE ? BO_SSS_CURSOR_RANGE : x;
+				own.y = y < -BO_SSS_CURSOR_RANGE ? -BO_SSS_CURSOR_RANGE : y > BO_SSS_CURSOR_RANGE ? BO_SSS_CURSOR_RANGE : y;
+			}
+			bo_session_set_sss_cursor(g.session, &own);
+		}
+	}
 	if (active)
 		bo_session_lobby(s, &lb);
 	/* LOCAL, Dolphin's bytes only (the rest is the game's) */
@@ -1474,6 +1500,28 @@ static void sync(void)
 	if (g.b.local_size > L_DESYNCED && desynced != g.desynced_last) {
 		g.desynced_last = desynced;
 		g.b.local[L_DESYNCED] = desynced;
+	}
+	/* v10: write the other players' stage-select cursors to LOCAL.cursors (outside rollback, GB:3250-3264) */
+	if (g.b.version >= 10 && g.b.local_size >= L_CURSORS + PLAYERS * CURSOR_SIZE) {
+		uint8_t cur[PLAYERS * CURSOR_SIZE];
+		memset(cur, 0, sizeof(cur));
+		for (i = 0; active && i < PLAYERS; ++i) {
+			const BoSssCursor *c = &lb.sss_cursors[i];
+			uint8_t *out = cur + i * CURSOR_SIZE;
+			if (!c->on || i == s->local_slot)
+				continue;
+			out[CUR_STATE] = 1;
+			out[CUR_PAGE] = c->page;
+			out[CUR_TURNS] = c->turns;
+			out[CUR_X] = (uint8_t)((uint16_t)c->x >> 8);
+			out[CUR_X + 1] = (uint8_t)c->x;
+			out[CUR_Y] = (uint8_t)((uint16_t)c->y >> 8);
+			out[CUR_Y + 1] = (uint8_t)c->y;
+		}
+		if (memcmp(cur, g.cursors_last, sizeof(cur)) != 0) {
+			memcpy(g.b.local + L_CURSORS, cur, sizeof(cur));
+			memcpy(g.cursors_last, cur, sizeof(cur));
+		}
 	}
 	/* SESSION: never while a match runs (the same on both machines for the whole match) */
 	if (in_match || size < S_RULES)
