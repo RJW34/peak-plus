@@ -1387,7 +1387,9 @@ static void sync(void)
 	/* the lock-in for the room (RO SetLocalLock): ready, game, character, costume, picked stocks */
 	if (g.b.local_size >= L_OWN + BO_PORT_VALUES_SIZE && rd32(g.b.local + L_LOCK)) {
 		const uint8_t *lk = g.b.local + L_LOCK;
-		rooms_set_lock(lk[LK_READY] != 0, lk[LK_GAME], lk[LK_KIND], lk[LK_COSTUME], g.b.local[L_OWN + PV_STOCKS], ppw_time_ms());
+		/* GB RandomShown (1105-1109): CSS_RANDOM (0x29) carries COSTUME_RANDOM (0x20) */
+		const uint8_t costume = (uint8_t)(lk[LK_COSTUME] | (lk[LK_CSS] == 0x29 ? 0x20 : 0));
+		rooms_set_lock(lk[LK_READY] != 0, lk[LK_GAME], lk[LK_KIND], costume, g.b.local[L_OWN + PV_STOCKS], ppw_time_ms());
 	}
 	if (active)
 		read_lock(g.session);
