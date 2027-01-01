@@ -1530,8 +1530,20 @@ static void sync(void)
 		for (i = 0; i < PLAYERS; ++i)
 			o[S_PLAYERS + i * SP_SIZE + SP_TEAM] = NO_TEAM;
 	}
-	if (rooms_view() && g.b.version >= 5 && size > S_ROOM_MODE)
+	if (rooms_view() && g.b.version >= 5 && size > S_ROOM_MODE) {
 		put_room(o, rooms_view(), active ? &lb : 0, size);
+	} else if (active && !rooms_view() && !lb.setup && g.b.version >= 5) {
+		/* GB PutLockedPlayers (2030-2043): each locked-in player for Direct's stage-select strip */
+		for (i = 0; i < 2; ++i) {
+			const BoLock *lk = i == s->local_slot ? &s->lock : !s->peer.left ? &s->peer.lock : 0;
+			if (lk && lk->ready && lk->game == lb.game && bo_valid_char_kind(lk->kind)) {
+				uint8_t *pl = o + S_PLAYERS + i * SP_SIZE;
+				pl[SP_ROOM_SLOT] = SLOT_READY;
+				pl[SP_ROOM_CHAR] = lk->kind;
+				pl[SP_ROOM_COSTUME] = (uint8_t)(lk->costume | (lk->css == 0x29 ? 0x20 : 0));
+			}
+		}
+	}
 	if (g.session_written && !memcmp(o + 4, g.session_last + 4, size - 4))
 		return;
 	memcpy(g.b.session + 4, o + 4, size - 4);
