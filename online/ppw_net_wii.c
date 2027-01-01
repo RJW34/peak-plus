@@ -994,6 +994,7 @@ void ppw_fast_reset(void)
 			fast_res[i] = 0x7fffffff;
 	}
 	fast_next_recv = 0;
+	ppw_sock_flush(); /* (what IOS still holds) */
 }
 
 void ppw_fast_stats(PpwFastStats *out) { *out = fast; }
