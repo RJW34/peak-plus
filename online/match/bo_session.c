@@ -307,6 +307,7 @@ static void send_state(BoSession *s, uint64_t now, int tick)
 }
 
 #define BO_PACE_SIZE 13
+#define REFRESH_CALM 64 /* frames, before our TV's refresh is moved in our pace once more (REFRESH_SOON_US) */
 #define PACE_LOOSE 4 /* windows in a row before a frame less of delay; after a raise 64, then 255 */
 static void on_pace(BoSession *s, const uint8_t *d);
 
@@ -1824,7 +1825,11 @@ static int countdown(BoSession *s, uint64_t now)
 		s->pace_in = 0;
 		s->hold_frame = s->delay_frame = -1;
 		s->stall_window = 0;
-		s->hold_left = s->held_us = 0;
+		s->hold_left = s->held_us = s->slower_us = 0;
+		s->followed = 0;
+		s->follow_us = 0;
+		s->follow_window = -1;
+		s->refresh_calm = REFRESH_CALM;
 		s->music = 0;
 		s->short_windows = s->loose_windows = 0;
 		s->loose_need = PACE_LOOSE;
@@ -1840,7 +1845,7 @@ static int countdown(BoSession *s, uint64_t now)
 		s->frames_lost = s->long_passes = s->pass_max_ms = 0;
 		s->pass_wait_us = s->pass_hold_us = s->own_late = s->behind_prev_late = s->given_up = 0;
 #ifdef PPS3_TESTLINK
-		s->slow_frame = s->slow_log = 0;
+		s->slow_frame = 0;
 #endif
 		s->behind_prev_frame = 0;
 		s->behind = 0;
@@ -2161,6 +2166,8 @@ static void match_quality(BoSession *s, int32_t frame, uint64_t now)
  * it is the PC that cannot keep full speed: when half are missed, we hold back by as much as they are late. */
 
 #define PACE_DEAD_US 800        /* closer than this is together, or than the window's own scatter tells */
+#define PACE_DRIFT_US 120       /* a frame; less than this can be the network's scatter, and holding back alone will do */
+#define PACE_SLOWER_US 2500    /* a frame, at most: 52 frames a second */
 #define PACE_STEP_US 1000u      /* held back a frame, unless it takes more to be done in a window */
 #define PACE_TOGETHER_US 3000   /* only then the missed inputs are the network's */
 #define PACE_MISSED 10          /* of both windows' 32 frames */
@@ -2174,6 +2181,13 @@ static void match_quality(BoSession *s, int32_t frame, uint64_t now)
  * worst of it one picture in 30 lost on a bad connection.) */
 #define REFRESH_US 12500u
 #define REFRESH_NEAR_US 1500u
+/* Two Wiis keep each other's pace, and where each one's TV refreshes in it is chance, but the same for a whole
+ * match. Sooner than this after a frame is due, the picture often just misses it (1.4 ms: one in 10 lost on a Wii;
+ * 16: one in 300). Then we fall back behind it, once, and the other Wii follows by as much (pace_act): if that
+ * brings its own TV there, it does the same, and we have room to follow. Only in a calm, and more seldom each time:
+ * a Wii that cannot keep up drifts through that spot again and again. */
+#define REFRESH_SOON_US 6500u
+#define REFRESH_BEHIND_US 1700u
 
 /* A PC can come out of the spot that cost us time earlier than it went into it: its game gains up to 25 ms on the
  * clock where Zelda and Sheik change, falls back by half a percent at most, and corrects itself for our inputs until
@@ -2191,6 +2205,33 @@ static void hold_back(BoSession *s, uint32_t us)
 	s->hold_step = us / BO_PACE_WINDOW > PACE_STEP_US ? us / BO_PACE_WINDOW : PACE_STEP_US;
 }
 
+/* A window tells how far ahead of the other side we are (us). Further than `least`: held back by as much. Ahead again
+ * after that, and again, the other side is slower than we are (a weak PC, a Wii that drops frames): held back alone we
+ * would run away from it again and again, guess nearly every frame and go back all the time. So our frames take as
+ * much longer as its do, and a little less so with each window that is right, or two Wiis would keep each other slow. */
+static void follow(BoSession *s, int32_t ahead, int32_t least, int32_t window)
+{
+	int32_t slower = s->slower_us;
+	if (ahead > least) {
+		const int32_t again = s->follow_us + ahead, drift = again / ((window - s->follow_window) * BO_PACE_WINDOW);
+		if (++s->followed == 1 || (drift > PACE_DRIFT_US && s->followed > (slower ? 1 : 2))) {
+			slower += s->followed > 1 ? drift : 0;
+			s->followed = 1;
+			s->follow_us = 0;
+			s->follow_window = window;
+		} else {
+			s->follow_us = again;
+		}
+		hold_back(s, (uint32_t)ahead);
+	} else {
+		slower += ahead < -least ? ahead / BO_PACE_WINDOW : -8 - slower / 32;
+		s->followed = 0;
+		s->follow_us = 0;
+		s->follow_window = window;
+	}
+	s->slower_us = (uint32_t)(slower < 0 ? 0 : slower > PACE_SLOWER_US ? PACE_SLOWER_US : slower);
+}
+
 static void pace_act(BoSession *s)
 {
 	const BoPace *p = &s->pace, *q = &s->peer_pace;
@@ -2201,16 +2242,16 @@ static void pace_act(BoSession *s)
 	if (p->window < 0 || p->window != q->window || p->window == s->pace_done)
 		return;
 	s->pace_done = p->window;
-	if (first > s->hold_frame && ahead > PACE_DEAD_US && ahead > s->pace_scatter)
-		hold_back(s, (uint32_t)ahead);
+	if (first > s->hold_frame)
+		follow(s, ahead, s->pace_scatter > PACE_DEAD_US ? s->pace_scatter : PACE_DEAD_US, p->window);
 	if (first <= s->delay_frame || s->cfg.input_delay >= 0)
 		return;
 	if (q->delay > want ? !is_host(s) || p->window < PACE_FIRST : !is_host(s) && p->window >= PACE_FIRST) {
 		want = q->delay;
-	} else if (is_host(s) && q->delay == want && ahead < PACE_TOGETHER_US && ahead > -PACE_TOGETHER_US) {
+	} else if (is_host(s) && q->delay == want && first > s->hold_frame && ahead < PACE_TOGETHER_US && ahead > -PACE_TOGETHER_US) {
 		s->short_windows = p->missed + q->missed >= PACE_MISSED ? s->short_windows + 1 : 0;
 		s->loose_windows = p->tight + q->tight <= 1 ? s->loose_windows + 1 : 0;
-		if (s->short_windows >= 2) {
+		if (s->short_windows >= 3) { /* (two can be the other side's hold for its TV) */
 			/* as many frames as the middle input was too late by, one at least */
 			const int32_t over = (p->late_us + q->late_us) / 2 - (int32_t)(s->cfg.patience_us / 2u);
 			want += over > 0 ? 1 + over / (int32_t)FRAME_US : 1;
@@ -2271,28 +2312,6 @@ static void pace_window(BoSession *s)
 	s->pace.delay = (uint8_t)s->run.delay;
 	if (!s->paced) {
 		const int32_t over = s->pace.late_us - (int32_t)s->cfg.patience_us, first = w * BO_PACE_WINDOW;
-#ifdef PPS3_TESTLINK
-		if (s->slow_log) {
-			const int k = w - s->slow_from / BO_PACE_WINDOW;
-			if (k >= 0 && k < 12)
-				s->slow_mid[k] = (int16_t)(s->pace.late_us / 10);
-			if (w >= s->slow_log) {
-				Line l = {{0}, 0};
-				ls(&l, "bo_session: late at frame ");
-				lu(&l, (uint32_t)s->slow_from);
-				ls(&l, ": the PC's inputs before ");
-				ld(&l, s->usual_us / 10);
-				ls(&l, "0 us, then");
-				for (i = 0; i < 12; ++i) {
-					ls(&l, " ");
-					ld(&l, s->slow_mid[i]);
-				}
-				ls(&l, " (x10)");
-				emit(s, &l);
-				s->slow_log = 0;
-			}
-		}
-#endif
 		if (s->stall_window && w >= s->stall_window) {
 			const int32_t early = s->usual_us - s->pace.late_us;
 			const uint32_t more = early < PACE_EARLY_US ? 0 : ((uint32_t)early + FRAME_US - PACE_EARLY_US) / FRAME_US;
@@ -2311,6 +2330,7 @@ static void pace_window(BoSession *s)
 			return;
 		/* a PC that says it cannot keep 60 frames a second: we go its pace, more delay would not help it */
 		const int slow = s->peer.behind == 1;
+		const int32_t least = s->pace_scatter > PACE_DEAD_US ? s->pace_scatter : PACE_DEAD_US;
 		const int most = s->cfg.input_delay >= 0 || s->cfg.no_lead ? s->wait_least : s->wait_least + PACE_OWN_MORE;
 		const int more = !slow && s->run.delay < most && s->run.delay < BO_LS_MAX_DELAY && missed * 3 >= BO_PACE_WINDOW;
 		/* a bad moment is not kept for the whole match */
@@ -2333,10 +2353,15 @@ static void pace_window(BoSession *s)
 			lu(&l, (uint32_t)missed);
 			ls(&l, " of 16)");
 			emit(s, &l);
-		} else if (over > 0 && (slow || s->run.delay >= most)) {
+		} else if (slow) {
+			follow(s, s->pace.late_us, least, w);
+			s->loose_windows = 0;
+		} else if (over > 0 && s->run.delay >= most) {
 			hold_back(s, (uint32_t)over);
 			s->loose_windows = 0; /* its inputs come in time because we wait: no calm */
 		}
+		if (!slow)
+			s->slower_us -= (s->slower_us + 7) / 8;
 		if (s->loose_windows == 255)
 			s->loose_windows = 254;
 		return;
@@ -2521,11 +2546,6 @@ static int running(BoSession *s, uint64_t now)
 				s->slow_behind = (int32_t)((uint32_t)(now - s->due) / FRAME_US);
 				s->slow_us = (uint32_t)(now - s->pass_at);
 				s->slow_given = s->given_up;
-				if (!s->slow_log && s->stall_window) {
-					s->slow_log = frame / BO_PACE_WINDOW + 11;
-					s->slow_from = frame;
-					memset(s->slow_mid, 0, sizeof(s->slow_mid));
-				}
 			}
 #endif
 			s->given_up += behind;
@@ -2682,16 +2702,22 @@ static int running(BoSession *s, uint64_t now)
 		s->env.mirror(s->env.ctx, BO_MIRROR_PADS, frame, s->pads);
 	if (r->guesses) {
 		const uint32_t hold = s->hold_left < s->hold_step ? s->hold_left : s->hold_step;
-		s->due += FRAME_US + (frame % 3 == 0) + hold; /* 16683 1/3 us */
+		s->due += FRAME_US + (frame % 3 == 0) + hold + s->slower_us; /* 16683 1/3 us */
 		s->hold_left -= hold;
-		s->held_us += hold;
-		s->pass_hold_us = hold;
+		s->held_us += hold + s->slower_us;
+		s->pass_hold_us = hold + s->slower_us;
 		if (hold)
 			s->hold_frame = frame;
-		if (!s->hold_left && !s->paced && s->env.to_refresh) {
+		if (!s->hold_left && !s->slower_us && s->env.to_refresh) {
 			const uint32_t to = s->env.to_refresh(s->env.ctx, s->due);
-			if (to && (to < REFRESH_US - REFRESH_NEAR_US || to > REFRESH_US + REFRESH_NEAR_US))
+			if (s->paced) {
+				if (to && to < REFRESH_SOON_US && (s->hold_frame < 0 || frame - s->hold_frame > s->refresh_calm)) {
+					hold_back(s, to + REFRESH_BEHIND_US);
+					s->refresh_calm *= 2;
+				}
+			} else if (to && (to < REFRESH_US - REFRESH_NEAR_US || to > REFRESH_US + REFRESH_NEAR_US)) {
 				hold_back(s, (to + FRAME_US - REFRESH_US) % FRAME_US);
+			}
 		}
 	}
 	++s->run_frames;

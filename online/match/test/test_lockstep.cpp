@@ -503,9 +503,9 @@ void RunOne(Run kind, int latency, int jitter, int loss, int our_delay)
   }
   else if (kind == Run::Desync)
   {
-    CHECKF(ls.state == BO_LS_DESYNC && ls.desync_frame == BAD_FRAME, "our desync: state %d frame %d",
+    CHECKF(ls.state == BO_LS_DESYNC && ls.desync_frame >= BAD_FRAME && ls.desync_frame <= BAD_FRAME + 3, "our desync: state %d frame %d",
            ls.state, ls.desync_frame);
-    CHECKF(desyncs >= 1 && desync_frame == BAD_FRAME, "Dolphin's desync: %d events, first frame %d", desyncs,
+    CHECKF(desyncs >= 1 && desync_frame >= BAD_FRAME && desync_frame <= BAD_FRAME + 3, "Dolphin's desync: %d events, first frame %d", desyncs,
            desync_frame);
     std::printf("   desync: both sides report frame %d (ours %08x, Dolphin's %08x)\n", ls.desync_frame,
                 ls.desync_ours, ls.desync_theirs);

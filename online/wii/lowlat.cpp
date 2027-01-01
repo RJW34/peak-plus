@@ -67,6 +67,9 @@ const Patch P_U[4] = {
     {0x800174F0, 0x4800C781, 0x60000000},
 };
 volatile u32* const SI_POLL = (volatile u32*)0xCC006430;       // Wii Serial Interface poll register (X/Y/EN/VBCPY)
+typedef volatile unsigned short VReg;
+VReg* const VI = (VReg*)0xCC002000;                             // the video interface's registers
+VReg* const VI_NEXT = (VReg*)0x804DE550;                        // the system library's copy, written at a refresh
 
 u32 want_ = 3;  // ppw_net.json's bits (default: A + B)
 u32 mode_;      // in use now
@@ -85,6 +88,9 @@ RetraceFn retraceWas;
 volatile u32 retraceAt;
 u32 surplus, replaced, undrawnPasses, overWaiting;  // ... of them, begun while a picture waited in the EFB
 volatile u32 shownAgain;                             // refreshes with no new picture
+volatile bool missed;                                // the last refresh was one
+u32 lateFlips;                                       // ... that got theirs after all
+u32 missedBy[6];                                     // the others' came up to 0.5, 1, 2, 4, 8 ms after it, or more
 
 u32 sda()
 {
@@ -194,8 +200,25 @@ void onRetrace(u32 count)
     for (u32 i = 0; i < fb[4]; ++i)
         fresh = fresh || slotState(fb, i) == 2;
     shownAgain += !fresh;
+    missed = !fresh;
     if (retraceWas)
         retraceWas(count);
+}
+
+// A picture done just after the refresh it was for still goes up in it (as SlippWii's late_flip: its author saw each
+// one up to 1.15 ms late come out whole on a capture card). A refresh's interrupt comes at a field's first line, and the
+// TV's hardware takes the buffer's address up to where the picture starts, 21 lines on. Not in 480p: nobody measured it.
+void lateFlip()
+{
+    const u32 second = VI[0x30 / 2] & 0x7FF, line = VI[0x2C / 2] & 0x7FF;  // the second field's first line; now
+    if (!missed || second >= 300 || line - (line < second ? 1 : second) >= 16)
+        return;
+    missed = false;
+    --shownAgain;
+    ++lateFlips;
+    retraceWas(0);  // the game's own: this buffer is shown, the one before it free
+    for (u32 i = 0x1C; i < 0x28; i += i & 2 ? 6 : 2)  // what the refresh writes: both fields' addresses
+        VI[i / 2] = VI_NEXT[i / 2];
 }
 
 // The GPU is done (paced): with a copy, or with the drawing of a picture that has no buffer yet.
@@ -205,6 +228,14 @@ void onFinish()
     if (slotState(fb, fb[6]) == 1) {
         DRAW_DONE_CB();  // (takes itself out)
         SET_DRAW_DONE_CB((void*)onFinish);
+        lateFlip();
+#ifdef PPS3_TESTLINK
+        if (missed) {
+            const u32 by = (OSGetTick() - retraceAt) * 2 / TICKS_PER_MS;
+            ++missedBy[by < 1 ? 0 : by < 2 ? 1 : by < 4 ? 2 : by < 8 ? 3 : by < 16 ? 4 : 5];
+            missed = false;
+        }
+#endif
     } else if (pending && !drawnAt) {
         drawnAt = OSGetTick() | 1;
     }
@@ -385,7 +416,9 @@ void llLoopTop(bool running)
         aOff = bOff = cOff = false;
         lastRetrace = passes = copies = skips = skipRun = late = stepDown = padPasses = padNotRun = 0;
         siOrig = siNew = siReapply = 0;
-        replaced = undrawnPasses = overWaiting = shownAgain = 0;
+        replaced = undrawnPasses = overWaiting = shownAgain = lateFlips = 0;
+        for (u32& n : missedBy)
+            n = 0;
         everOn = false;
     }
     running_ = running;
@@ -468,10 +501,14 @@ bool llMatchLine(char* out)
     if (!everOn && !want_)
         return false;
     const u8* fb = frameBuffer();
-    sprintf(out,
+    out += sprintf(out,
             "low latency: asked %u, end %u; copies %u, skip %u, late %u%s%u; pad %u, miss %u; "
             "SI %08x->%08x (re %u); passes %u; ref %u; buffers %u; replaced %u, undrawn %u (%u over a waiting one), refreshes without a new picture %u",
             want_, mode_, copies, skips, late, stepDown ? ", off@" : ", sd ", stepDown,
             padPasses, padNotRun, siOrig, siNew, siReapply, passes, refused, fb ? fb[4] : 0, replaced, undrawnPasses, overWaiting, shownAgain);
+#ifdef PPS3_TESTLINK
+    sprintf(out, "; fields of %u lines, late flips %u; late up to 0.5 ms %u, 1: %u, 2: %u, 4: %u, 8: %u, more: %u", VI[0x30 / 2] & 0x7FF, lateFlips, missedBy[0], missedBy[1],
+            missedBy[2], missedBy[3], missedBy[4], missedBy[5]);
+#endif
     return true;
 }

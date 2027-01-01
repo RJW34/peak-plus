@@ -1413,7 +1413,7 @@ void sessionMatchEnded()
 {
     if (!S)
         return;
-    char line[400];
+    char line[560];
     sprintf(line, "the match scene ended at game frame %u (session phase %s)", gameFrame(), phaseName(S->phase));
     logLine(line);
     bo_session_end_match(S, "the match scene ended");

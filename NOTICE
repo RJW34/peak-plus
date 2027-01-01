@@ -88,7 +88,8 @@ liblzma 5.2.4 SHA-256 (https://tukaani.org/xz/), public domain, by Kevin Springl
 
 SlippWii (https://github.com/2gifts/SlippWii), GPL-2.0
   The idea and inspiration: Slippi online on a real Wii. online/mm.c's client state machine follows
-  SlippWii's so_mm.c and Slippi's SlippiMatchmaking.cpp.
+  SlippWii's so_mm.c and Slippi's SlippiMatchmaking.cpp. online/wii/lowlat.cpp's lateFlip follows
+  late_flip in its tools/rollback/rollback.c.
 
 art/: the Peak+ logo and its Homebrew Channel icon are the project owner's.
 

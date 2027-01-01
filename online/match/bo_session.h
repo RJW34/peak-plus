@@ -406,6 +406,9 @@ typedef struct {
 	int32_t hold_frame, delay_frame; /* the last frame held back; the frame the delay last changed at */
 	int32_t stall_window, usual_us; /* against a PC: the window that tells whether it came out of our stall early (0: none); the middle lateness before */
 	uint32_t hold_left, hold_step, held_us;
+	uint32_t slower_us;     /* a frame of ours takes so much longer, as the other side cannot keep up (follow) */
+	int32_t follow_window, follow_us, refresh_calm;
+	uint8_t followed;
 	uint8_t short_windows, loose_windows, loose_need; /* in a row, for more and for less input delay (a PC: lead) */
 	int32_t wait_least; /* against a PC: the lead that the match began with, or our input delay when we roll back */
 	int32_t counter_base;  /* game frame counter - GekkoNet frame at the start (119) */
@@ -427,8 +430,6 @@ typedef struct {
 #ifdef PPS3_TESTLINK
 	int32_t slow_frame, slow_here, slow_behind; /* the late spot under way: its first frame, the peer's inputs at hand, frames behind */
 	uint32_t slow_us, slow_given;
-	int32_t slow_log, slow_from; /* the window the log line of a stall ends with; its first frame */
-	int16_t slow_mid[12];
 #endif
 	uint32_t given_up;      /* frames of lost time not made up for (rollback against a PC) */
 	int32_t behind_prev_frame;

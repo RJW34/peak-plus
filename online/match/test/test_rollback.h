@@ -202,10 +202,17 @@ struct RbSide
     pad[0x30] = (uint8_t)stick;
     if (start_pulses && sd && sd->s->phase == BO_PH_RUNNING)
     {
-      // Joiner holds START on frame (head % 37 == 9) and releases on 10; pause is only allowed on
+      // Joiner holds START on frame (f % 37 == 9) and releases on 10; pause is only allowed on
       // frame (f % 37 >= 10), so a host guessing frame 10 repeats START, pauses, and must take it back.
-      if (sd->s->local_slot == 1 && (sd->s->run.head % 37) == 9)
+      if (sd->s->local_slot == 1 && (sd->s->run.head + sd->s->run.delay) % 37 == 9)
         pad[2] |= 0x10;
+    }
+    if (sd_at && !sd_real_tie && sd && sd->s->phase == BO_PH_RUNNING)
+    {
+      // Around the tie that only a wrong guess shows, the stick changes in every frame: a guess there is wrong.
+      const int32_t tf = sd->s->run.head + sd->s->run.delay;
+      if (tf >= sd_at - 3 && tf <= sd_at + 3)
+        pad[0x30] = (uint8_t)(tf & 1 ? 80 : -80);
     }
     if (pause_sim && sd && sd->s->phase == BO_PH_RUNNING && sd->s->local_slot == 1)
     {
@@ -525,6 +532,8 @@ struct RbSide
       if (gain_every && f % gain_every == 0 && f)
         s.s->due -= 12000;
       s.s->due += slow_pc;
+      if (slow_pc)  // (it misses its own schedule, and says so)
+        s.s->behind = 1;
     }
     us += LOGIC_US + r.below(LOGIC_MORE_US);
     if (pc)  // (what a Wii takes 10 ms for is next to nothing there)
@@ -801,7 +810,7 @@ void RollbackCase(const RbCase& c, uint32_t seed, bool print, const RbTrouble& w
     if (!w.fail_save_at && !w.stall_at && !w.wii_stall_at && !w.wii_load_at && !w.disc && !w.slow_pc && !w.slow_peer_us && !w.sd_real_tie &&
         !w.quit_at && !w.start_pulses)
     {
-      CHECKF(fps > (c.loss < 5 && c.dup < 50 ? 59.7 : 58.0) && fps < (w.pc_gains ? 60.3 : 60.1), "%s seed %u: %.2f frames a second", c.name, seed, fps);
+      CHECKF(fps > (c.loss < 5 && c.dup < 50 && !w.spike_at ? 59.7 : 58.0) && fps < (w.pc_gains ? 60.3 : 60.1), "%s seed %u: %.2f frames a second", c.name, seed, fps);
       CHECKF(s.run.delay <= (w.pc ? s.wait_least + 2 : c.max_delay), "%s seed %u: input delay %d", c.name, seed, s.run.delay);
       CHECKF(100.0 * s.guessed / s.run_frames <= c.max_guess_pct, "%s seed %u: %u of %u guessed", c.name, seed, s.guessed,
              s.run_frames);
@@ -953,7 +962,7 @@ void test_rollback()
   // (c) START pressed on a frame that was guessed wrong and taken back (g_GameFrame.fc stops during pause)
   w = {};
   w.start_pulses = true;
-  RollbackCase({"(c) guessed START pause undone", 10000, 15000, 3, 0, 3600, 9, 100, 0.0}, 1, true, w);
+  RollbackCase({"(c) guessed START pause undone", 10000, 15000, 8, 0, 7200, 9, 100, 0.0}, 1, true, w);
 
   // (d) time running out and sudden death reached on a guessed frame
   w = {};
@@ -974,14 +983,15 @@ void test_rollback()
   w.pc = true;
   RollbackCase({"(e) 28800 frames, 30 ppm (PC)", 5000, 3000, 1, 0, 28800, 0, 10, 97.0}, 1, true, w);
 
-  // (f) a peer that only makes 55 frames a second (~18,182 us/frame -> +1500 us)
+  // (f) a peer that only makes 55 frames a second (~18,182 us/frame -> +1500 us): we take on its pace, and do not
+  // run ahead on guesses
   w = {};
   w.pc = true;
   w.slow_pc = 1500;
-  RollbackCase({"(f) PC peer at 55 fps", 1000, 1500, 1, 0, 3600, 0, 100, 0.0}, 1, true, w);
+  RollbackCase({"(f) PC peer at 55 fps", 1000, 1500, 1, 0, 3600, 0, 20, 0.0}, 1, true, w);
   w = {};
   w.slow_peer_us = 1500;
-  RollbackCase({"(f) Wii peer at 55 fps", 1000, 1500, 1, 0, 3600, 9, 100, 0.0}, 1, true, w);
+  RollbackCase({"(f) Wii peer at 55 fps", 1000, 1500, 1, 0, 3600, 9, 20, 0.0}, 1, true, w);
 
   // a Peak+ without rollback on the other side: both wait for inputs, as before
   Pair p;
@@ -1056,8 +1066,8 @@ void test_rollback()
       r.sides[i]->s->env.to_refresh = RbSide::ToRefresh;
     }
     rx[1].pc = rx[0].sees_pc = pc;
-    // Slow peer (mode 0/1) or slow host (mode 2) that runs slow in bursts (20 of every 32 frames at
-    // +5000 us -> ~50 fps average, peer.behind == 1) and recovers for 12 frames while the healthy
+    // Slow peer (mode 0/1) or slow host (mode 2) that runs slow in bursts (80 ms, then 21 of every 32 frames at
+    // +4000 us, peer.behind == 1) and recovers for 10 frames while the healthy
     // side executes hold_back() with hold_step > LATE_US and pass_wait_us == 0.
     const int slow_idx = mode == 2 ? 0 : 1;
     int host_ever_behind = 0, joiner_ever_behind = 0;
@@ -1071,7 +1081,7 @@ void test_rollback()
         if (i == slow_idx && s.s->phase == BO_PH_RUNNING && !s.s->rerun)
         {
           const int32_t f = s.s->run.frame - 1;
-          const int extra = (f % 32) == 0 ? 80000 : (f % 32) < 17 ? 4000 : 0;
+          const int extra = (f % 32) == 0 ? 80000 : (f % 32) < 22 ? 4000 : 0;
           if (pc && i == 1)
             rx[1].slow_pc = extra;
           else
