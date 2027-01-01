@@ -1320,7 +1320,7 @@ static void put_room(uint8_t *o, const RoomView *v, const BoLobby *lb, uint32_t 
 		pl[SP_ROOM_COSTUME] = pl[SP_ROOM_STOCKS] = 0;
 		pl[SP_ROOM_WINS] = 0;
 		if (sl->taken) {
-			const int w = sl->wins + (session ? g.rg_wins[i] : 0);
+			const int w = sl->wins + (session ? g.rg_wins[i] : rooms_unsettled_wins()[i]);
 			pl[SP_ROOM_WINS] = (uint8_t)(w > 255 ? 255 : w);
 			bits |= SLOT_TAKEN;
 			if (sl->ready)

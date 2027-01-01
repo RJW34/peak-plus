@@ -94,5 +94,6 @@ uint32_t rooms_game(void);           /* the room's next game number for this mac
 uint8_t rooms_pickers(void);         /* who picks the next game's stage */
 int rooms_game_active(void);         /* a room game is being played (room-start .. its end) */
 uint8_t rooms_team(void);            /* this player's colour (0xFF none) */
+const uint8_t *rooms_unsettled_wins(void); /* wins sent in room-back until mm's waiting room-state */
 
 #endif

@@ -50,6 +50,7 @@ static struct {
 	uint32_t game;            /* the room's next game for this machine (RO s.game) */
 	char game_room[8];
 	uint8_t pickers;
+	uint8_t back_wins[ROOM_SLOTS]; /* RO back_wins: wins sent with room-back until room-state settles */
 	int game_active;
 	uint8_t team;
 	int start_due;
@@ -96,6 +97,7 @@ static void set_error(const char *text, int timed, uint32_t shown_ms, uint32_t n
 static void clear_room(void)
 {
 	r.have_view = 0;
+	memset(r.back_wins, 0, sizeof(r.back_wins));
 	r.phase = ROOM_NONE;
 	r.team = 0xFF;
 	++r.serial;
@@ -300,6 +302,8 @@ int rooms_handle(const char *msg_text, uint32_t len)
 		new_room = !r.have_view || strcmp(r.view.code, v.code) != 0;
 		r.view = v;
 		r.have_view = 1;
+		if (new_room || v.status != RS_IN_GAME)
+			memset(r.back_wins, 0, sizeof(r.back_wins));
 		r.phase = ROOM_IN;
 		r.team = v.slots[v.you - 1].team;
 		if (r.pending) {
@@ -618,10 +622,13 @@ void rooms_game_end(int played, const char *error, int pickers, const uint8_t *w
 		++r.game;
 	if (pickers >= 0)
 		r.pickers = (uint8_t)(pickers & 0x0F);
+	memset(r.back_wins, 0, sizeof(r.back_wins));
 	if (back && r.have_view) {
 		o += sprintf(o, "{\"type\":\"room-back\",\"pickers\":%u", r.pickers);
-		if (wins)
+		if (wins) {
+			memcpy(r.back_wins, wins, sizeof(r.back_wins));
 			o += sprintf(o, ",\"wins\":[%u,%u,%u,%u]", wins[0], wins[1], wins[2], wins[3]);
+		}
 		copy(o, "}", 2);
 		send(json);
 	}
@@ -641,3 +648,4 @@ uint32_t rooms_game(void) { return r.game; }
 uint8_t rooms_pickers(void) { return r.have_view && r.view.has_pickers ? r.view.pickers : r.pickers; }
 int rooms_game_active(void) { return r.game_active; }
 uint8_t rooms_team(void) { return r.team; }
+const uint8_t *rooms_unsettled_wins(void) { return r.back_wins; }
