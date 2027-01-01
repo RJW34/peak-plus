@@ -1395,12 +1395,15 @@ static void fail(BoSession *s, const char *why, int end)
 	s->phase = BO_PH_ERROR;
 }
 
-/* GS:12521-12547: the peer left during a match */
+/* GS:12521-12547, 13058-13082: the peer left during a match. Where the game set (or quit) was already certain, the
+ * match ends with its result, as the peer's did: a PC leaves as soon as its own last frames are through (bug #267). */
 static void end_peer_left(BoSession *s)
 {
-	end_running(s, s->peer_left_reason);
+	const int over = s->phase == BO_PH_RUNNING && s->game_set_frame >= 0 && s->run.sure > s->game_set_frame;
+	end_running(s, !over ? s->peer_left_reason : s->game_set_quit ? "quit" : "game set");
 	s->phase = BO_PH_ENDED;
 	s->disconnected = 1;
+	s->after_end = s->pads_valid = 0;
 	copy_str(s->error, sizeof(s->error), s->peer_left_reason);
 }
 

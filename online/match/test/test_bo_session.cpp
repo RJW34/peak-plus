@@ -1431,6 +1431,120 @@ void PiecesAndSp()
   p.DumpOnFail(before);
 }
 
+// Upstream bug #267 (GS:10176-10185, 13067-13081): if the peer leaves after game_set_frame is
+// already confirmed (e.g. PC reached F+19, finished a Ranked/Room set and closed the session while
+// the Wii is at F+10..F+18), the trailing side still ends with "game set" and the real winner,
+// while still marking disconnected and releasing pad control. If the peer leaves before game set or
+// while game_set_frame is only an unconfirmed rollback guess, it ends as a disconnect with no result.
+void GameSetFinalOnPeerLeft()
+{
+  constexpr uint32_t RULE = 0x805AF800, ENTRIES = TestImage::ARENA2 + 0x200000, OWNERS = ENTRIES + 0x2000;
+  auto setup_fighters = [&](Side& sd) {
+    sd.g.img->Add(0x80624000, 0x1000);
+    sd.g.img->Be32(SC_MELEE + 0x54, RULE);
+    sd.g.img->Be32(0x80624780, ENTRIES);
+    sd.g.img->Be32(0x80624784, 2);
+    for (uint32_t port = 0; port < 2; ++port)
+    {
+      const uint32_t e = ENTRIES + port * 0x244, owner = OWNERS + port * 0x1000, data = owner + 0x40;
+      sd.g.img->Be32(e + 0x04, port);
+      sd.g.img->Be32(e + 0x58, port);
+      sd.g.img->At(e + 0x0A)[0] = 0xFF;
+      sd.g.img->Be32(e + 0x28, owner);
+      sd.g.img->Be32(owner, data);
+      sd.g.img->Be32(data + 0x24, 0);
+      sd.g.img->Be32(data + 0x34, port == 0 ? 2u : 0u);  // P1 leads 2-0 stocks
+    }
+  };
+
+  // (a) Confirmed game set at frame 59 -> host stops at frame 65 (before 59+19=78) -> joiner keeps winner P1
+  {
+    const int before = g_failures;
+    Pair p;
+    p.h.run_frames = p.j.run_frames = 1000000;
+    for (Side* sd : p.sides)
+    {
+      setup_fighters(*sd);
+      sd->on_frame = [RULE](Side& x) {
+        if (x.s->phase == BO_PH_RUNNING)
+          x.g.img->At(RULE + 0x74)[0] = x.s->run.frame >= 60 ? 1 : 0;
+      };
+    }
+    p.Start();
+    p.Run(T0 + 60 * S, [&] { return p.j.s->phase == BO_PH_RUNNING && p.j.s->run.frame >= 65 && p.j.s->run.sure > 59; });
+    CHECKF(p.j.s->game_set_frame == 59 && p.j.s->run.sure > 59 && p.j.s->phase == BO_PH_RUNNING,
+           "pre-leave: gsf %d sure %d phase %d", p.j.s->game_set_frame, p.j.s->run.sure, p.j.s->phase);
+    bo_session_stop(p.h.s.get());
+    p.Run(p.t + 2 * S, [&] { return p.j.s->phase == BO_PH_ENDED; });
+    const BoSession& j = *p.j.s;
+    CHECKF(j.phase == BO_PH_ENDED && j.disconnected && !j.pads_valid && !j.after_end && j.result_seq == 1 &&
+               j.result.end == BO_END_GAME_SET && j.result.winner == 0 && j.last_winner == 0 && j.last_pickers == 0x2,
+           "final on leave: phase %d disc %u pads %u after %u seq %u end %u win %u/%u pick %#x", j.phase,
+           j.disconnected, j.pads_valid, j.after_end, j.result_seq, j.result.end, j.result.winner, j.last_winner,
+           j.last_pickers);
+    p.DumpOnFail(before);
+  }
+
+  // (b) Peer leaves before game set -> disconnect with no result
+  {
+    const int before = g_failures;
+    Pair p;
+    p.h.run_frames = p.j.run_frames = 1000000;
+    for (Side* sd : p.sides)
+      setup_fighters(*sd);
+    p.Start();
+    p.Run(T0 + 60 * S, [&] { return p.j.s->phase == BO_PH_RUNNING && p.j.s->run.frame >= 40; });
+    bo_session_stop(p.h.s.get());
+    p.Run(p.t + 2 * S, [&] { return p.j.s->phase == BO_PH_ENDED; });
+    const BoSession& j = *p.j.s;
+    CHECKF(j.phase == BO_PH_ENDED && j.disconnected && !j.pads_valid && j.result_seq == 0 && j.last_winner == 0xFF,
+           "pre-game-set leave: phase %d disc %u seq %u win %u", j.phase, j.disconnected, j.result_seq, j.last_winner);
+    p.DumpOnFail(before);
+  }
+
+  // (c) Rollback: game_set_frame set on an unconfirmed guess -> peer leaves before input arrives -> no result
+  {
+    const int before = g_failures;
+    Pair p;
+    p.h.run_frames = p.j.run_frames = 1000000;
+    p.hc.rollback = p.jc.rollback = 4;
+    p.hc.patience_us = p.jc.patience_us = 0;
+    for (Side* sd : p.sides)
+      setup_fighters(*sd);
+    uint8_t saved_set[2] = {};
+    p.h.user = &saved_set[0];
+    p.j.user = &saved_set[1];
+    p.j.on_frame = [RULE](Side& x) {
+      if (x.s->phase == BO_PH_RUNNING)
+        x.g.img->At(RULE + 0x74)[0] = x.s->run.frame >= 60 ? 1 : 0;
+    };
+    p.Start();
+    p.h.s->env.save = p.j.s->env.save = [](void* ctx, int32_t) {
+      Side* sd = static_cast<Side*>(ctx);
+      *static_cast<uint8_t*>(sd->user) = sd->g.img->At(RULE + 0x74)[0];
+      return 1;
+    };
+    p.h.s->env.load = p.j.s->env.load = [](void* ctx) {
+      Side* sd = static_cast<Side*>(ctx);
+      sd->g.img->At(RULE + 0x74)[0] = *static_cast<uint8_t*>(sd->user);
+      return 1;
+    };
+    p.net.drop = [&](int to, const uint8_t* d, size_t) {
+      return to == 1 && p.j.s->phase == BO_PH_RUNNING && p.j.s->run.frame >= 56 && (d[0] == 'G' || d[0] == 'B');
+    };
+    p.Run(T0 + 60 * S, [&] { return p.j.s->phase == BO_PH_RUNNING && p.j.s->game_set_frame == 59; });
+    CHECKF(p.j.s->game_set_frame == 59 && p.j.s->run.sure <= 59,
+           "unconfirmed guess: gsf %d sure %d", p.j.s->game_set_frame, p.j.s->run.sure);
+    p.Inject(p.j, Leave(0, "left"));
+    p.Run(p.t + S, [&] { return p.j.s->phase == BO_PH_ENDED; });
+    const BoSession& j = *p.j.s;
+    CHECKF(j.phase == BO_PH_ENDED && j.disconnected && !j.pads_valid && j.result_seq == 0 && j.last_winner == 0xFF,
+           "unconfirmed leave: phase %d disc %u seq %u win %u", j.phase, j.disconnected, j.result_seq, j.last_winner);
+    p.DumpOnFail(before);
+  }
+  std::printf("   game set when the peer leaves: confirmed keeps winner, pre-set and unconfirmed guess stay disconnect\n");
+}
+
 void BadConfig()
 {
   Pair p;
@@ -1488,4 +1602,5 @@ void test_bo_session()
   Screen();
   BadConfig();
   PiecesAndSp();
+  GameSetFinalOnPeerLeft();
 }
