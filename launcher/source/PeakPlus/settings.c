@@ -17,6 +17,7 @@ typedef struct {
 	const char *label, *key;
 	int kind, def, value, file_has;
 	const char *help;
+	int on; /* PEAK_ONOFF: 0: true and false in the file, else this number and 0 */
 } Setting;
 
 static Setting settings[] = {
@@ -31,6 +32,8 @@ static Setting settings[] = {
 	 "Frames of delay saved online: 3 is the tested default, 0 is off."},
 	{"Peak+ Low Latency Offline", "lowLatencyOffline", PEAK_ONOFF, 0, 0, 0,
 	 "The same saving in offline matches."},
+	{"Peak+ Rollback", "rollback", PEAK_ONOFF, 0, 0, 0,
+	 "Beta: 1v1 matches with rollback instead of input delay.", 4},
 };
 #define NSET (int)(sizeof(settings) / sizeof(settings[0]))
 
@@ -56,7 +59,11 @@ int peak_settings_load(void)
 		if (cfg_len <= 0 || json_get((JsonSpan){cfg, (uint32_t)cfg_len}, s->key, &v) != 0)
 			continue;
 		s->file_has = 1;
-		if (s->kind == PEAK_ONOFF) {
+		if (s->on) {
+			uint32_t n;
+			if (json_u32(v, &n) == 0)
+				s->value = n != 0;
+		} else if (s->kind == PEAK_ONOFF) {
 			int b;
 			if (json_bool(v, &b) == 0)
 				s->value = b;
@@ -89,7 +96,9 @@ int peak_settings_save(void)
 		char value[16];
 		if (s->value == s->def && !s->file_has)
 			continue;
-		if (s->kind == PEAK_ONOFF)
+		if (s->on)
+			snprintf(value, sizeof(value), "%d", s->value ? s->on : 0);
+		else if (s->kind == PEAK_ONOFF)
 			snprintf(value, sizeof(value), "%s", s->value ? "true" : "false");
 		else if (s->kind == PEAK_FRAMES)
 			snprintf(value, sizeof(value), "%d", s->value);

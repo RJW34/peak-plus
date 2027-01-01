@@ -35,12 +35,18 @@ A Wii can't run Brawl Online's Dolphin, so the work is split, the same way
 - **`PPWUPD.rel`** checks for updates at boot and unloads itself before the game starts.
 - **`PPWCHAT.rel`** is Brawl Online's chat, signed with a key of the card's own.
 
-Brawl Online's Dolphin hides lag with rollback. A Wii doesn't have the memory or speed for that, so
-Peak+ waits for the other player's input instead, and has the Dolphin on the other end run a few
+Brawl Online's Dolphin hides lag with rollback. Unless you turn rollback on (below), a Wii with Peak+
+waits for the other player's input instead, and has the Dolphin on the other end run a few
 frames ahead so that its input is already there when the Wii needs it. The Dolphin covers the
 difference with rollback, as it does against any PC. On a close connection the Wii plays with no
 added input delay, the same as offline; on a far one (over about 120 ms) it adds a frame or more.
 Set `"lead": false` in `ppw_net.json` to go back to the Wii waiting with a fixed input delay.
+
+**Rollback on the Wii** is a beta and off by default: **Peak+ Rollback** in the launcher's Settings
+(`"rollback": 4` in `ppw_net.json`) turns it on for 1v1 matches. The Wii then plays on with a guess of
+the other player's input when it isn't there yet, and goes back and corrects itself when the guess was
+wrong. It has been tested on one Wii, against Brawl Online's Dolphin and against Peak+ in a Dolphin,
+not yet between two Wiis.
 
 Online matches run in low-latency mode (`"lowLatency": 3` in `ppw_net.json`, the default): the Wii
 reads the controller right before each frame takes its input (1) and shows each picture one screen
@@ -186,7 +192,7 @@ versions on the card, whether an update is waiting and the release's news, then 
   offers to restart into the new one. Then it runs Project+'s own update.
 - **Addons** is Project+'s.
 - **Settings** has Project+'s settings, then Peak+'s: automatic updates, update channel, ranked,
-  chat and the two low-latency settings, written into `ppw_net.json` with everything else in it left
+  chat, the two low-latency settings and rollback, written into `ppw_net.json` with everything else in it left
   as it was. **Collect Peak+ Logs**, at the end, copies the logs into `SD:/peakplus_logs/<n>/`, with a
   copy of `ppw_net.json` whose `playKey` and `uid` are blanked out.
 - **Y** (or **+**) shows the launcher, Project+ and Peak+ versions.

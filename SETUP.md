@@ -440,7 +440,7 @@ chat messages from Brawl Online).
 - **The Peak+ launcher** (Peak+ in the Homebrew Channel) also has **Update** (check and install
   Peak+ and Project+ updates now, including a new `PPS1.rel` when a release needs one) and
   **Settings**: after Project+'s settings come Peak+'s (automatic updates, update channel, ranked,
-  chat, low latency) and **Collect Peak+ Logs**, which puts every log in `SD:/peakplus_logs/` with
+  chat, low latency, rollback) and **Collect Peak+ Logs**, which puts every log in `SD:/peakplus_logs/` with
   your account details blanked out, ready to send when you ask for help.
 - **When Brawl Online's launcher on your PC updates**, run `Install account.bat` again with the SD
   card in the PC (Mac: change `appVersion` to the new version). Brawl Online's server only lets in
