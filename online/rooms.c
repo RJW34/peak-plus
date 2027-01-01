@@ -241,6 +241,19 @@ static int parse_view(JsonSpan o, RoomView *v)
 				}
 			}
 		}
+		if (json_get(x, "strikes", &a) == 0 && a.n > 0 && a.p[0] == '[') {
+			for (i = 0; json_item(a, i, &id) == 0; ++i) {
+				if (json_u32(id, &n) != 0 || n < 1 || n > 0xFF || i >= sizeof(v->strike_turns)) {
+					v->strike_count = 0;
+					break;
+				}
+				v->strike_turns[v->strike_count++] = (uint8_t)n;
+			}
+		}
+		/* RM:571-573: MAX_BANS = 3 */
+		v->bans = number(x, "bans", 3, &n) == 0 ? (uint8_t)n : 0;
+		v->dsr = (uint8_t)flag(x, "dsr");
+		v->alternate_stages = (uint8_t)flag(x, "alternateStages");
 		v->has_ruleset = 1;
 	}
 	/* the room's match rules: shown on the room CSS's RULES page (unusable ones are left out) */

@@ -50,6 +50,8 @@ typedef struct {
 	char rs_code[8];       /* up to 6 letters */
 	char rs_name[32];      /* UTF-8, at most 31 bytes */
 	uint8_t stages[64];    /* PPOM RoomStages: starters, then counterpicks, a bit per stage id */
+	uint8_t bans, dsr, alternate_stages, strike_count;
+	uint8_t strike_turns[16];   /* RoomMessages::MAX_STRIKE_TURNS */
 	MmRules rules;         /* the room's match rules (present 0: none, or ones the Wii does not play) */
 	RoomSlot slots[ROOM_SLOTS];
 } RoomView;

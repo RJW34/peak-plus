@@ -123,6 +123,11 @@ enum { MODE_RANKED = 0, MODE_UNRANKED = 1, MODE_DIRECT = 2, MODE_TEAMS = 3 };
 #define S_STAGES 0x280
 #define S_SPECIAL 0x2C0    /* v9: MatchRules SpecialBytes (8 rows, the stamina type), then BrawlRulesBytes at +0x26 */
 #define SPX_STAMINA_TYPE 8
+#define SPX_BANS 9
+#define SPX_DSR 0x0A
+#define SPX_STRIKE_COUNT 0x0B
+#define SPX_STRIKES 0x0C
+#define SPX_ALTERNATES 0x24
 #define S_ASL_HIGH 0x2E5   /* v15: Special.aslHigh */
 /* v6: a desynced game played again (GameBridge.h:72-78, PutRestore GB:2279-2294) */
 #define S_RESTORE 0x21F
@@ -1367,6 +1372,15 @@ static void put_room(uint8_t *o, const RoomView *v, const BoLobby *lb, uint32_t 
 		p[RP_WINNER] = 0xFF;
 		if (g.b.version >= 7 && size >= S_STAGES + sizeof(v->stages))
 			memcpy(o + S_STAGES, v->stages, sizeof(v->stages));
+		/* GB PutRoomSpecial (2048-2065): the room CSS's MATCH SETUP page values */
+		if (g.b.version >= 9 && size > S_SPECIAL + SPX_ALTERNATES) {
+			uint8_t *sp = o + S_SPECIAL;
+			sp[SPX_BANS] = v->bans;
+			sp[SPX_DSR] = v->dsr != 0;
+			sp[SPX_ALTERNATES] = v->alternate_stages != 0;
+			sp[SPX_STRIKE_COUNT] = v->strike_count;
+			memcpy(sp + SPX_STRIKES, v->strike_turns, v->strike_count);
+		}
 	}
 	if (!lb && v->rules.present && g.b.version >= 6 && size >= S_PLAY)
 		put_rules(o, &v->rules, size);
